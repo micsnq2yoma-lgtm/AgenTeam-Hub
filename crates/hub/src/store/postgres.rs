@@ -1,0 +1,523 @@
+//! PostgreSQL store (sqlx, runtime-checked queries so builds need no database).
+
+use std::str::FromStr;
+
+use anyhow::Context as _;
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgRow};
+use sqlx::{PgPool, Row};
+use uuid::Uuid;
+
+use super::{
+    Device, EmailCode, IdentityRecord, Invite, LoginOutcome, NewTokens, Platform, RotateOutcome,
+    SessionRecord, Store, StoreResult, User,
+};
+use crate::identity::{Identifier, IdentityKind};
+
+pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+
+#[derive(Clone)]
+pub struct PgStore {
+    pool: PgPool,
+}
+
+impl PgStore {
+    pub async fn connect(url: &str, max_connections: u32) -> anyhow::Result<Self> {
+        let opts = PgConnectOptions::from_str(url).context("invalid database URL")?;
+        let pool = PgPoolOptions::new()
+            .max_connections(max_connections)
+            .acquire_timeout(std::time::Duration::from_secs(10))
+            .connect_with(opts)
+            .await
+            .context("connecting to PostgreSQL")?;
+        Ok(Self { pool })
+    }
+
+    pub fn from_pool(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    pub async fn migrate(&self) -> anyhow::Result<()> {
+        MIGRATOR.run(&self.pool).await.context("running migrations")
+    }
+
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+}
+
+fn kind_of(row: &PgRow) -> StoreResult<IdentityKind> {
+    let k: String = row.try_get("kind")?;
+    IdentityKind::parse(&k).ok_or_else(|| anyhow::anyhow!("bad identity kind in db"))
+}
+
+fn invite_from(row: &PgRow) -> StoreResult<Invite> {
+    Ok(Invite {
+        identifier: Identifier::from_stored(kind_of(row)?, row.try_get("value")?),
+        note: row.try_get("note")?,
+        created_at: row.try_get("created_at")?,
+        revoked_at: row.try_get("revoked_at")?,
+        used_at: row.try_get("used_at")?,
+        used_by: row.try_get("used_by")?,
+    })
+}
+
+fn device_from(row: &PgRow) -> StoreResult<Device> {
+    let p: String = row.try_get("platform")?;
+    Ok(Device {
+        id: row.try_get("id")?,
+        user_id: row.try_get("user_id")?,
+        name: row.try_get("name")?,
+        platform: Platform::parse(&p).unwrap_or(Platform::Other),
+        created_at: row.try_get("created_at")?,
+        last_seen_at: row.try_get("last_seen_at")?,
+        revoked_at: row.try_get("revoked_at")?,
+    })
+}
+
+fn session_from(row: &PgRow) -> StoreResult<SessionRecord> {
+    Ok(SessionRecord {
+        id: row.try_get("id")?,
+        user_id: row.try_get("user_id")?,
+        device_id: row.try_get("device_id")?,
+        access_hash: row.try_get("access_hash")?,
+        access_expires_at: row.try_get("access_expires_at")?,
+        refresh_hash: row.try_get("refresh_hash")?,
+        refresh_expires_at: row.try_get("refresh_expires_at")?,
+        created_at: row.try_get("created_at")?,
+        rotated_at: row.try_get("rotated_at")?,
+        revoked_at: row.try_get("revoked_at")?,
+    })
+}
+
+fn email_code_from(row: &PgRow) -> StoreResult<EmailCode> {
+    Ok(EmailCode {
+        email: row.try_get("email")?,
+        salt: row.try_get("salt")?,
+        code_hash: row.try_get("code_hash")?,
+        expires_at: row.try_get("expires_at")?,
+        attempts: row.try_get("attempts")?,
+        created_at: row.try_get("created_at")?,
+    })
+}
+
+const SESSION_COLS: &str = "id, user_id, device_id, access_hash, access_expires_at, refresh_hash, \
+     refresh_expires_at, created_at, rotated_at, revoked_at";
+const DEVICE_COLS: &str = "id, user_id, name, platform, created_at, last_seen_at, revoked_at";
+
+#[async_trait]
+impl Store for PgStore {
+    async fn add_invite(
+        &self,
+        id: &Identifier,
+        note: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> StoreResult<Invite> {
+        let row = sqlx::query(
+            "INSERT INTO invites (kind, value, note, created_at) VALUES ($1, $2, $3, $4)
+             ON CONFLICT (kind, value) DO UPDATE SET
+               note = COALESCE(EXCLUDED.note, invites.note),
+               created_at = CASE WHEN invites.revoked_at IS NOT NULL
+                                 THEN EXCLUDED.created_at ELSE invites.created_at END,
+               revoked_at = NULL
+             RETURNING kind, value, note, created_at, revoked_at, used_at, used_by",
+        )
+        .bind(id.kind().as_str())
+        .bind(id.value())
+        .bind(note)
+        .bind(now)
+        .fetch_one(&self.pool)
+        .await?;
+        invite_from(&row)
+    }
+
+    async fn list_invites(&self) -> StoreResult<Vec<Invite>> {
+        sqlx::query(
+            "SELECT kind, value, note, created_at, revoked_at, used_at, used_by
+             FROM invites ORDER BY created_at, value",
+        )
+        .fetch_all(&self.pool)
+        .await?
+        .iter()
+        .map(invite_from)
+        .collect()
+    }
+
+    async fn revoke_invite(&self, id: &Identifier, now: DateTime<Utc>) -> StoreResult<bool> {
+        let r = sqlx::query(
+            "UPDATE invites SET revoked_at = $3
+             WHERE kind = $1 AND value = $2 AND revoked_at IS NULL AND used_at IS NULL",
+        )
+        .bind(id.kind().as_str())
+        .bind(id.value())
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(r.rows_affected() == 1)
+    }
+
+    async fn is_login_eligible(&self, id: &Identifier) -> StoreResult<bool> {
+        let row = sqlx::query(
+            "SELECT EXISTS (SELECT 1 FROM identities WHERE kind = $1 AND value = $2)
+                 OR EXISTS (SELECT 1 FROM invites WHERE kind = $1 AND value = $2
+                            AND revoked_at IS NULL AND used_at IS NULL) AS ok",
+        )
+        .bind(id.kind().as_str())
+        .bind(id.value())
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.try_get("ok")?)
+    }
+
+    async fn login_identity(
+        &self,
+        id: &Identifier,
+        now: DateTime<Utc>,
+    ) -> StoreResult<LoginOutcome> {
+        let mut tx = self.pool.begin().await?;
+        let existing = sqlx::query(
+            "SELECT u.id, u.created_at FROM identities i JOIN users u ON u.id = i.user_id
+             WHERE i.kind = $1 AND i.value = $2",
+        )
+        .bind(id.kind().as_str())
+        .bind(id.value())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(row) = existing {
+            tx.commit().await?;
+            return Ok(LoginOutcome::Existing(User {
+                id: row.try_get("id")?,
+                created_at: row.try_get("created_at")?,
+            }));
+        }
+        // Lock the invite row so two concurrent first logins cannot both consume it.
+        let invite = sqlx::query(
+            "SELECT 1 FROM invites WHERE kind = $1 AND value = $2
+             AND revoked_at IS NULL AND used_at IS NULL FOR UPDATE",
+        )
+        .bind(id.kind().as_str())
+        .bind(id.value())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if invite.is_none() {
+            tx.rollback().await?;
+            return Ok(LoginOutcome::NotInvited);
+        }
+        let user = User {
+            id: Uuid::new_v4(),
+            created_at: now,
+        };
+        sqlx::query("INSERT INTO users (id, created_at) VALUES ($1, $2)")
+            .bind(user.id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO identities (user_id, kind, value, verified, created_at)
+             VALUES ($1, $2, $3, TRUE, $4)",
+        )
+        .bind(user.id)
+        .bind(id.kind().as_str())
+        .bind(id.value())
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE invites SET used_at = $3, used_by = $4 WHERE kind = $1 AND value = $2")
+            .bind(id.kind().as_str())
+            .bind(id.value())
+            .bind(now)
+            .bind(user.id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(LoginOutcome::Created(user))
+    }
+
+    async fn get_user(&self, user_id: Uuid) -> StoreResult<Option<User>> {
+        let row = sqlx::query("SELECT id, created_at FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        row.map(|r| {
+            Ok(User {
+                id: r.try_get("id")?,
+                created_at: r.try_get("created_at")?,
+            })
+        })
+        .transpose()
+    }
+
+    async fn list_identities(&self, user_id: Uuid) -> StoreResult<Vec<IdentityRecord>> {
+        sqlx::query(
+            "SELECT user_id, kind, value, verified, created_at FROM identities
+             WHERE user_id = $1 ORDER BY created_at",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?
+        .iter()
+        .map(|r| {
+            Ok(IdentityRecord {
+                user_id: r.try_get("user_id")?,
+                identifier: Identifier::from_stored(kind_of(r)?, r.try_get("value")?),
+                verified: r.try_get("verified")?,
+                created_at: r.try_get("created_at")?,
+            })
+        })
+        .collect()
+    }
+
+    async fn find_identity(&self, id: &Identifier) -> StoreResult<Option<IdentityRecord>> {
+        let row = sqlx::query(
+            "SELECT user_id, verified, created_at FROM identities WHERE kind = $1 AND value = $2",
+        )
+        .bind(id.kind().as_str())
+        .bind(id.value())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|r| {
+            Ok(IdentityRecord {
+                user_id: r.try_get("user_id")?,
+                identifier: id.clone(),
+                verified: r.try_get("verified")?,
+                created_at: r.try_get("created_at")?,
+            })
+        })
+        .transpose()
+    }
+
+    async fn create_device(
+        &self,
+        user_id: Uuid,
+        name: &str,
+        platform: Platform,
+        now: DateTime<Utc>,
+    ) -> StoreResult<Device> {
+        let row = sqlx::query(&format!(
+            "INSERT INTO devices (id, user_id, name, platform, created_at, last_seen_at)
+             VALUES ($1, $2, $3, $4, $5, $5) RETURNING {DEVICE_COLS}"
+        ))
+        .bind(Uuid::new_v4())
+        .bind(user_id)
+        .bind(name)
+        .bind(platform.as_str())
+        .bind(now)
+        .fetch_one(&self.pool)
+        .await?;
+        device_from(&row)
+    }
+
+    async fn get_device(&self, device_id: Uuid) -> StoreResult<Option<Device>> {
+        sqlx::query(&format!("SELECT {DEVICE_COLS} FROM devices WHERE id = $1"))
+            .bind(device_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .as_ref()
+            .map(device_from)
+            .transpose()
+    }
+
+    async fn list_devices(&self, user_id: Uuid) -> StoreResult<Vec<Device>> {
+        sqlx::query(&format!(
+            "SELECT {DEVICE_COLS} FROM devices WHERE user_id = $1 ORDER BY created_at DESC, id DESC"
+        ))
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?
+        .iter()
+        .map(device_from)
+        .collect()
+    }
+
+    async fn touch_device(&self, device_id: Uuid, now: DateTime<Utc>) -> StoreResult<()> {
+        sqlx::query("UPDATE devices SET last_seen_at = $2 WHERE id = $1 AND last_seen_at < $2")
+            .bind(device_id)
+            .bind(now)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn revoke_device(&self, device_id: Uuid, now: DateTime<Utc>) -> StoreResult<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("UPDATE devices SET revoked_at = $2 WHERE id = $1 AND revoked_at IS NULL")
+            .bind(device_id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "UPDATE sessions SET revoked_at = $2 WHERE device_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(device_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn insert_session(
+        &self,
+        user_id: Uuid,
+        device_id: Uuid,
+        t: NewTokens,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "INSERT INTO sessions (id, user_id, device_id, access_hash, access_expires_at,
+                                   refresh_hash, refresh_expires_at, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        )
+        .bind(t.session_id)
+        .bind(user_id)
+        .bind(device_id)
+        .bind(&t.access_hash)
+        .bind(t.access_expires_at)
+        .bind(&t.refresh_hash)
+        .bind(t.refresh_expires_at)
+        .bind(t.created_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn find_session_by_access(
+        &self,
+        access_hash: &[u8],
+    ) -> StoreResult<Option<SessionRecord>> {
+        sqlx::query(&format!(
+            "SELECT {SESSION_COLS} FROM sessions WHERE access_hash = $1"
+        ))
+        .bind(access_hash)
+        .fetch_optional(&self.pool)
+        .await?
+        .as_ref()
+        .map(session_from)
+        .transpose()
+    }
+
+    async fn rotate_refresh(
+        &self,
+        refresh_hash: &[u8],
+        t: NewTokens,
+        now: DateTime<Utc>,
+    ) -> StoreResult<RotateOutcome> {
+        let mut tx = self.pool.begin().await?;
+        // Row lock serializes concurrent presentations of the same refresh token:
+        // exactly one rotates, every later one sees rotated_at and triggers reuse.
+        let Some(row) = sqlx::query(&format!(
+            "SELECT {SESSION_COLS} FROM sessions WHERE refresh_hash = $1 FOR UPDATE"
+        ))
+        .bind(refresh_hash)
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            tx.rollback().await?;
+            return Ok(RotateOutcome::Invalid);
+        };
+        let old = session_from(&row)?;
+        if old.rotated_at.is_some() {
+            sqlx::query(
+                "UPDATE sessions SET revoked_at = $2 WHERE device_id = $1 AND revoked_at IS NULL",
+            )
+            .bind(old.device_id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Ok(RotateOutcome::Reused {
+                device_id: old.device_id,
+            });
+        }
+        if old.revoked_at.is_some() || old.refresh_expires_at <= now {
+            tx.rollback().await?;
+            return Ok(RotateOutcome::Invalid);
+        }
+        sqlx::query("UPDATE sessions SET rotated_at = $2 WHERE id = $1")
+            .bind(old.id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        let row = sqlx::query(&format!(
+            "INSERT INTO sessions (id, user_id, device_id, access_hash, access_expires_at,
+                                   refresh_hash, refresh_expires_at, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING {SESSION_COLS}"
+        ))
+        .bind(t.session_id)
+        .bind(old.user_id)
+        .bind(old.device_id)
+        .bind(&t.access_hash)
+        .bind(t.access_expires_at)
+        .bind(&t.refresh_hash)
+        .bind(t.refresh_expires_at)
+        .bind(t.created_at)
+        .fetch_one(&mut *tx)
+        .await?;
+        let new = session_from(&row)?;
+        tx.commit().await?;
+        Ok(RotateOutcome::Rotated(new))
+    }
+
+    async fn put_email_code(&self, c: EmailCode) -> StoreResult<()> {
+        sqlx::query(
+            "INSERT INTO email_codes (email, salt, code_hash, expires_at, attempts, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (email) DO UPDATE SET salt = EXCLUDED.salt,
+               code_hash = EXCLUDED.code_hash, expires_at = EXCLUDED.expires_at,
+               attempts = EXCLUDED.attempts, created_at = EXCLUDED.created_at",
+        )
+        .bind(&c.email)
+        .bind(&c.salt)
+        .bind(&c.code_hash)
+        .bind(c.expires_at)
+        .bind(c.attempts)
+        .bind(c.created_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn bump_email_code_attempts(&self, email: &str) -> StoreResult<Option<EmailCode>> {
+        sqlx::query(
+            "UPDATE email_codes SET attempts = attempts + 1 WHERE email = $1
+             RETURNING email, salt, code_hash, expires_at, attempts, created_at",
+        )
+        .bind(email)
+        .fetch_optional(&self.pool)
+        .await?
+        .as_ref()
+        .map(email_code_from)
+        .transpose()
+    }
+
+    async fn consume_email_code(&self, email: &str, code_hash: &[u8]) -> StoreResult<bool> {
+        let r = sqlx::query("DELETE FROM email_codes WHERE email = $1 AND code_hash = $2")
+            .bind(email)
+            .bind(code_hash)
+            .execute(&self.pool)
+            .await?;
+        Ok(r.rows_affected() == 1)
+    }
+
+    async fn delete_email_code(&self, email: &str) -> StoreResult<()> {
+        sqlx::query("DELETE FROM email_codes WHERE email = $1")
+            .bind(email)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn purge_expired(&self, now: DateTime<Utc>) -> StoreResult<u64> {
+        let a = sqlx::query("DELETE FROM email_codes WHERE expires_at < $1")
+            .bind(now)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        let b = sqlx::query("DELETE FROM sessions WHERE refresh_expires_at < $1")
+            .bind(now - chrono::Duration::days(7))
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        Ok(a + b)
+    }
+}

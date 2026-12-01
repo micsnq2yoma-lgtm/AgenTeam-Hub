@@ -1,0 +1,6 @@
+/target
+.env
+config/hub.toml
+caddy_data/
+caddy_config/
+*.log
