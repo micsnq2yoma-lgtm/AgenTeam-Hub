@@ -1,0 +1,18 @@
+{
+	email {$ACME_EMAIL}
+}
+
+{$HUB_DOMAIN} {
+	request_body {
+		max_size 64KB
+	}
+	# Caddy overwrites X-Forwarded-For from untrusted clients, so the rightmost
+	# entry Hub sees is the real client IP (hub.toml: trust_proxy_headers = true).
+	reverse_proxy hub:8080
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		-Server
+	}
+	# No access log: it would record client IPs and paths for every request.
+}

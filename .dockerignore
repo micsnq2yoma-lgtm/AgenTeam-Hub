@@ -1,0 +1,5 @@
+target
+.git
+.env
+caddy_data
+caddy_config

@@ -1,0 +1,113 @@
+# AgenTeam Hub
+
+自建的 AgenTeam 上游服务。本仓库闭源（私有），目前只包含第一部分：**账号服务**——仅限受邀成员的手机短信 / 邮箱验证码登录、会话与设备管理。
+
+- API 契约以 [AgenTeam-Protocol](https://github.com/micsnq2yoma-lgtm/AgenTeam-Protocol) 的 `hub-api/auth.openapi.yaml` 为唯一权威；改接口先改契约。
+- Hub 不经手任何人的模型流量和第三方凭据，只做登录与设备。
+- 技术栈：Rust 1.92（`rust-toolchain.toml`）、axum、tokio、PostgreSQL（sqlx）、Docker Compose + Caddy。
+
+## 接口一览
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/v1/auth/sms/send` | `{phone}`，仅中国大陆手机号；验证码由阿里云号码认证服务生成并校验，Hub 不保存 |
+| POST | `/v1/auth/sms/verify` | `{phone, code, device}` → 登录，返回 token 与新设备 |
+| POST | `/v1/auth/email/send` | `{email}`，Hub 生成 6 位码，只存加盐哈希，10 分钟，最多 5 次尝试 |
+| POST | `/v1/auth/email/verify` | `{email, code, device}` → 登录 |
+| POST | `/v1/auth/refresh` | 轮换 refresh token；重复使用旧 token 会吊销该设备所有会话 |
+| POST | `/v1/auth/logout` | 注销当前设备 |
+| GET | `/v1/me` | 当前用户、登录方式、当前设备 id |
+| GET | `/v1/devices` | 设备列表（含已吊销） |
+| DELETE | `/v1/devices/{id}` | 吊销设备及其所有会话 |
+
+错误统一为 `{"error":{"code","message","retry_after_seconds?"}}`，`code` 列表见契约。客户端规则：只有 `401` 表示凭据失效。
+
+## 安全与防滥用要点
+
+- **仅受邀**：首次登录只有在邀请名单里的手机号 / 邮箱才会建号；否则 `403 not_invited`（邮箱在验证码正确后才返回，不泄露名单）。
+- **短信不发给陌生号码**：既未注册也未受邀的号码，`send` 返回同样的 202 但不真的发短信（省钱、防短信轰炸），这类号码 `verify` 永远是 `invalid_code`。可用 `sms_require_eligible_before_send = false` 关闭。
+- **频率限制**（`[auth]` 可调）：同一号码 / 邮箱 60 秒冷却、每 24 小时 10 次；同一 IP 每小时发送 30 次、校验 60 次；同一标识 15 分钟内失败 5 次即锁定；全站每 24 小时最多 300 条短信。
+- **响应不暴露账号是否存在**：限流先于名单判断，未知与已知标识得到相同响应和相同冷却。
+- **Token**：access 15 分钟、refresh 30 天，均为 256 位随机串，库里只存 SHA-256；邮箱验证码存 `HMAC(pepper, salt‖email‖code)`，比较用常量时间。
+- **日志**：手机号 / 邮箱只以脱敏形式出现（`+86 138****5678`、`a***@example.com`），从不记录验证码、token、请求体或请求头；有测试守护。
+- **其他**：请求体上限 16 KiB；不发送 CORS 头（客户端走 Rust reqwest，不是浏览器）；限流计数在进程内存中（单实例部署，重启会清零）。
+
+## 开发
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test                      # 内存存储 + 假短信/邮件 + 手动时钟，不需要数据库、网络或密钥
+HUB_TEST_DATABASE_URL=postgres://user@127.0.0.1/hub_test cargo test --test store_conformance
+                                # 可选：对真实 PostgreSQL 跑同一套存储一致性测试（每次用临时 schema）
+```
+
+本地运行服务：设置 `HUB_DATABASE_URL`、`HUB_CODE_PEPPER`（≥32 字符），可选 `HUB_CONFIG=config/hub.toml`；不配置配置文件时短信和邮件均为 `disabled`。
+
+## 部署（香港 2C4G 服务器）
+
+### 你需要准备的东西
+
+| 项目 | 说明 |
+|---|---|
+| 服务器 | 香港 2 核 4 GB、80–100 GB SSD、优化线路，Ubuntu 24.04；开放 80 / 443（TCP）和 443（UDP） |
+| 域名 | 一个子域名（如 `hub.example.com`）的 A 记录指向服务器 IP；Caddy 自动申请 Let's Encrypt 证书 |
+| 阿里云号码认证服务 | 已实名的阿里云账号开通"号码认证服务 → 短信认证"；记下控制台提供的**预置签名名称**和**模板 CODE**（以及模板变量）；建一个 **RAM 子用户**，只授予号码认证服务（Dypnsapi）短信认证相关权限，生成 AccessKey |
+| 发信 | 一个 SMTP 发信账号（阿里云邮件推送 / SES / Resend / Postmark 等）和发件域名（如 `mail.example.com`） |
+| 发件域名 DNS | **SPF**：按发信商要求加 TXT（如 `v=spf1 include:spf1.dm.aliyun.com -all`）；**DKIM**：添加发信商给的 DKIM TXT/CNAME；**DMARC**：`_dmarc.mail.example.com TXT "v=DMARC1; p=quarantine; rua=mailto:你的邮箱"`。缺任何一项，QQ / 163 邮箱很可能进垃圾箱 |
+| 隐私政策 | 写明收集手机号、邮箱和设备名，存放在香港 |
+
+### 步骤
+
+```sh
+# 1. 安装 Docker（官方脚本或发行版包），然后取代码
+sudo mkdir -p /opt/agenteam-hub && sudo chown $USER /opt/agenteam-hub
+git clone git@github.com:micsnq2yoma-lgtm/AgenTeam-Hub.git /opt/agenteam-hub
+cd /opt/agenteam-hub
+
+# 2. 配置
+cp .env.example .env && chmod 600 .env
+#    编辑 .env：HUB_DOMAIN、ACME_EMAIL、POSTGRES_PASSWORD（openssl rand -hex 24）、
+#    HUB_CODE_PEPPER（openssl rand -hex 32）、阿里云 AccessKey、SMTP 密码
+cp config/hub.example.toml config/hub.toml
+#    编辑 config/hub.toml：[sms] sign_name / template_code / template_param，
+#    [mail] smtp_host / smtp_port / smtp_tls / smtp_username / from
+
+# 3. 启动（首次会在服务器上编译，约数分钟）
+docker compose up -d --build
+docker compose logs -f hub          # 看到 "hub listening" 即可
+curl https://$HUB_DOMAIN/healthz    # ok
+
+# 4. 邀请成员（不需要网页后台）
+docker compose exec hub hub-admin invite add 13812345678 --note 张三
+docker compose exec hub hub-admin invite add alice@example.com
+docker compose exec hub hub-admin invite list
+docker compose exec hub hub-admin invite revoke alice@example.com
+
+# 5. 每日备份（再把 backups/ 同步到 OSS 或任意 S3）
+crontab -e   # 17 3 * * * cd /opt/agenteam-hub && ./deploy/backup.sh >> backups/backup.log 2>&1
+```
+
+升级：`git pull && docker compose up -d --build`（数据库迁移在启动时自动执行）。
+
+### 首次上线自检
+
+1. 用自己的手机号（已邀请）调用 `/v1/auth/sms/send`，确认收到短信且签名 / 模板正确；再 `verify` 登录。
+2. 用一个未邀请号码调用 `send`：应返回 202 且**不**收到短信。
+3. 邮箱登录一次，检查邮件是否进收件箱、邮件头里 SPF / DKIM / DMARC 均为 pass。
+4. `docker compose logs hub` 中只应看到脱敏的手机号 / 邮箱。
+
+## 目录
+
+```
+crates/hub/src/
+  service.rs      业务逻辑（登录、限流、会话、设备）
+  http.rs         axum 路由与提取器
+  store/          Store trait；memory.rs（测试）与 postgres.rs
+  sms/            SmsVerifier trait；aliyun.rs（号码认证服务）与 acs3.rs（签名）
+  mail/           MailSender trait；SMTP 实现
+  admin.rs        hub-admin 邀请命令
+crates/hub/migrations/  数据库迁移
+config/hub.example.toml 配置模板
+deploy/                 Caddyfile、备份脚本
+```

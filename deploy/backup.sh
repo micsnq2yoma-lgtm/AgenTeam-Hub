@@ -1,0 +1,10 @@
+#!/usr/bin/env sh
+# Daily logical backup of the Hub database. Example cron (as the deploy user):
+#   17 3 * * * cd /opt/agenteam-hub && ./deploy/backup.sh >> backups/backup.log 2>&1
+# Ship ./backups to object storage (OSS / any S3) with your tool of choice.
+set -eu
+mkdir -p backups
+ts=$(date -u +%Y%m%dT%H%M%SZ)
+docker compose exec -T postgres pg_dump -U hub -d hub --format=custom > "backups/hub-$ts.dump"
+find backups -name 'hub-*.dump' -mtime +14 -delete
+echo "backup ok: backups/hub-$ts.dump"

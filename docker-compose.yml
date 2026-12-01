@@ -1,0 +1,72 @@
+# AgenTeam Hub: hub + PostgreSQL + Caddy (automatic Let's Encrypt TLS).
+# Secrets come from .env (git-ignored); see .env.example and README.md.
+name: agenteam-hub
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: hub
+      POSTGRES_DB: hub
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hub -d hub"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks: [internal]
+    # 2C4G host: leave most memory to the OS page cache.
+    shm_size: 128mb
+
+  hub:
+    build: .
+    image: agenteam-hub:latest
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      HUB_CONFIG: /etc/hub/hub.toml
+      HUB_DATABASE_URL: postgres://hub:${POSTGRES_PASSWORD}@postgres:5432/hub
+      HUB_CODE_PEPPER: ${HUB_CODE_PEPPER:?set HUB_CODE_PEPPER in .env}
+      ALIBABA_CLOUD_ACCESS_KEY_ID: ${ALIBABA_CLOUD_ACCESS_KEY_ID:-}
+      ALIBABA_CLOUD_ACCESS_KEY_SECRET: ${ALIBABA_CLOUD_ACCESS_KEY_SECRET:-}
+      HUB_SMTP_PASSWORD: ${HUB_SMTP_PASSWORD:-}
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - ./config/hub.toml:/etc/hub/hub.toml:ro
+    expose: ["8080"]
+    # `internal` reaches PostgreSQL; `edge` gives egress to Aliyun / SMTP and Caddy.
+    networks: [internal, edge]
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on: [hub]
+    environment:
+      HUB_DOMAIN: ${HUB_DOMAIN:?set HUB_DOMAIN in .env}
+      ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL in .env}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks: [edge]
+
+networks:
+  internal:
+    internal: true
+  edge: {}
+
+volumes:
+  pgdata: {}
+  caddy_data: {}
+  caddy_config: {}
