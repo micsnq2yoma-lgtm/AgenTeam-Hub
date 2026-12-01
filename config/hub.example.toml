@@ -1,0 +1,56 @@
+# AgenTeam Hub configuration. Copy to config/hub.toml and edit.
+# Secrets never go in this file: the *_env keys name environment variables
+# (set them in .env, which is git-ignored).
+
+listen = "0.0.0.0:8080"
+# true only behind the bundled Caddy (or another proxy that sets X-Forwarded-For).
+trust_proxy_headers = true
+log_format = "json"
+# Env var with a random string of at least 32 characters (openssl rand -hex 32).
+code_pepper_env = "HUB_CODE_PEPPER"
+
+[database]
+url_env = "HUB_DATABASE_URL"
+max_connections = 10
+
+[auth]
+access_ttl_seconds = 900            # 15 min
+refresh_ttl_seconds = 2592000       # 30 days
+email_code_ttl_seconds = 600        # 10 min
+email_code_max_attempts = 5
+send_cooldown_seconds = 60          # same phone/email
+send_daily_cap = 10                 # same phone/email per 24 h
+ip_send_hourly_cap = 30
+ip_verify_hourly_cap = 60
+verify_fail_limit = 5               # failed verifies per identifier ...
+verify_fail_window_seconds = 900    # ... per 15 min, then locked
+sms_global_daily_cap = 300          # cost circuit breaker for the whole server
+sms_require_eligible_before_send = true
+
+[sms]
+# Aliyun 号码认证服务 (PNVS) → 短信认证. "disabled" makes SMS endpoints return 502.
+provider = "aliyun"
+endpoint = "https://dypnsapi.aliyuncs.com"
+access_key_id_env = "ALIBABA_CLOUD_ACCESS_KEY_ID"
+access_key_secret_env = "ALIBABA_CLOUD_ACCESS_KEY_SECRET"
+# Use the preset signature and template shown in the PNVS console for
+# individual developers (短信认证 → 签名 / 模板). Placeholders below.
+sign_name = "REPLACE_WITH_PRESET_SIGN_NAME"
+template_code = "REPLACE_WITH_PRESET_TEMPLATE_CODE"
+# ##code## is replaced by Aliyun with the generated code. Adjust the other variables
+# to what the chosen template declares.
+template_param = '{"code":"##code##","min":"5"}'
+# scheme_name = "agenteam"
+code_length = 6
+valid_time_seconds = 300
+interval_seconds = 60
+
+[mail]
+provider = "smtp"
+smtp_host = "smtpdm.aliyun.com"     # or your provider's SMTP host
+smtp_port = 465
+smtp_tls = "implicit"               # "implicit" (465) or "starttls" (587)
+smtp_username = "no-reply@mail.example.com"
+smtp_password_env = "HUB_SMTP_PASSWORD"
+from = "AgenTeam <no-reply@mail.example.com>"
+subject = "AgenTeam 登录验证码"

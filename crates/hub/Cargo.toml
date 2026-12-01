@@ -6,6 +6,14 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[[bin]]
+name = "hub-server"
+path = "src/bin/hub-server.rs"
+
+[[bin]]
+name = "hub-admin"
+path = "src/bin/hub-admin.rs"
+
 [dependencies]
 anyhow = "1.0.105"
 async-trait = "0.1.92"

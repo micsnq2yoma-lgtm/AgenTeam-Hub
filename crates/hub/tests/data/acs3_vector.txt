@@ -1,0 +1,1 @@
+ACS3-HMAC-SHA256 Credential=testAccessKeyId,SignedHeaders=host;x-acs-action;x-acs-content-sha256;x-acs-date;x-acs-signature-nonce;x-acs-version,Signature=a0911a29e87b67614e70c9d7ab8ced9b1de4f45b1c6071ec0b44b7049fcc5d7d

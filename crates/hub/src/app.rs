@@ -1,0 +1,84 @@
+//! Wiring from `Config` to a running service.
+
+use std::sync::Arc;
+
+use anyhow::Context as _;
+
+use crate::clock::SystemClock;
+use crate::config::{secret_from_env, Config, MailProvider, SmsProvider};
+use crate::mail::{DisabledMail, MailSender, SmtpConfig, SmtpMailer};
+use crate::service::AuthService;
+use crate::sms::{AliyunPnvs, AliyunPnvsConfig, DisabledSms, SmsVerifier};
+use crate::store::{PgStore, Store};
+
+pub async fn connect_store(cfg: &Config) -> anyhow::Result<PgStore> {
+    let url = secret_from_env(&cfg.database.url_env)?;
+    let store = PgStore::connect(&url, cfg.database.max_connections).await?;
+    store.migrate().await?;
+    Ok(store)
+}
+
+pub fn build_sms(cfg: &Config) -> anyhow::Result<Arc<dyn SmsVerifier>> {
+    Ok(match cfg.sms.provider {
+        SmsProvider::Disabled => {
+            tracing::warn!("SMS provider disabled; SMS login will fail");
+            Arc::new(DisabledSms)
+        }
+        SmsProvider::Aliyun => {
+            let s = &cfg.sms;
+            Arc::new(AliyunPnvs::new(AliyunPnvsConfig {
+                endpoint: s.endpoint.clone(),
+                access_key_id: secret_from_env(&s.access_key_id_env)?,
+                access_key_secret: secret_from_env(&s.access_key_secret_env)?,
+                sign_name: s.sign_name.clone(),
+                template_code: s.template_code.clone(),
+                template_param: s.template_param.clone(),
+                scheme_name: s.scheme_name.clone(),
+                code_length: s.code_length,
+                valid_time_seconds: s.valid_time_seconds,
+                interval_seconds: s.interval_seconds,
+            })?)
+        }
+    })
+}
+
+pub fn build_mail(cfg: &Config) -> anyhow::Result<Arc<dyn MailSender>> {
+    Ok(match cfg.mail.provider {
+        MailProvider::Disabled => {
+            tracing::warn!("mail provider disabled; email login will fail");
+            Arc::new(DisabledMail)
+        }
+        MailProvider::Smtp => {
+            let m = &cfg.mail;
+            Arc::new(SmtpMailer::new(SmtpConfig {
+                host: m.smtp_host.clone(),
+                port: m.smtp_port,
+                tls: m.smtp_tls,
+                username: m.smtp_username.clone(),
+                password: secret_from_env(&m.smtp_password_env)?,
+                from: m.from.clone(),
+                subject: m.subject.clone(),
+            })?)
+        }
+    })
+}
+
+pub fn pepper(cfg: &Config) -> anyhow::Result<Vec<u8>> {
+    let p = secret_from_env(&cfg.code_pepper_env)?;
+    if p.len() < 32 {
+        anyhow::bail!("{} must be at least 32 characters", cfg.code_pepper_env);
+    }
+    Ok(p.into_bytes())
+}
+
+pub async fn build_service(cfg: &Config) -> anyhow::Result<Arc<AuthService>> {
+    let store: Arc<dyn Store> = Arc::new(connect_store(cfg).await.context("database")?);
+    Ok(Arc::new(AuthService::new(
+        store,
+        build_sms(cfg).context("sms")?,
+        build_mail(cfg).context("mail")?,
+        Arc::new(SystemClock),
+        cfg.auth.clone(),
+        pepper(cfg)?,
+    )))
+}

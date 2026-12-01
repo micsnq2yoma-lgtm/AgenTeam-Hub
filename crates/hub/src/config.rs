@@ -1,0 +1,223 @@
+//! Configuration: a TOML file (path in `HUB_CONFIG`, optional) plus environment.
+//!
+//! Secrets are never read from the TOML file. The file names the environment
+//! variables that hold them (`*_env` keys), so the file can be committed or baked
+//! into an image safely.
+
+use std::net::SocketAddr;
+use std::path::Path;
+
+use anyhow::{bail, Context as _};
+use serde::Deserialize;
+
+use crate::mail::SmtpTls;
+use crate::service::AuthPolicy;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub listen: SocketAddr,
+    pub trust_proxy_headers: bool,
+    /// `json` (production) or `pretty`.
+    pub log_format: String,
+    /// Env var holding the email-code HMAC pepper (≥ 32 chars).
+    pub code_pepper_env: String,
+    pub database: DatabaseConfig,
+    pub auth: AuthPolicy,
+    pub sms: SmsConfig,
+    pub mail: MailConfig,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            listen: "0.0.0.0:8080".parse().expect("valid addr"),
+            trust_proxy_headers: false,
+            log_format: "json".into(),
+            code_pepper_env: "HUB_CODE_PEPPER".into(),
+            database: DatabaseConfig::default(),
+            auth: AuthPolicy::default(),
+            sms: SmsConfig::default(),
+            mail: MailConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DatabaseConfig {
+    /// Env var holding the PostgreSQL URL (it contains a password).
+    pub url_env: String,
+    pub max_connections: u32,
+}
+
+impl Default for DatabaseConfig {
+    fn default() -> Self {
+        DatabaseConfig {
+            url_env: "HUB_DATABASE_URL".into(),
+            max_connections: 10,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SmsProvider {
+    Aliyun,
+    Disabled,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SmsConfig {
+    pub provider: SmsProvider,
+    pub endpoint: String,
+    pub access_key_id_env: String,
+    pub access_key_secret_env: String,
+    pub sign_name: String,
+    pub template_code: String,
+    pub template_param: String,
+    pub scheme_name: Option<String>,
+    pub code_length: u8,
+    pub valid_time_seconds: u64,
+    pub interval_seconds: u64,
+}
+
+impl Default for SmsConfig {
+    fn default() -> Self {
+        SmsConfig {
+            provider: SmsProvider::Disabled,
+            endpoint: crate::sms::aliyun::DEFAULT_ENDPOINT.into(),
+            access_key_id_env: "ALIBABA_CLOUD_ACCESS_KEY_ID".into(),
+            access_key_secret_env: "ALIBABA_CLOUD_ACCESS_KEY_SECRET".into(),
+            sign_name: String::new(),
+            template_code: String::new(),
+            template_param: r###"{"code":"##code##","min":"5"}"###.into(),
+            scheme_name: None,
+            code_length: 6,
+            valid_time_seconds: 300,
+            interval_seconds: 60,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MailProvider {
+    Smtp,
+    Disabled,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MailConfig {
+    pub provider: MailProvider,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub smtp_tls: SmtpTls,
+    pub smtp_username: String,
+    pub smtp_password_env: String,
+    /// e.g. `AgenTeam <no-reply@mail.example.com>`
+    pub from: String,
+    pub subject: String,
+}
+
+impl Default for MailConfig {
+    fn default() -> Self {
+        MailConfig {
+            provider: MailProvider::Disabled,
+            smtp_host: String::new(),
+            smtp_port: 465,
+            smtp_tls: SmtpTls::Implicit,
+            smtp_username: String::new(),
+            smtp_password_env: "HUB_SMTP_PASSWORD".into(),
+            from: String::new(),
+            subject: "AgenTeam 登录验证码".into(),
+        }
+    }
+}
+
+impl Config {
+    /// Load from `HUB_CONFIG` (if set) and apply `HUB_LISTEN` override.
+    pub fn load() -> anyhow::Result<Self> {
+        let mut cfg = match std::env::var_os("HUB_CONFIG") {
+            Some(p) => Self::from_file(Path::new(&p))?,
+            None => Config::default(),
+        };
+        if let Ok(listen) = std::env::var("HUB_LISTEN") {
+            cfg.listen = listen.parse().context("HUB_LISTEN")?;
+        }
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn from_file(path: &Path) -> anyhow::Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("reading config {}", path.display()))?;
+        Self::from_toml(&text).with_context(|| format!("parsing config {}", path.display()))
+    }
+
+    pub fn from_toml(text: &str) -> anyhow::Result<Self> {
+        Ok(toml::from_str(text)?)
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let a = &self.auth;
+        if a.access_ttl_seconds <= 0
+            || a.refresh_ttl_seconds <= a.access_ttl_seconds
+            || a.email_code_ttl_seconds <= 0
+            || a.email_code_max_attempts <= 0
+            || a.send_cooldown_seconds <= 0
+            || a.send_daily_cap == 0
+            || a.ip_send_hourly_cap == 0
+            || a.ip_verify_hourly_cap == 0
+            || a.verify_fail_limit == 0
+            || a.verify_fail_window_seconds <= 0
+            || a.sms_global_daily_cap == 0
+        {
+            bail!("[auth] values must be positive and refresh_ttl > access_ttl");
+        }
+        if self.sms.provider == SmsProvider::Aliyun
+            && (self.sms.sign_name.is_empty() || self.sms.template_code.is_empty())
+        {
+            bail!("[sms] provider = \"aliyun\" requires sign_name and template_code");
+        }
+        if !(4..=8).contains(&self.sms.code_length) {
+            bail!("[sms] code_length must be 4..=8");
+        }
+        if self.mail.provider == MailProvider::Smtp
+            && (self.mail.smtp_host.is_empty() || self.mail.from.is_empty())
+        {
+            bail!("[mail] provider = \"smtp\" requires smtp_host and from");
+        }
+        Ok(())
+    }
+}
+
+/// Read a required secret from the environment variable `name`.
+pub fn secret_from_env(name: &str) -> anyhow::Result<String> {
+    match std::env::var(name) {
+        Ok(v) if !v.trim().is_empty() => Ok(v),
+        _ => bail!("environment variable {name} is required but not set"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn example_config_parses_and_validates() {
+        let cfg = Config::from_toml(include_str!("../../../config/hub.example.toml")).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.sms.provider, SmsProvider::Aliyun);
+        assert_eq!(cfg.auth.send_cooldown_seconds, 60);
+    }
+
+    #[test]
+    fn defaults_validate_and_unknown_keys_fail() {
+        Config::default().validate().unwrap();
+        assert!(Config::from_toml("listen = \"127.0.0.1:1\"\nbogus = 1").is_err());
+        assert!(Config::from_toml("[sms]\naccess_key_secret = \"x\"").is_err());
+    }
+}
