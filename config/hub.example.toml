@@ -25,7 +25,8 @@ ip_verify_hourly_cap = 60
 verify_fail_limit = 5               # failed verifies per identifier ...
 verify_fail_window_seconds = 900    # ... per 15 min, then locked
 sms_global_daily_cap = 300          # cost circuit breaker for the whole server
-sms_require_eligible_before_send = true
+sms_require_eligible_before_send = true     # no SMS to numbers neither registered nor invited
+email_require_eligible_before_send = true   # same for email: protects sender-domain reputation
 
 [sms]
 # Aliyun 号码认证服务 (PNVS) → 短信认证. "disabled" makes SMS endpoints return 502.

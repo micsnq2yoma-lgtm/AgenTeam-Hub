@@ -24,8 +24,9 @@
 
 ## 安全与防滥用要点
 
-- **仅受邀**：首次登录只有在邀请名单里的手机号 / 邮箱才会建号；否则 `403 not_invited`（邮箱在验证码正确后才返回，不泄露名单）。
-- **短信不发给陌生号码**：既未注册也未受邀的号码，`send` 返回同样的 202 但不真的发短信（省钱、防短信轰炸），这类号码 `verify` 永远是 `invalid_code`。可用 `sms_require_eligible_before_send = false` 关闭。
+- **仅受邀**：首次登录只有在邀请名单里的手机号 / 邮箱才会建号。默认不给陌生标识发码（见下条），`403 not_invited` 只出现在发码后邀请被撤销等情况，且总在验证码正确之后，不泄露名单。
+- **短信和邮件都不发给陌生标识**：既未注册也未受邀的号码 / 邮箱，`send` 返回同样的 202 和同样的冷却，但不真的发送（短信省钱、防轰炸；邮件保护发信域名信誉），这类标识 `verify` 永远是 `invalid_code`。可分别用 `sms_require_eligible_before_send = false`、`email_require_eligible_before_send = false` 关闭。
+- **阿里云核验结果**：只有 `Code=OK` 且 `VerifyResult=PASS` 才算通过；`VerifyResult=UNKNOWN` 或 `isv.ValidateFail` 是验证码错误。欠费（`isv.OUT_OF_SERVICE`）、限流（`isp.QPS_LIMIT`、`isv.BUSINESS_LIMIT_CONTROL`、`biz.FREQUENCY`）、签名 / 模板缺失等返回 `upstream_unavailable`，不计入用户失败次数，不会因账户问题锁住成员。
 - **频率限制**（`[auth]` 可调）：同一号码 / 邮箱 60 秒冷却、每 24 小时 10 次；同一 IP 每小时发送 30 次、校验 60 次；同一标识 15 分钟内失败 5 次即锁定；全站每 24 小时最多 300 条短信。
 - **响应不暴露账号是否存在**：限流先于名单判断，未知与已知标识得到相同响应和相同冷却。
 - **Token**：access 15 分钟、refresh 30 天，均为 256 位随机串，库里只存 SHA-256；邮箱验证码存 `HMAC(pepper, salt‖email‖code)`，比较用常量时间。

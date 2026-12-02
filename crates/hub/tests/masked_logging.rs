@@ -50,14 +50,14 @@ async fn identifiers_codes_and_tokens_never_reach_logs() {
     h.invite(email).await;
     h.invite(phone).await;
 
-    // Email: wrong code, right code, not-invited, mail failure.
+    // Email: wrong code, right code, uninvited (skipped send + guess), mail failure.
     h.email_send(email).await;
     let ecode = h.mail.last_code(email).unwrap();
     h.email_verify(email, &wrong_code(&ecode)).await;
     let g = h.email_login_with_code(email, &ecode).await;
     h.email_send("stranger.person@example.com").await;
-    let scode = h.mail.last_code("stranger.person@example.com").unwrap();
-    h.email_verify("stranger.person@example.com", &scode).await;
+    h.email_verify("stranger.person@example.com", "123456")
+        .await;
     h.mail.set_fail(true);
     h.advance(61);
     h.email_send(email).await;
@@ -99,7 +99,6 @@ async fn identifiers_codes_and_tokens_never_reach_logs() {
         "8613812345678",
         "13987654321",
         ecode.as_str(),
-        scode.as_str(),
         pcode.as_str(),
         rt.as_str(),
         at.as_str(),

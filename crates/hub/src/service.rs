@@ -2,8 +2,9 @@
 //!
 //! Enumeration resistance: `send` performs format validation and rate limiting
 //! *before* looking at whether the identifier is known, records the attempt either
-//! way, and returns the same body. Only after a correct code proves ownership does a
-//! caller learn `not_invited`.
+//! way, and returns the same body. By default neither SMS nor email is delivered to
+//! an identifier that is neither registered nor invited (cost, abuse and sender
+//! reputation); `not_invited` remains for an invite revoked after the code was sent.
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -50,6 +51,11 @@ pub struct AuthPolicy {
     /// nor invited; the API response is identical. Prevents paying for and
     /// SMS-bombing arbitrary numbers. Such numbers can never verify.
     pub sms_require_eligible_before_send: bool,
+    /// Same rule for email (default true): an address that is neither registered
+    /// nor invited gets the identical 202 but no email. Prevents using Hub to send
+    /// login mail to strangers, which costs sender-domain reputation. Such an
+    /// address holds no code, so its verify is always `invalid_code`.
+    pub email_require_eligible_before_send: bool,
     /// Do not write `last_seen_at` more often than this.
     pub touch_interval_seconds: i64,
 }
@@ -69,6 +75,7 @@ impl Default for AuthPolicy {
             verify_fail_window_seconds: 15 * 60,
             sms_global_daily_cap: 300,
             sms_require_eligible_before_send: true,
+            email_require_eligible_before_send: true,
             touch_interval_seconds: 60,
         }
     }
@@ -192,8 +199,18 @@ impl AuthService {
         let email = Identifier::email(raw_email)?;
         let now = self.clock.now();
         self.check_send_limits(&email, ip, now)?;
-        // Email is cheap, so every address gets a real code; ownership is proven
-        // before the invite check, which keeps `not_invited` from leaking anything.
+        let sent = CodeSent {
+            cooldown_seconds: self.policy.send_cooldown_seconds as u64,
+            expires_in_seconds: self.policy.email_code_ttl_seconds as u64,
+        };
+        // Limits are recorded above for every address, so a skipped send is
+        // indistinguishable from a real one in both response and cooldown.
+        if self.policy.email_require_eligible_before_send
+            && !self.store.is_login_eligible(&email).await?
+        {
+            tracing::info!(identifier = %email, "email send skipped: not registered or invited");
+            return Ok(sent);
+        }
         let code = crypto::numeric_code(6);
         let salt = crypto::random_salt();
         let code_hash = crypto::email_code_hash(&self.pepper, &salt, email.value(), &code);
@@ -220,10 +237,7 @@ impl AuthService {
             return Err(ApiError::new(ErrorCode::UpstreamUnavailable));
         }
         tracing::info!(identifier = %email, "email code sent");
-        Ok(CodeSent {
-            cooldown_seconds: self.policy.send_cooldown_seconds as u64,
-            expires_in_seconds: self.policy.email_code_ttl_seconds as u64,
-        })
+        Ok(sent)
     }
 
     // ---------------------------------------------------------------- verify

@@ -52,8 +52,27 @@ async fn email_first_login_creates_account_only_from_invite() {
 }
 
 #[tokio::test]
-async fn uninvited_email_is_rejected_after_proving_ownership() {
+async fn email_to_uninvited_address_is_not_sent_and_cannot_verify() {
     let h = Harness::new();
+    let r = h.email_send("bob@example.com").await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    assert!(
+        h.mail.last_code("bob@example.com").is_none(),
+        "no login mail to strangers"
+    );
+    let r = h.email_verify("bob@example.com", "123456").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(r.code(), "invalid_code");
+    let id = Identifier::email("bob@example.com").unwrap();
+    assert!(h.store.find_identity(&id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn ungated_email_rejects_uninvited_only_after_proving_ownership() {
+    let h = Harness::with_policy(AuthPolicy {
+        email_require_eligible_before_send: false,
+        ..AuthPolicy::default()
+    });
     let r = h.email_send("bob@example.com").await;
     assert_eq!(r.status, StatusCode::ACCEPTED);
     let code = h.mail.last_code("bob@example.com").unwrap();
@@ -68,15 +87,20 @@ async fn uninvited_email_is_rejected_after_proving_ownership() {
 async fn revoked_invite_no_longer_admits() {
     let h = Harness::new();
     h.invite(EMAIL).await;
+    h.email_send(EMAIL).await;
+    let code = h.mail.last_code(EMAIL).unwrap();
+    // Revoked after the code was delivered: proof of ownership still cannot admit.
     let id = Identifier::email(EMAIL).unwrap();
     assert!(h
         .store
         .revoke_invite(&id, chrono::Utc::now())
         .await
         .unwrap());
-    h.email_send(EMAIL).await;
-    let code = h.mail.last_code(EMAIL).unwrap();
     assert_eq!(h.email_verify(EMAIL, &code).await.code(), "not_invited");
+    // And a revoked invite no longer receives new codes.
+    h.advance(61);
+    h.email_send(EMAIL).await;
+    assert_eq!(h.mail.sent_count(), 1);
 }
 
 #[tokio::test]
@@ -146,6 +170,24 @@ async fn sms_rejects_non_mainland_and_malformed_numbers() {
 }
 
 #[tokio::test]
+async fn sms_provider_outage_on_check_is_upstream_error_and_never_locks_out() {
+    let h = Harness::new();
+    h.invite(PHONE).await;
+    h.sms_send(PHONE).await;
+    let code = h.sms.code_for(&Identifier::phone(PHONE).unwrap()).unwrap();
+    // An account problem (arrears, throttling) must not look like user error, and
+    // more attempts than the lockout limit must not lock the member out.
+    h.sms.set_fail_checks(true);
+    for _ in 0..7 {
+        let r = h.sms_verify(PHONE, &code).await;
+        assert_eq!(r.code(), "upstream_unavailable");
+    }
+    h.sms.set_fail_checks(false);
+    let r = h.sms_verify(PHONE, &code).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+}
+
+#[tokio::test]
 async fn sms_wrong_code_then_lockout_then_recovery() {
     let h = Harness::new();
     h.invite(PHONE).await;
@@ -204,6 +246,8 @@ async fn global_sms_budget_caps_real_sends() {
 async fn email_code_is_stored_only_as_salted_hash() {
     let mem = Arc::new(MemoryStore::new());
     let h = Harness::with(mem.clone(), AuthPolicy::default());
+    h.invite(EMAIL).await;
+    h.invite("carol@example.com").await;
     h.email_send(EMAIL).await;
     let code = h.mail.last_code(EMAIL).unwrap();
     let rec = mem.email_code_snapshot(EMAIL).unwrap();
@@ -296,6 +340,7 @@ async fn new_email_code_replaces_previous_one() {
 async fn mail_failure_is_upstream_error_and_leaves_no_code() {
     let mem = Arc::new(MemoryStore::new());
     let h = Harness::with(mem.clone(), AuthPolicy::default());
+    h.invite(EMAIL).await;
     h.mail.set_fail(true);
     let r = h.email_send(EMAIL).await;
     assert_eq!(r.code(), "upstream_unavailable");

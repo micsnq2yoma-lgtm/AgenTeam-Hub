@@ -69,6 +69,7 @@ struct FakeSmsState {
     codes: HashMap<String, String>,
     sent: Vec<String>,
     fail_sends: bool,
+    fail_checks: bool,
 }
 
 impl FakeSms {
@@ -94,6 +95,11 @@ impl FakeSms {
     pub fn set_fail_sends(&self, fail: bool) {
         self.state.lock().expect("poisoned").fail_sends = fail;
     }
+
+    /// Make checks fail like a provider outage (e.g. arrears), not a wrong code.
+    pub fn set_fail_checks(&self, fail: bool) {
+        self.state.lock().expect("poisoned").fail_checks = fail;
+    }
 }
 
 #[async_trait]
@@ -114,6 +120,12 @@ impl SmsVerifier for FakeSms {
 
     async fn check_code(&self, phone: &Identifier, code: &str) -> Result<SmsCheck, SmsError> {
         let mut s = self.state.lock().expect("poisoned");
+        if s.fail_checks {
+            return Err(SmsError::Rejected {
+                code: "isv.OUT_OF_SERVICE".into(),
+                http_status: 200,
+            });
+        }
         match s.codes.get(phone.value()) {
             Some(c) if crate::crypto::ct_eq(c.as_bytes(), code.as_bytes()) => {
                 // Provider codes are single-use.

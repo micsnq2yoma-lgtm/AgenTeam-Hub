@@ -9,12 +9,19 @@
 //! `alibabacloud_tea_openapi` 0.4.8 (ACS3-HMAC-SHA256 signing, default endpoint
 //! `dypnsapi.aliyuncs.com` for the "central" endpoint rule).
 //!
-//! UNVERIFIED (Aliyun docs were not reachable from the build environment):
-//! * the exact preset `SignName` / `TemplateCode` values available to individual
-//!   developers and the variables their templates expect — both are configuration;
-//! * the full list of business error codes (e.g. throttling codes) — any non-`OK`
-//!   code is surfaced as an upstream failure and logged;
-//! * how a wrong code is reported by `CheckSmsVerifyCode` (see `check_code`).
+//! Code-check semantics follow the Aliyun API reference (2026-12): a wrong code is
+//! a *successful* request — `Code=OK` with `Model.VerifyResult=UNKNOWN`; only
+//! `VerifyResult=PASS` proves the code. A non-`OK` `Code` means the request itself
+//! failed (`isv.OUT_OF_SERVICE` arrears, `isp.QPS_LIMIT`, `isv.BUSINESS_LIMIT_CONTROL`,
+//! `biz.FREQUENCY`, missing sign/template, RAM denial, ...). Those are outages, not
+//! user mistakes, so they must never count toward a user's failure lockout. The one
+//! exception is `isv.ValidateFail`, which the return-code reference documents as
+//! "wrong / expired / superseded code".
+//! https://help.aliyun.com/zh/pnvs/developer-reference/api-dypnsapi-2017-05-25-checksmsverifycode
+//! https://help.aliyun.com/zh/pnvs/developer-reference/api-return-code
+//!
+//! Still configuration, not code: the preset `SignName` / `TemplateCode` values and
+//! the variables their templates expect.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -29,6 +36,8 @@ use crate::identity::Identifier;
 
 pub const API_VERSION: &str = "2017-05-25";
 pub const DEFAULT_ENDPOINT: &str = "https://dypnsapi.aliyuncs.com";
+/// The only non-`OK` code that means the user's code was wrong (see module docs).
+const WRONG_CODE_ERROR: &str = "isv.ValidateFail";
 
 #[derive(Clone)]
 pub struct AliyunPnvsConfig {
@@ -206,13 +215,11 @@ impl SmsVerifier for AliyunPnvs {
         q.insert("VerifyCode".into(), code.to_string());
         let body = match self.call("CheckSmsVerifyCode", q).await {
             Ok(b) => b,
-            // UNVERIFIED: whether a wrong code comes back as `Code=OK` with
-            // `VerifyResult!=PASS` or as a business error with HTTP 200. Treat a
-            // well-formed HTTP 200 business rejection as a failed check so users see
-            // `invalid_code` rather than an outage; auth/throttle errors are non-200.
-            Err(SmsError::Rejected {
-                http_status: 200, ..
-            }) => return Ok(SmsCheck::Fail),
+            // Documented wrong-code business error; every other rejection is an
+            // upstream failure (arrears, throttling, configuration) and propagates.
+            Err(SmsError::Rejected { code, .. }) if code == WRONG_CODE_ERROR => {
+                return Ok(SmsCheck::Fail)
+            }
             Err(e) => return Err(e),
         };
         let pass = body

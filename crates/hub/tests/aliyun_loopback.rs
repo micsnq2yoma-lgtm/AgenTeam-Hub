@@ -86,6 +86,18 @@ async fn handler(
             ),
         );
     }
+    if mode == "arrears" {
+        return (
+            StatusCode::OK,
+            Json(json!({ "Code": "isv.OUT_OF_SERVICE", "Message": "业务停机", "Success": false })),
+        );
+    }
+    if mode == "validate_fail" {
+        return (
+            StatusCode::OK,
+            Json(json!({ "Code": "isv.ValidateFail", "Message": "验证失败", "Success": false })),
+        );
+    }
     if mode == "auth" {
         return (
             StatusCode::FORBIDDEN,
@@ -190,7 +202,25 @@ async fn provider_errors_are_classified() {
             http_status: 200
         })
     );
-    // A business rejection on check is treated as a failed check, not an outage.
+    // Throttling and arrears are outages, never a user's wrong code: counting them
+    // as failures would lock every member out during an account problem.
+    assert_eq!(
+        pnvs.check_code(&phone, "424242").await,
+        Err(SmsError::Rejected {
+            code: "biz.FREQUENCY".into(),
+            http_status: 200
+        })
+    );
+    *mock.mode.lock().unwrap() = "arrears";
+    assert_eq!(
+        pnvs.check_code(&phone, "424242").await,
+        Err(SmsError::Rejected {
+            code: "isv.OUT_OF_SERVICE".into(),
+            http_status: 200
+        })
+    );
+    // The documented wrong/expired/superseded-code rejection is a failed check.
+    *mock.mode.lock().unwrap() = "validate_fail";
     assert_eq!(pnvs.check_code(&phone, "424242").await, Ok(SmsCheck::Fail));
     *mock.mode.lock().unwrap() = "auth";
     assert!(matches!(
