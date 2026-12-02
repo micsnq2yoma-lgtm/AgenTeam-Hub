@@ -55,3 +55,9 @@ smtp_username = "no-reply@mail.example.com"
 smtp_password_env = "HUB_SMTP_PASSWORD"
 from = "AgenTeam <no-reply@mail.example.com>"
 subject = "AgenTeam 登录验证码"
+
+[skills]
+# Ed25519 public keys AgenTeam-Skills CI may sign with (key_id = base64 public key).
+# Public keys are not secrets. Keep the old key listed while rotating; with no keys,
+# publishing is refused.
+# trusted_keys = { "skills-2026" = "<base64 32-byte public key>" }

@@ -1,9 +1,12 @@
 # AgenTeam Hub
 
-自建的 AgenTeam 上游服务。本仓库闭源（私有），目前只包含第一部分：**账号服务**——仅限受邀成员的手机短信 / 邮箱验证码登录、会话与设备管理。
+自建的 AgenTeam 上游服务。本仓库闭源（私有），目前包含：
 
-- API 契约以 [AgenTeam-Protocol](https://github.com/micsnq2yoma-lgtm/AgenTeam-Protocol) 的 `hub-api/auth.openapi.yaml` 为唯一权威；改接口先改契约。
-- Hub 不经手任何人的模型流量和第三方凭据，只做登录与设备。
+- **账号服务**：仅限受邀成员的手机短信 / 邮箱验证码登录、会话与设备管理；
+- **Skills 中心**：团队 Skill 目录、CI 签名的 Skill 包、安装策略（必装 / 推荐 / 可选）、版本下架与安装统计。
+
+- API 契约以 [AgenTeam-Protocol](https://github.com/micsnq2yoma-lgtm/AgenTeam-Protocol) 的 `hub-api/auth.openapi.yaml`、`hub-api/skills.openapi.yaml` 为唯一权威；改接口先改契约。
+- Hub 不经手任何人的模型流量和第三方凭据。
 - 技术栈：Rust 1.92（`rust-toolchain.toml`）、axum、tokio、PostgreSQL（sqlx）、Docker Compose + Caddy。
 
 ## 接口一览
@@ -20,6 +23,19 @@
 | GET | `/v1/devices` | 设备列表（含已吊销） |
 | DELETE | `/v1/devices/{id}` | 吊销设备及其所有会话 |
 
+Skills 中心（成员需登录；`/v1/admin/*` 需管理员角色；`/v1/publish/*` 用 CI 发布令牌）：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/v1/skills` | 团队目录：每个 Skill 的策略与当前版本（含签名，客户端自行校验） |
+| GET | `/v1/skills/{name}/versions` | 全部版本（新到旧，含已下架） |
+| GET | `/v1/skills/{name}/versions/{version}/bundle` | 下载签名 zip；已下架返回 `410` |
+| PUT | `/v1/devices/current/skills` | 上报本设备已安装的团队 Skill（用于安装统计） |
+| GET | `/v1/admin/skills` | 管理视图：策略、版本、各版本安装设备数 |
+| PUT | `/v1/admin/skills/{name}/policy` | 设置 `required` / `recommended` / `optional` |
+| POST / DELETE | `/v1/admin/skills/{name}/versions/{version}/yank` | 下架 / 恢复某版本；客户端随之回退 |
+| POST | `/v1/publish/skills` | AgenTeam-Skills CI 发布签名包 |
+
 错误统一为 `{"error":{"code","message","retry_after_seconds?"}}`，`code` 列表见契约。客户端规则：只有 `401` 表示凭据失效。
 
 ## 安全与防滥用要点
@@ -31,7 +47,8 @@
 - **响应不暴露账号是否存在**：限流先于名单判断，未知与已知标识得到相同响应和相同冷却。
 - **Token**：access 15 分钟、refresh 30 天，均为 256 位随机串，库里只存 SHA-256；邮箱验证码存 `HMAC(pepper, salt‖email‖code)`，比较用常量时间。
 - **日志**：手机号 / 邮箱只以脱敏形式出现（`+86 138****5678`、`a***@example.com`），从不记录验证码、token、请求体或请求头；有测试守护。
-- **其他**：请求体上限 16 KiB；不发送 CORS 头（客户端走 Rust reqwest，不是浏览器）；限流计数在进程内存中（单实例部署，重启会清零）。
+- **Skill 包签名**：AgenTeam-Skills 的 CI 用只存在于 CI 密钥里的 Ed25519 私钥签名每个包，Hub 在发布时按 `[skills] trusted_keys` 校验，客户端安装前再用内置公钥校验一次。Hub 不持有私钥、不需要 GitHub 凭据，被攻破也只能扣住或回退 Skill，无法伪造或篡改。同一版本号不能换内容；内容与当前版本相同的发布不产生新版本。
+- **其他**：请求体上限 16 KiB（仅 CI 发布接口放宽到 16 MiB，Skill 包本身最大 10 MiB）；不发送 CORS 头（客户端走 Rust reqwest，不是浏览器）；限流计数在进程内存中（单实例部署，重启会清零）。
 
 ## 开发
 
@@ -85,7 +102,15 @@ docker compose exec hub hub-admin invite add alice@example.com
 docker compose exec hub hub-admin invite list
 docker compose exec hub hub-admin invite revoke alice@example.com
 
-# 5. 每日备份（再把 backups/ 同步到 OSS 或任意 S3）
+# 5. 管理员与 Skills 中心
+docker compose exec hub hub-admin user set-role alice@example.com admin   # 对方需先登录过一次
+docker compose exec hub hub-admin publisher-token create --note "AgenTeam-Skills CI"
+#    把输出的 pt_… 存为 AgenTeam-Skills 仓库的 HUB_PUBLISH_TOKEN secret（只显示一次）
+docker compose exec hub hub-admin skill list
+docker compose exec hub hub-admin skill policy invoice-reimbursement required
+docker compose exec hub hub-admin skill yank invoice-reimbursement 20261202-a1b2c3d --reason "回执识别出错"
+
+# 6. 每日备份（再把 backups/ 同步到 OSS 或任意 S3）
 crontab -e   # 17 3 * * * cd /opt/agenteam-hub && ./deploy/backup.sh >> backups/backup.log 2>&1
 ```
 
@@ -104,10 +129,11 @@ crontab -e   # 17 3 * * * cd /opt/agenteam-hub && ./deploy/backup.sh >> backups/
 crates/hub/src/
   service.rs      业务逻辑（登录、限流、会话、设备）
   http.rs         axum 路由与提取器
-  store/          Store trait；memory.rs（测试）与 postgres.rs
+  store/          Store / SkillStore 的两种实现：memory.rs（测试）与 postgres.rs
   sms/            SmsVerifier trait；aliyun.rs（号码认证服务）与 acs3.rs（签名）
   mail/           MailSender trait；SMTP 实现
-  admin.rs        hub-admin 邀请命令
+  skills.rs       Skills 中心：SkillStore trait、签名校验、业务逻辑
+  admin.rs        hub-admin：邀请、角色、发布令牌、Skill 策略与下架
 crates/hub/migrations/  数据库迁移
 config/hub.example.toml 配置模板
 deploy/                 Caddyfile、备份脚本

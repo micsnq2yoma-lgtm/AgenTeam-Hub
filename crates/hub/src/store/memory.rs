@@ -1,7 +1,7 @@
 //! In-memory store for deterministic tests and local development. Every method runs
 //! under one mutex, which gives the same atomicity the Postgres transactions provide.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
@@ -13,6 +13,10 @@ use super::{
     SessionRecord, Store, StoreResult, User,
 };
 use crate::identity::Identifier;
+use crate::skills::{
+    NewVersion, Policy, PublishOutcome, PublisherToken, Role, SkillRecord, SkillStore,
+    VersionRecord,
+};
 
 #[derive(Default)]
 struct Inner {
@@ -22,6 +26,13 @@ struct Inner {
     devices: HashMap<Uuid, Device>,
     sessions: HashMap<Uuid, SessionRecord>,
     email_codes: HashMap<String, EmailCode>,
+    // Skills center
+    roles: HashMap<Uuid, Role>,
+    publisher_tokens: Vec<(Vec<u8>, PublisherToken)>,
+    skills: BTreeMap<String, SkillRecord>,
+    /// Per Skill, oldest first (append order = publish order).
+    versions: HashMap<String, Vec<(VersionRecord, Vec<u8>)>>,
+    device_skills: HashMap<Uuid, BTreeMap<String, String>>,
 }
 
 impl Inner {
@@ -339,5 +350,212 @@ impl Store for MemoryStore {
         let cutoff = now - chrono::Duration::days(7);
         g.sessions.retain(|_, s| s.refresh_expires_at >= cutoff);
         Ok((before - g.email_codes.len() - g.sessions.len()) as u64)
+    }
+}
+
+#[async_trait]
+impl SkillStore for MemoryStore {
+    async fn user_role(&self, user_id: Uuid) -> StoreResult<Role> {
+        Ok(self
+            .lock()
+            .roles
+            .get(&user_id)
+            .copied()
+            .unwrap_or(Role::Member))
+    }
+
+    async fn set_role(&self, id: &Identifier, role: Role) -> StoreResult<bool> {
+        let mut g = self.lock();
+        let Some(user_id) = g.identities.get(id).map(|r| r.user_id) else {
+            return Ok(false);
+        };
+        g.roles.insert(user_id, role);
+        Ok(true)
+    }
+
+    async fn create_publisher_token(
+        &self,
+        token_hash: &[u8],
+        note: &str,
+        now: DateTime<Utc>,
+    ) -> StoreResult<PublisherToken> {
+        let t = PublisherToken {
+            id: Uuid::new_v4(),
+            note: note.to_string(),
+            created_at: now,
+            revoked_at: None,
+        };
+        self.lock()
+            .publisher_tokens
+            .push((token_hash.to_vec(), t.clone()));
+        Ok(t)
+    }
+
+    async fn publisher_token_active(&self, token_hash: &[u8]) -> StoreResult<bool> {
+        Ok(self
+            .lock()
+            .publisher_tokens
+            .iter()
+            .any(|(h, t)| h == token_hash && t.revoked_at.is_none()))
+    }
+
+    async fn list_publisher_tokens(&self) -> StoreResult<Vec<PublisherToken>> {
+        Ok(self
+            .lock()
+            .publisher_tokens
+            .iter()
+            .map(|(_, t)| t.clone())
+            .collect())
+    }
+
+    async fn revoke_publisher_token(&self, id: Uuid, now: DateTime<Utc>) -> StoreResult<bool> {
+        let mut g = self.lock();
+        match g
+            .publisher_tokens
+            .iter_mut()
+            .find(|(_, t)| t.id == id && t.revoked_at.is_none())
+        {
+            Some((_, t)) => {
+                t.revoked_at = Some(now);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    async fn publish_version(
+        &self,
+        v: NewVersion,
+        now: DateTime<Utc>,
+    ) -> StoreResult<PublishOutcome> {
+        let mut g = self.lock();
+        let list = g.versions.entry(v.name.clone()).or_default();
+        if let Some((existing, _)) = list.iter().find(|(r, _)| r.version == v.version.version) {
+            return Ok(if existing.sha256 == v.version.sha256 {
+                PublishOutcome::Unchanged
+            } else {
+                PublishOutcome::Conflict
+            });
+        }
+        let current_sha = list
+            .iter()
+            .rev()
+            .find(|(r, _)| !r.is_yanked())
+            .map(|(r, _)| r.sha256.clone());
+        if current_sha.as_deref() == Some(v.version.sha256.as_str()) {
+            return Ok(PublishOutcome::Unchanged);
+        }
+        list.push((v.version, v.bundle));
+        let skill = g
+            .skills
+            .entry(v.name.clone())
+            .or_insert_with(|| SkillRecord {
+                name: v.name.clone(),
+                description: String::new(),
+                policy: Policy::Optional,
+                created_at: now,
+            });
+        skill.description = v.description;
+        Ok(PublishOutcome::Created)
+    }
+
+    async fn list_skills(&self) -> StoreResult<Vec<SkillRecord>> {
+        Ok(self.lock().skills.values().cloned().collect())
+    }
+
+    async fn get_skill(&self, name: &str) -> StoreResult<Option<SkillRecord>> {
+        Ok(self.lock().skills.get(name).cloned())
+    }
+
+    async fn list_versions(&self, name: &str) -> StoreResult<Vec<VersionRecord>> {
+        Ok(self
+            .lock()
+            .versions
+            .get(name)
+            .map(|l| l.iter().rev().map(|(r, _)| r.clone()).collect())
+            .unwrap_or_default())
+    }
+
+    async fn get_bundle(
+        &self,
+        name: &str,
+        version: &str,
+    ) -> StoreResult<Option<(VersionRecord, Vec<u8>)>> {
+        Ok(self
+            .lock()
+            .versions
+            .get(name)
+            .and_then(|l| l.iter().find(|(r, _)| r.version == version).cloned()))
+    }
+
+    async fn set_policy(&self, name: &str, policy: Policy) -> StoreResult<bool> {
+        match self.lock().skills.get_mut(name) {
+            Some(s) => {
+                s.policy = policy;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    async fn set_yanked(
+        &self,
+        name: &str,
+        version: &str,
+        reason: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> StoreResult<bool> {
+        let mut g = self.lock();
+        let Some((r, _)) = g
+            .versions
+            .get_mut(name)
+            .and_then(|l| l.iter_mut().find(|(r, _)| r.version == version))
+        else {
+            return Ok(false);
+        };
+        match reason {
+            Some(reason) => {
+                if r.yanked_at.is_none() {
+                    r.yanked_at = Some(now);
+                }
+                r.yank_reason = Some(reason.to_string());
+            }
+            None => {
+                r.yanked_at = None;
+                r.yank_reason = None;
+            }
+        }
+        Ok(true)
+    }
+
+    async fn replace_device_skills(
+        &self,
+        device_id: Uuid,
+        installed: &[(String, String)],
+        _now: DateTime<Utc>,
+    ) -> StoreResult<()> {
+        let mut g = self.lock();
+        let known: BTreeMap<String, String> = installed
+            .iter()
+            .filter(|(n, _)| g.skills.contains_key(n))
+            .cloned()
+            .collect();
+        g.device_skills.insert(device_id, known);
+        Ok(())
+    }
+
+    async fn install_counts(&self, name: &str) -> StoreResult<Vec<(String, i64)>> {
+        let g = self.lock();
+        let mut counts: BTreeMap<String, i64> = BTreeMap::new();
+        for (device_id, skills) in &g.device_skills {
+            let active = g
+                .devices
+                .get(device_id)
+                .is_some_and(|d| d.revoked_at.is_none());
+            if let (true, Some(v)) = (active, skills.get(name)) {
+                *counts.entry(v.clone()).or_default() += 1;
+            }
+        }
+        Ok(counts.into_iter().collect())
     }
 }

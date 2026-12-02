@@ -19,6 +19,10 @@ pub use postgres::PgStore;
 
 pub type StoreResult<T> = anyhow::Result<T>;
 
+/// A backend that serves both the account service and the Skills center.
+pub trait HubStore: Store + crate::skills::SkillStore {}
+impl<T: Store + crate::skills::SkillStore> HubStore for T {}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Platform {

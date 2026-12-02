@@ -1,8 +1,9 @@
-//! axum router for the auth API.
+//! axum router for the auth and Skills APIs.
 //!
 //! * No CORS layer: Hub's clients are desktop apps calling from Rust, and without
 //!   CORS headers browsers refuse cross-origin reads of every response.
-//! * Bodies are limited to 16 KiB; oversize requests get `payload_too_large`.
+//! * Bodies are limited to 16 KiB (16 MiB only for CI Skill publishing); oversize
+//!   requests get `payload_too_large`.
 //! * Request tracing logs method, path and status only — never headers or bodies.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -14,9 +15,9 @@ use axum::extract::{
     ConnectInfo, DefaultBodyLimit, FromRequest, FromRequestParts, Path, Request, State,
 };
 use axum::http::request::Parts;
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::de::DeserializeOwned;
 use tower_http::timeout::TimeoutLayer;
@@ -29,12 +30,17 @@ use crate::api::{
 };
 use crate::error::{ApiError, ErrorCode};
 use crate::service::{AuthContext, AuthService};
+use crate::skills::{
+    InstalledReport, PolicyRequest, PublishRequest, SkillsService, YankRequest,
+    MAX_PUBLISH_BODY_BYTES,
+};
 
 pub const MAX_BODY_BYTES: usize = 16 * 1024;
 
 #[derive(Clone)]
 pub struct AppState {
     pub svc: Arc<AuthService>,
+    pub skills: Arc<SkillsService>,
     /// Use `X-Forwarded-For` (rightmost entry) as the client IP. Enable only behind a
     /// reverse proxy that overwrites/appends it (the bundled Caddy does).
     pub trust_proxy_headers: bool,
@@ -51,6 +57,25 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/me", get(me))
         .route("/v1/devices", get(list_devices))
         .route("/v1/devices/{id}", delete(revoke_device))
+        .route("/v1/devices/current/skills", put(report_installed))
+        .route("/v1/skills", get(list_skills))
+        .route("/v1/skills/{name}/versions", get(list_versions))
+        .route(
+            "/v1/skills/{name}/versions/{version}/bundle",
+            get(download_bundle),
+        )
+        .route("/v1/admin/skills", get(admin_list_skills))
+        .route("/v1/admin/skills/{name}/policy", put(admin_set_policy))
+        .route(
+            "/v1/admin/skills/{name}/versions/{version}/yank",
+            post(admin_yank).delete(admin_unyank),
+        )
+        // The only large body: CI publishes a base64 bundle. The route-level limit
+        // overrides the 16 KiB default below.
+        .route(
+            "/v1/publish/skills",
+            post(publish_skill).layer(DefaultBodyLimit::max(MAX_PUBLISH_BODY_BYTES)),
+        )
         .route("/healthz", get(|| async { "ok" }))
         .fallback(|| async { ApiError::new(ErrorCode::NotFound) })
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -136,6 +161,41 @@ impl FromRequestParts<AppState> for Authed {
     }
 }
 
+fn bearer(parts: &Parts) -> Result<&str, ApiError> {
+    parts
+        .headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .ok_or_else(|| ApiError::new(ErrorCode::InvalidToken))
+}
+
+/// A member whose account has the `admin` role.
+pub struct Admin(pub AuthContext);
+
+impl FromRequestParts<AppState> for Admin {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        let ctx = state.svc.authenticate(bearer(parts)?).await?;
+        state.skills.require_admin(&ctx).await?;
+        Ok(Admin(ctx))
+    }
+}
+
+/// AgenTeam-Skills CI, authenticated by a publisher token (not a user token).
+pub struct Publisher;
+
+impl FromRequestParts<AppState> for Publisher {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        state.skills.authenticate_publisher(bearer(parts)?).await?;
+        Ok(Publisher)
+    }
+}
+
 // -------------------------------------------------------------------- handlers
 
 async fn sms_send(
@@ -212,4 +272,97 @@ async fn revoke_device(
     let id = Uuid::parse_str(&id).map_err(|_| ApiError::new(ErrorCode::NotFound))?;
     st.svc.revoke_device(&ctx, id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+// ------------------------------------------------------------------- skills
+
+async fn list_skills(State(st): State<AppState>, Authed(_): Authed) -> Result<Response, ApiError> {
+    Ok(Json(st.skills.catalog().await?).into_response())
+}
+
+async fn list_versions(
+    State(st): State<AppState>,
+    Authed(_): Authed,
+    Path(name): Path<String>,
+) -> Result<Response, ApiError> {
+    Ok(Json(st.skills.versions(&name).await?).into_response())
+}
+
+async fn download_bundle(
+    State(st): State<AppState>,
+    Authed(_): Authed,
+    Path((name, version)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let (sha256, bytes) = st.skills.bundle(&name, &version).await?;
+    let mut resp = bytes.into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/zip"),
+    );
+    if let Ok(v) = HeaderValue::from_str(&sha256) {
+        h.insert("x-skill-sha256", v);
+    }
+    Ok(resp)
+}
+
+async fn report_installed(
+    State(st): State<AppState>,
+    Authed(ctx): Authed,
+    ApiJson(req): ApiJson<InstalledReport>,
+) -> Result<StatusCode, ApiError> {
+    st.skills.report_installed(&ctx, &req).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn admin_list_skills(
+    State(st): State<AppState>,
+    Admin(_): Admin,
+) -> Result<Response, ApiError> {
+    Ok(Json(st.skills.admin_list().await?).into_response())
+}
+
+async fn admin_set_policy(
+    State(st): State<AppState>,
+    Admin(_): Admin,
+    Path(name): Path<String>,
+    ApiJson(req): ApiJson<PolicyRequest>,
+) -> Result<StatusCode, ApiError> {
+    st.skills.set_policy(&name, req.policy).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn admin_yank(
+    State(st): State<AppState>,
+    Admin(_): Admin,
+    Path((name, version)): Path<(String, String)>,
+    ApiJson(req): ApiJson<YankRequest>,
+) -> Result<StatusCode, ApiError> {
+    st.skills
+        .set_yanked(&name, &version, Some(&req.reason))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn admin_unyank(
+    State(st): State<AppState>,
+    Admin(_): Admin,
+    Path((name, version)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    st.skills.set_yanked(&name, &version, None).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn publish_skill(
+    State(st): State<AppState>,
+    _: Publisher,
+    ApiJson(req): ApiJson<PublishRequest>,
+) -> Result<Response, ApiError> {
+    let r = st.skills.publish(req).await?;
+    let status = if r.created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(r)).into_response())
 }

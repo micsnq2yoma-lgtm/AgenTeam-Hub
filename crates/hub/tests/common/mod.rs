@@ -14,8 +14,9 @@ use hub::http::{router, AppState};
 use hub::identity::Identifier;
 use hub::mail::FakeMail;
 use hub::service::{AuthPolicy, AuthService};
+use hub::skills::{SkillsService, TrustedKeys};
 use hub::sms::FakeSms;
-use hub::store::{MemoryStore, Store};
+use hub::store::{HubStore, MemoryStore, Store};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -24,6 +25,7 @@ pub const IP: &str = "203.0.113.7";
 
 pub struct Harness {
     pub store: Arc<dyn Store>,
+    pub hub_store: Arc<dyn HubStore>,
     pub sms: Arc<FakeSms>,
     pub mail: Arc<FakeMail>,
     pub clock: Arc<ManualClock>,
@@ -51,7 +53,12 @@ impl Harness {
         Self::with(Arc::new(MemoryStore::new()), policy)
     }
 
-    pub fn with(store: Arc<dyn Store>, policy: AuthPolicy) -> Self {
+    pub fn with(store: Arc<dyn HubStore>, policy: AuthPolicy) -> Self {
+        Self::with_keys(store, policy, TrustedKeys::default())
+    }
+
+    pub fn with_keys(hub_store: Arc<dyn HubStore>, policy: AuthPolicy, keys: TrustedKeys) -> Self {
+        let store: Arc<dyn Store> = hub_store.clone();
         let sms = Arc::new(FakeSms::new());
         let mail = Arc::new(FakeMail::new());
         let clock = Arc::new(ManualClock::default());
@@ -63,12 +70,15 @@ impl Harness {
             policy,
             PEPPER.to_vec(),
         );
+        let skills = SkillsService::new(hub_store.clone(), clock.clone(), keys);
         let app = router(AppState {
             svc: Arc::new(svc),
+            skills: Arc::new(skills),
             trust_proxy_headers: false,
         });
         Harness {
             store,
+            hub_store,
             sms,
             mail,
             clock,

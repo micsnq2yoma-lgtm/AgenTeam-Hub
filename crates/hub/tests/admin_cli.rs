@@ -75,3 +75,155 @@ async fn invalid_identifiers_are_rejected() {
         }
     ));
 }
+
+/// Runs any hub-admin command against the in-memory store.
+async fn run_any(store: &MemoryStore, args: &[&str]) -> anyhow::Result<String> {
+    let mut argv = vec!["hub-admin"];
+    argv.extend_from_slice(args);
+    let cli = Cli::try_parse_from(argv)?;
+    let mut out = Vec::new();
+    let now = chrono::Utc::now();
+    match &cli.command {
+        Command::Invite { action } => run_invite(action, store, now, &mut out).await?,
+        Command::User { action } => hub::admin::run_user(action, store, &mut out).await?,
+        Command::PublisherToken { action } => {
+            hub::admin::run_publisher_token(action, store, now, &mut out).await?
+        }
+        Command::Skill { action } => hub::admin::run_skill(action, store, now, &mut out).await?,
+        Command::Migrate => {}
+    }
+    Ok(String::from_utf8(out)?)
+}
+
+#[tokio::test]
+async fn set_role_requires_an_existing_account() {
+    use hub::skills::{Role, SkillStore};
+    let store = MemoryStore::new();
+    assert!(
+        run_any(&store, &["user", "set-role", "a@example.com", "admin"])
+            .await
+            .is_err()
+    );
+    let id = Identifier::email("a@example.com").unwrap();
+    store
+        .add_invite(&id, None, chrono::Utc::now())
+        .await
+        .unwrap();
+    let hub::store::LoginOutcome::Created(user) =
+        store.login_identity(&id, chrono::Utc::now()).await.unwrap()
+    else {
+        panic!("account");
+    };
+    let out = run_any(&store, &["user", "set-role", "A@Example.com", "admin"])
+        .await
+        .unwrap();
+    assert!(out.contains("email a@example.com is now admin"), "{out}");
+    assert_eq!(store.user_role(user.id).await.unwrap(), Role::Admin);
+    assert!(
+        run_any(&store, &["user", "set-role", "a@example.com", "root"])
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn publisher_token_is_shown_once_and_stored_as_digest() {
+    use hub::skills::SkillStore;
+    let store = MemoryStore::new();
+    let out = run_any(
+        &store,
+        &["publisher-token", "create", "--note", "skills ci"],
+    )
+    .await
+    .unwrap();
+    let token = out
+        .lines()
+        .find(|l| l.starts_with("pt_"))
+        .expect("token printed")
+        .to_string();
+    assert!(store
+        .publisher_token_active(&hub::crypto::token_digest(&token))
+        .await
+        .unwrap());
+    let list = run_any(&store, &["publisher-token", "list"]).await.unwrap();
+    assert!(
+        list.contains("active") && list.contains("skills ci"),
+        "{list}"
+    );
+    assert!(!list.contains(&token), "list must never print the token");
+    let id = store.list_publisher_tokens().await.unwrap()[0]
+        .id
+        .to_string();
+    run_any(&store, &["publisher-token", "revoke", &id])
+        .await
+        .unwrap();
+    assert!(run_any(&store, &["publisher-token", "revoke", &id])
+        .await
+        .is_err());
+    assert!(!store
+        .publisher_token_active(&hub::crypto::token_digest(&token))
+        .await
+        .unwrap());
+}
+
+#[tokio::test]
+async fn skill_policy_and_yank_commands() {
+    use hub::skills::{NewVersion, SkillStore, VersionRecord};
+    let store = MemoryStore::new();
+    let now = chrono::Utc::now();
+    store
+        .publish_version(
+            NewVersion {
+                name: "invoice".into(),
+                description: "d".into(),
+                version: VersionRecord {
+                    version: "1".into(),
+                    sha256: hub::skills::sha256_hex(b"x"),
+                    size: 1,
+                    signature: "s".into(),
+                    key_id: "k".into(),
+                    commit: "abcdef0".into(),
+                    published_at: now,
+                    yanked_at: None,
+                    yank_reason: None,
+                },
+                bundle: b"x".to_vec(),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    let list = run_any(&store, &["skill", "list"]).await.unwrap();
+    assert!(
+        list.contains("invoice") && list.contains("optional") && list.contains("current 1"),
+        "{list}"
+    );
+    run_any(&store, &["skill", "policy", "invoice", "required"])
+        .await
+        .unwrap();
+    assert!(run_any(&store, &["skill", "policy", "invoice", "always"])
+        .await
+        .is_err());
+    assert!(run_any(&store, &["skill", "policy", "missing", "required"])
+        .await
+        .is_err());
+    run_any(
+        &store,
+        &["skill", "yank", "invoice", "1", "--reason", "bad"],
+    )
+    .await
+    .unwrap();
+    let list = run_any(&store, &["skill", "list"]).await.unwrap();
+    assert!(
+        list.contains("required") && list.contains("(all yanked)"),
+        "{list}"
+    );
+    run_any(&store, &["skill", "unyank", "invoice", "1"])
+        .await
+        .unwrap();
+    assert!(
+        run_any(&store, &["skill", "yank", "invoice", "9", "--reason", "x"])
+            .await
+            .is_err()
+    );
+}

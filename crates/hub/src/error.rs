@@ -1,5 +1,5 @@
 //! Structured API errors matching `ErrorCode` in AgenTeam-Protocol
-//! `hub-api/auth.openapi.yaml`.
+//! `hub-api/auth.openapi.yaml` and `hub-api/skills.openapi.yaml`.
 
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -25,6 +25,11 @@ pub enum ErrorCode {
     TooManyAttempts,
     UpstreamUnavailable,
     Internal,
+    Forbidden,
+    VersionYanked,
+    InvalidBundle,
+    InvalidSignature,
+    VersionExists,
 }
 
 impl ErrorCode {
@@ -36,8 +41,12 @@ impl ErrorCode {
             | UnsupportedPhoneRegion
             | InvalidEmail
             | InvalidDevice
-            | InvalidCode => StatusCode::BAD_REQUEST,
-            NotInvited => StatusCode::FORBIDDEN,
+            | InvalidCode
+            | InvalidBundle
+            | InvalidSignature => StatusCode::BAD_REQUEST,
+            NotInvited | Forbidden => StatusCode::FORBIDDEN,
+            VersionYanked => StatusCode::GONE,
+            VersionExists => StatusCode::CONFLICT,
             InvalidToken | RefreshTokenReused => StatusCode::UNAUTHORIZED,
             NotFound => StatusCode::NOT_FOUND,
             PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
@@ -65,6 +74,11 @@ impl ErrorCode {
             TooManyAttempts => "too many failed attempts; try again later",
             UpstreamUnavailable => "message provider unavailable; try again later",
             Internal => "internal error",
+            Forbidden => "this action requires the admin role",
+            VersionYanked => "this version has been withdrawn",
+            InvalidBundle => "bundle is not valid base64, too large, or does not match sha256",
+            InvalidSignature => "unknown signing key or the signature does not verify",
+            VersionExists => "this version was already published with different contents",
         }
     }
 }

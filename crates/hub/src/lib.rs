@@ -1,6 +1,8 @@
-//! AgenTeam Hub — account service (invite-only phone / email code login).
+//! AgenTeam Hub — account service (invite-only phone / email code login) and the
+//! Skills center (CI-signed team Skill bundles).
 //!
-//! The HTTP contract is defined in AgenTeam-Protocol `hub-api/auth.openapi.yaml`.
+//! HTTP contracts: AgenTeam-Protocol `hub-api/auth.openapi.yaml` and
+//! `hub-api/skills.openapi.yaml`.
 
 pub mod admin;
 pub mod api;
@@ -14,5 +16,6 @@ pub mod identity;
 pub mod mail;
 pub mod ratelimit;
 pub mod service;
+pub mod skills;
 pub mod sms;
 pub mod store;

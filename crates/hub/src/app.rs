@@ -8,6 +8,7 @@ use crate::clock::SystemClock;
 use crate::config::{secret_from_env, Config, MailProvider, SmsProvider};
 use crate::mail::{DisabledMail, MailSender, SmtpConfig, SmtpMailer};
 use crate::service::AuthService;
+use crate::skills::{SkillsService, TrustedKeys};
 use crate::sms::{AliyunPnvs, AliyunPnvsConfig, DisabledSms, SmsVerifier};
 use crate::store::{PgStore, Store};
 
@@ -71,14 +72,28 @@ pub fn pepper(cfg: &Config) -> anyhow::Result<Vec<u8>> {
     Ok(p.into_bytes())
 }
 
-pub async fn build_service(cfg: &Config) -> anyhow::Result<Arc<AuthService>> {
-    let store: Arc<dyn Store> = Arc::new(connect_store(cfg).await.context("database")?);
-    Ok(Arc::new(AuthService::new(
-        store,
-        build_sms(cfg).context("sms")?,
-        build_mail(cfg).context("mail")?,
-        Arc::new(SystemClock),
-        cfg.auth.clone(),
-        pepper(cfg)?,
-    )))
+pub struct Services {
+    pub auth: Arc<AuthService>,
+    pub skills: Arc<SkillsService>,
+}
+
+pub async fn build_services(cfg: &Config) -> anyhow::Result<Services> {
+    let pg = Arc::new(connect_store(cfg).await.context("database")?);
+    let store: Arc<dyn Store> = pg.clone();
+    let clock = Arc::new(SystemClock);
+    let keys = TrustedKeys::from_base64(&cfg.skills.trusted_keys).context("[skills]")?;
+    if keys.is_empty() {
+        tracing::warn!("no [skills] trusted_keys configured; Skill publishing is refused");
+    }
+    Ok(Services {
+        auth: Arc::new(AuthService::new(
+            store,
+            build_sms(cfg).context("sms")?,
+            build_mail(cfg).context("mail")?,
+            clock.clone(),
+            cfg.auth.clone(),
+            pepper(cfg)?,
+        )),
+        skills: Arc::new(SkillsService::new(pg, clock, keys)),
+    })
 }

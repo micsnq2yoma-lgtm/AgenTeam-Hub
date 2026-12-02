@@ -4,6 +4,7 @@
 //! variables that hold them (`*_env` keys), so the file can be committed or baked
 //! into an image safely.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::Path;
 
@@ -26,6 +27,7 @@ pub struct Config {
     pub auth: AuthPolicy,
     pub sms: SmsConfig,
     pub mail: MailConfig,
+    pub skills: SkillsConfig,
 }
 
 impl Default for Config {
@@ -39,8 +41,18 @@ impl Default for Config {
             auth: AuthPolicy::default(),
             sms: SmsConfig::default(),
             mail: MailConfig::default(),
+            skills: SkillsConfig::default(),
         }
     }
+}
+
+/// Skills center. Public keys are not secrets, so they live in the TOML file.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SkillsConfig {
+    /// `key_id = "<base64 Ed25519 public key>"` for every key AgenTeam-Skills CI may
+    /// sign with. Empty means publishing is refused (`invalid_signature`).
+    pub trusted_keys: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -190,6 +202,8 @@ impl Config {
         {
             bail!("[mail] provider = \"smtp\" requires smtp_host and from");
         }
+        crate::skills::TrustedKeys::from_base64(&self.skills.trusted_keys)
+            .context("[skills] trusted_keys")?;
         Ok(())
     }
 }

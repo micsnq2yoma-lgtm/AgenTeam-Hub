@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use hub::app::build_service;
+use hub::app::build_services;
 use hub::config::Config;
 use hub::http::{router, AppState};
 use tracing_subscriber::EnvFilter;
@@ -19,7 +19,8 @@ async fn main() -> anyhow::Result<()> {
             .init();
     }
 
-    let svc = build_service(&cfg).await?;
+    let services = build_services(&cfg).await?;
+    let svc = services.auth;
 
     // Hourly housekeeping: expired email codes and long-dead sessions.
     let store = svc.store().clone();
@@ -36,6 +37,7 @@ async fn main() -> anyhow::Result<()> {
 
     let app = router(AppState {
         svc,
+        skills: services.skills,
         trust_proxy_headers: cfg.trust_proxy_headers,
     });
     let listener = tokio::net::TcpListener::bind(cfg.listen).await?;

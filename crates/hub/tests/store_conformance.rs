@@ -12,8 +12,10 @@ use axum::http::StatusCode;
 use chrono::{DateTime, Duration, Utc};
 use hub::identity::Identifier;
 use hub::service::AuthPolicy;
+use hub::skills::{NewVersion, Policy, PublishOutcome, Role, VersionRecord};
 use hub::store::{
-    EmailCode, LoginOutcome, MemoryStore, NewTokens, PgStore, Platform, RotateOutcome, Store,
+    EmailCode, HubStore, LoginOutcome, MemoryStore, NewTokens, PgStore, Platform, RotateOutcome,
+    Store,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -277,8 +279,194 @@ async fn conformance(store: Arc<dyn Store>) {
         .is_none());
 }
 
+fn new_version(name: &str, version: &str, bytes: &[u8], now: DateTime<Utc>) -> NewVersion {
+    NewVersion {
+        name: name.into(),
+        description: format!("{name} v{version}"),
+        version: VersionRecord {
+            version: version.into(),
+            sha256: hub::skills::sha256_hex(bytes),
+            size: bytes.len() as i64,
+            signature: "sig".into(),
+            key_id: "k1".into(),
+            commit: "abcdef0".into(),
+            published_at: now,
+            yanked_at: None,
+            yank_reason: None,
+        },
+        bundle: bytes.to_vec(),
+    }
+}
+
+async fn skills_conformance(store: Arc<dyn HubStore>) {
+    let now = t0();
+    // Roles: default member; only existing accounts can be promoted.
+    let email = Identifier::email("skills-admin@example.com").unwrap();
+    assert!(!store.set_role(&email, Role::Admin).await.unwrap());
+    store.add_invite(&email, None, now).await.unwrap();
+    let LoginOutcome::Created(user) = store.login_identity(&email, now).await.unwrap() else {
+        panic!("expected account creation");
+    };
+    assert_eq!(store.user_role(user.id).await.unwrap(), Role::Member);
+    assert!(store.set_role(&email, Role::Admin).await.unwrap());
+    assert_eq!(store.user_role(user.id).await.unwrap(), Role::Admin);
+
+    // Publisher tokens: digest lookup, revoke once.
+    let t = store
+        .create_publisher_token(b"digest-1", "ci", now)
+        .await
+        .unwrap();
+    assert!(store.publisher_token_active(b"digest-1").await.unwrap());
+    assert!(!store.publisher_token_active(b"digest-2").await.unwrap());
+    assert!(store.revoke_publisher_token(t.id, now).await.unwrap());
+    assert!(!store.revoke_publisher_token(t.id, now).await.unwrap());
+    assert!(!store.publisher_token_active(b"digest-1").await.unwrap());
+    assert_eq!(store.list_publisher_tokens().await.unwrap().len(), 1);
+
+    // Publish outcomes.
+    let p = |v: NewVersion| {
+        let store = store.clone();
+        async move { store.publish_version(v, now).await.unwrap() }
+    };
+    assert_eq!(
+        p(new_version("alpha", "1", b"a1", now)).await,
+        PublishOutcome::Created
+    );
+    assert_eq!(
+        p(new_version("alpha", "1", b"a1", now)).await,
+        PublishOutcome::Unchanged
+    );
+    assert_eq!(
+        p(new_version("alpha", "1", b"other", now)).await,
+        PublishOutcome::Conflict
+    );
+    assert_eq!(
+        p(new_version("alpha", "2", b"a1", now)).await,
+        PublishOutcome::Unchanged
+    );
+    assert_eq!(
+        p(new_version("alpha", "2", b"a2", now + Duration::seconds(1))).await,
+        PublishOutcome::Created
+    );
+    assert_eq!(
+        p(new_version("beta", "1", b"b1", now)).await,
+        PublishOutcome::Created
+    );
+
+    let skills = store.list_skills().await.unwrap();
+    assert_eq!(
+        skills.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+        ["alpha", "beta"]
+    );
+    assert_eq!(skills[0].policy, Policy::Optional);
+    assert_eq!(
+        skills[0].description, "alpha v2",
+        "description follows the latest version"
+    );
+    let versions = store.list_versions("alpha").await.unwrap();
+    assert_eq!(
+        versions
+            .iter()
+            .map(|v| v.version.as_str())
+            .collect::<Vec<_>>(),
+        ["2", "1"]
+    );
+    let (meta, bytes) = store.get_bundle("alpha", "1").await.unwrap().unwrap();
+    assert_eq!((meta.size, bytes.as_slice()), (2, b"a1".as_slice()));
+    assert!(store.get_bundle("alpha", "9").await.unwrap().is_none());
+    assert!(store.get_skill("missing").await.unwrap().is_none());
+
+    // Policy and yank.
+    assert!(store.set_policy("alpha", Policy::Required).await.unwrap());
+    assert!(!store.set_policy("missing", Policy::Required).await.unwrap());
+    assert_eq!(
+        store.get_skill("alpha").await.unwrap().unwrap().policy,
+        Policy::Required
+    );
+    assert!(store
+        .set_yanked("alpha", "2", Some("bad"), now)
+        .await
+        .unwrap());
+    let v = store.list_versions("alpha").await.unwrap();
+    assert_eq!(
+        (v[0].is_yanked(), v[0].yank_reason.as_deref()),
+        (true, Some("bad"))
+    );
+    // With version 2 yanked, its bytes may come back under a new id.
+    assert_eq!(
+        p(new_version("alpha", "3", b"a2", now)).await,
+        PublishOutcome::Created
+    );
+    assert!(store.set_yanked("alpha", "2", None, now).await.unwrap());
+    assert!(!store.list_versions("alpha").await.unwrap()[1].is_yanked());
+    assert!(!store
+        .set_yanked("alpha", "9", Some("x"), now)
+        .await
+        .unwrap());
+
+    // Install reports: unknown names dropped, revoked devices not counted.
+    let d1 = store
+        .create_device(user.id, "One", Platform::Macos, now)
+        .await
+        .unwrap();
+    let d2 = store
+        .create_device(user.id, "Two", Platform::Linux, now)
+        .await
+        .unwrap();
+    store
+        .replace_device_skills(
+            d1.id,
+            &[("alpha".into(), "3".into()), ("ghost".into(), "1".into())],
+            now,
+        )
+        .await
+        .unwrap();
+    store
+        .replace_device_skills(d2.id, &[("alpha".into(), "3".into())], now)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.install_counts("alpha").await.unwrap(),
+        [("3".to_string(), 2)]
+    );
+    assert!(store.install_counts("ghost").await.unwrap().is_empty());
+    store
+        .replace_device_skills(d2.id, &[("alpha".into(), "1".into())], now)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.install_counts("alpha").await.unwrap(),
+        [("1".to_string(), 1), ("3".to_string(), 1)]
+    );
+    store.revoke_device(d1.id, now).await.unwrap();
+    assert_eq!(
+        store.install_counts("alpha").await.unwrap(),
+        [("1".to_string(), 1)]
+    );
+
+    // Concurrent publishes of one new version: exactly one stores it.
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let store = store.clone();
+        tasks.push(tokio::spawn(async move {
+            store
+                .publish_version(new_version("gamma", "1", b"g1", now), now)
+                .await
+                .unwrap()
+        }));
+    }
+    let mut created = 0;
+    for t in tasks {
+        if t.await.unwrap() == PublishOutcome::Created {
+            created += 1;
+        }
+    }
+    assert_eq!(created, 1);
+    assert_eq!(store.list_versions("gamma").await.unwrap().len(), 1);
+}
+
 /// A short end-to-end HTTP flow on top of the given store.
-async fn http_flow(store: Arc<dyn Store>) {
+async fn http_flow(store: Arc<dyn HubStore>) {
     let h = common::Harness::with(store, AuthPolicy::default());
     h.invite("flow@example.com").await;
     let g = h.email_login("flow@example.com").await;
@@ -299,6 +487,7 @@ async fn http_flow(store: Arc<dyn Store>) {
 #[tokio::test]
 async fn memory_store_conforms() {
     conformance(Arc::new(MemoryStore::new())).await;
+    skills_conformance(Arc::new(MemoryStore::new())).await;
     http_flow(Arc::new(MemoryStore::new())).await;
 }
 
@@ -325,7 +514,9 @@ async fn postgres_store_conforms() {
                 .expect("connect scoped");
             store.migrate().await.expect("migrate");
             if run == 0 {
-                conformance(Arc::new(store)).await;
+                let store = Arc::new(store);
+                conformance(store.clone()).await;
+                skills_conformance(store).await;
             } else {
                 // Second migrate is a no-op; HTTP flow on top of real SQL.
                 http_flow(Arc::new(store)).await;

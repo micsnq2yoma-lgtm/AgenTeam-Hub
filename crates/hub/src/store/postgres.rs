@@ -14,6 +14,10 @@ use super::{
     SessionRecord, Store, StoreResult, User,
 };
 use crate::identity::{Identifier, IdentityKind};
+use crate::skills::{
+    NewVersion, Policy, PublishOutcome, PublisherToken, Role, SkillRecord, SkillStore,
+    VersionRecord,
+};
 
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
@@ -519,5 +523,330 @@ impl Store for PgStore {
             .await?
             .rows_affected();
         Ok(a + b)
+    }
+}
+
+const VERSION_COLS: &str = "version, sha256, size, signature, key_id, source_commit, \
+                            published_at, yanked_at, yank_reason";
+
+fn version_from(row: &PgRow) -> StoreResult<VersionRecord> {
+    Ok(VersionRecord {
+        version: row.try_get("version")?,
+        sha256: row.try_get("sha256")?,
+        size: row.try_get("size")?,
+        signature: row.try_get("signature")?,
+        key_id: row.try_get("key_id")?,
+        commit: row.try_get("source_commit")?,
+        published_at: row.try_get("published_at")?,
+        yanked_at: row.try_get("yanked_at")?,
+        yank_reason: row.try_get("yank_reason")?,
+    })
+}
+
+fn skill_from(row: &PgRow) -> StoreResult<SkillRecord> {
+    let p: String = row.try_get("policy")?;
+    Ok(SkillRecord {
+        name: row.try_get("name")?,
+        description: row.try_get("description")?,
+        policy: Policy::parse(&p).ok_or_else(|| anyhow::anyhow!("bad skill policy in db"))?,
+        created_at: row.try_get("created_at")?,
+    })
+}
+
+fn publisher_token_from(row: &PgRow) -> StoreResult<PublisherToken> {
+    Ok(PublisherToken {
+        id: row.try_get("id")?,
+        note: row.try_get("note")?,
+        created_at: row.try_get("created_at")?,
+        revoked_at: row.try_get("revoked_at")?,
+    })
+}
+
+#[async_trait]
+impl SkillStore for PgStore {
+    async fn user_role(&self, user_id: Uuid) -> StoreResult<Role> {
+        let role: Option<String> = sqlx::query_scalar("SELECT role FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(role
+            .as_deref()
+            .and_then(Role::parse)
+            .unwrap_or(Role::Member))
+    }
+
+    async fn set_role(&self, id: &Identifier, role: Role) -> StoreResult<bool> {
+        let r = sqlx::query(
+            "UPDATE users SET role = $3 WHERE id = \
+             (SELECT user_id FROM identities WHERE kind = $1 AND value = $2)",
+        )
+        .bind(id.kind().as_str())
+        .bind(id.value())
+        .bind(role.as_str())
+        .execute(&self.pool)
+        .await?;
+        Ok(r.rows_affected() == 1)
+    }
+
+    async fn create_publisher_token(
+        &self,
+        token_hash: &[u8],
+        note: &str,
+        now: DateTime<Utc>,
+    ) -> StoreResult<PublisherToken> {
+        let row = sqlx::query(
+            "INSERT INTO publisher_tokens (id, token_hash, note, created_at) \
+             VALUES ($1, $2, $3, $4) RETURNING id, note, created_at, revoked_at",
+        )
+        .bind(Uuid::new_v4())
+        .bind(token_hash)
+        .bind(note)
+        .bind(now)
+        .fetch_one(&self.pool)
+        .await?;
+        publisher_token_from(&row)
+    }
+
+    async fn publisher_token_active(&self, token_hash: &[u8]) -> StoreResult<bool> {
+        Ok(sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM publisher_tokens \
+             WHERE token_hash = $1 AND revoked_at IS NULL)",
+        )
+        .bind(token_hash)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    async fn list_publisher_tokens(&self) -> StoreResult<Vec<PublisherToken>> {
+        sqlx::query(
+            "SELECT id, note, created_at, revoked_at FROM publisher_tokens ORDER BY created_at",
+        )
+        .fetch_all(&self.pool)
+        .await?
+        .iter()
+        .map(publisher_token_from)
+        .collect()
+    }
+
+    async fn revoke_publisher_token(&self, id: Uuid, now: DateTime<Utc>) -> StoreResult<bool> {
+        let r = sqlx::query(
+            "UPDATE publisher_tokens SET revoked_at = $2 WHERE id = $1 AND revoked_at IS NULL",
+        )
+        .bind(id)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(r.rows_affected() == 1)
+    }
+
+    async fn publish_version(
+        &self,
+        v: NewVersion,
+        now: DateTime<Utc>,
+    ) -> StoreResult<PublishOutcome> {
+        let mut tx = self.pool.begin().await?;
+        // Ensure the Skill row exists, then lock it: concurrent publishes of the same
+        // Skill serialize here, so the current-version comparison below is stable.
+        sqlx::query(
+            "INSERT INTO skills (name, description, created_at) VALUES ($1, $2, $3) \
+             ON CONFLICT (name) DO NOTHING",
+        )
+        .bind(&v.name)
+        .bind(&v.description)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("SELECT name FROM skills WHERE name = $1 FOR UPDATE")
+            .bind(&v.name)
+            .execute(&mut *tx)
+            .await?;
+        let existing: Option<String> = sqlx::query_scalar(
+            "SELECT sha256 FROM skill_versions WHERE skill_name = $1 AND version = $2",
+        )
+        .bind(&v.name)
+        .bind(&v.version.version)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(sha) = existing {
+            tx.rollback().await?;
+            return Ok(if sha == v.version.sha256 {
+                PublishOutcome::Unchanged
+            } else {
+                PublishOutcome::Conflict
+            });
+        }
+        let current: Option<String> = sqlx::query_scalar(
+            "SELECT sha256 FROM skill_versions WHERE skill_name = $1 AND yanked_at IS NULL \
+             ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(&v.name)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if current.as_deref() == Some(v.version.sha256.as_str()) {
+            // A brand-new Skill row is only kept together with its first version.
+            tx.rollback().await?;
+            return Ok(PublishOutcome::Unchanged);
+        }
+        let r = &v.version;
+        sqlx::query(
+            "INSERT INTO skill_versions (skill_name, version, sha256, size, signature, key_id, \
+             source_commit, bundle, published_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        )
+        .bind(&v.name)
+        .bind(&r.version)
+        .bind(&r.sha256)
+        .bind(r.size)
+        .bind(&r.signature)
+        .bind(&r.key_id)
+        .bind(&r.commit)
+        .bind(&v.bundle)
+        .bind(r.published_at)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE skills SET description = $2 WHERE name = $1")
+            .bind(&v.name)
+            .bind(&v.description)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(PublishOutcome::Created)
+    }
+
+    async fn list_skills(&self) -> StoreResult<Vec<SkillRecord>> {
+        sqlx::query("SELECT name, description, policy, created_at FROM skills ORDER BY name")
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(skill_from)
+            .collect()
+    }
+
+    async fn get_skill(&self, name: &str) -> StoreResult<Option<SkillRecord>> {
+        sqlx::query("SELECT name, description, policy, created_at FROM skills WHERE name = $1")
+            .bind(name)
+            .fetch_optional(&self.pool)
+            .await?
+            .as_ref()
+            .map(skill_from)
+            .transpose()
+    }
+
+    async fn list_versions(&self, name: &str) -> StoreResult<Vec<VersionRecord>> {
+        sqlx::query(&format!(
+            "SELECT {VERSION_COLS} FROM skill_versions WHERE skill_name = $1 ORDER BY seq DESC"
+        ))
+        .bind(name)
+        .fetch_all(&self.pool)
+        .await?
+        .iter()
+        .map(version_from)
+        .collect()
+    }
+
+    async fn get_bundle(
+        &self,
+        name: &str,
+        version: &str,
+    ) -> StoreResult<Option<(VersionRecord, Vec<u8>)>> {
+        let Some(row) = sqlx::query(&format!(
+            "SELECT {VERSION_COLS}, bundle FROM skill_versions \
+             WHERE skill_name = $1 AND version = $2"
+        ))
+        .bind(name)
+        .bind(version)
+        .fetch_optional(&self.pool)
+        .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((version_from(&row)?, row.try_get("bundle")?)))
+    }
+
+    async fn set_policy(&self, name: &str, policy: Policy) -> StoreResult<bool> {
+        let r = sqlx::query("UPDATE skills SET policy = $2 WHERE name = $1")
+            .bind(name)
+            .bind(policy.as_str())
+            .execute(&self.pool)
+            .await?;
+        Ok(r.rows_affected() == 1)
+    }
+
+    async fn set_yanked(
+        &self,
+        name: &str,
+        version: &str,
+        reason: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> StoreResult<bool> {
+        let r = match reason {
+            Some(reason) => {
+                sqlx::query(
+                    "UPDATE skill_versions SET yanked_at = COALESCE(yanked_at, $3), \
+                     yank_reason = $4 WHERE skill_name = $1 AND version = $2",
+                )
+                .bind(name)
+                .bind(version)
+                .bind(now)
+                .bind(reason)
+                .execute(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query(
+                    "UPDATE skill_versions SET yanked_at = NULL, yank_reason = NULL \
+                     WHERE skill_name = $1 AND version = $2",
+                )
+                .bind(name)
+                .bind(version)
+                .execute(&self.pool)
+                .await?
+            }
+        };
+        Ok(r.rows_affected() == 1)
+    }
+
+    async fn replace_device_skills(
+        &self,
+        device_id: Uuid,
+        installed: &[(String, String)],
+        now: DateTime<Utc>,
+    ) -> StoreResult<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM device_skills WHERE device_id = $1")
+            .bind(device_id)
+            .execute(&mut *tx)
+            .await?;
+        let names: Vec<&str> = installed.iter().map(|(n, _)| n.as_str()).collect();
+        let versions: Vec<&str> = installed.iter().map(|(_, v)| v.as_str()).collect();
+        // Unknown names are dropped by the join instead of failing the whole report.
+        sqlx::query(
+            "INSERT INTO device_skills (device_id, skill_name, version, reported_at) \
+             SELECT $1, r.name, r.version, $4 \
+             FROM UNNEST($2::text[], $3::text[]) AS r(name, version) \
+             JOIN skills s ON s.name = r.name",
+        )
+        .bind(device_id)
+        .bind(&names)
+        .bind(&versions)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn install_counts(&self, name: &str) -> StoreResult<Vec<(String, i64)>> {
+        let rows = sqlx::query(
+            "SELECT ds.version, COUNT(*) AS devices FROM device_skills ds \
+             JOIN devices d ON d.id = ds.device_id \
+             WHERE ds.skill_name = $1 AND d.revoked_at IS NULL \
+             GROUP BY ds.version ORDER BY ds.version",
+        )
+        .bind(name)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|r| Ok((r.try_get("version")?, r.try_get("devices")?)))
+            .collect()
     }
 }
