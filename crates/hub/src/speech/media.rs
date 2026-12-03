@@ -403,6 +403,7 @@ impl MediaExecutor {
                 path,
                 reservation,
                 cleaned: false,
+                durable: std::sync::atomic::AtomicBool::new(false),
             }),
             media_type,
             chunk_path: None,
@@ -444,6 +445,7 @@ impl MediaExecutor {
                 path,
                 reservation,
                 cleaned: false,
+                durable: std::sync::atomic::AtomicBool::new(false),
             }),
             media_type,
             chunk_path: None,
@@ -529,6 +531,7 @@ struct MediaFiles {
     path: PathBuf,
     reservation: u64,
     cleaned: bool,
+    durable: std::sync::atomic::AtomicBool,
 }
 
 impl MediaFiles {
@@ -544,13 +547,21 @@ impl MediaFiles {
 
 impl Drop for MediaFiles {
     fn drop(&mut self) {
-        if self.clean().is_err() {
+        // Runtime shutdown drops worker futures. Keep an admitted source and its
+        // spool available to startup recovery until the job owner explicitly cleans it.
+        if !self.durable.load(std::sync::atomic::Ordering::Acquire) && self.clean().is_err() {
             tracing::warn!(reason = "cleanup_deferred", "speech media cleanup deferred");
         }
     }
 }
 
 impl MediaJob {
+    pub fn retain_for_recovery(&self) {
+        self.files
+            .durable
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     pub fn billable_ceiling_ms(&self) -> Option<i64> {
         let samples = self.pcm_bytes? / 2;
         let per_chunk = self.files.executor.0.config.chunk_ms.checked_mul(16)?;

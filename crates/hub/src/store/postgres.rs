@@ -1004,6 +1004,17 @@ impl QuotaStore for PgStore {
         if changed.rows_affected() == 0 {
             return Ok(false);
         }
+        if payload.is_none() {
+            sqlx::query(
+                "UPDATE speech_usage SET intent=$3,fingerprint=$4 WHERE user_id=$1 AND job_id=$2",
+            )
+            .bind(user)
+            .bind(job)
+            .bind(Uuid::new_v4())
+            .bind([0u8; 32].as_slice())
+            .execute(&mut *tx)
+            .await?;
+        }
         if let Some(event) = event {
             apply_quota_event(&mut tx, user, job, event).await?;
         }
@@ -1016,6 +1027,9 @@ impl QuotaStore for PgStore {
         apply_quota_event(&mut tx, user, job, event).await?;
         tx.commit().await?;
         Ok(())
+    }
+    async fn admission_usage(&self, user: Uuid, day: NaiveDate) -> StoreResult<Usage> {
+        usage(&mut *self.pool.acquire().await?, user, day, true).await
     }
     async fn confirmed_usage(&self, user: Uuid, day: NaiveDate) -> StoreResult<Usage> {
         usage(&mut *self.pool.acquire().await?, user, day, false).await

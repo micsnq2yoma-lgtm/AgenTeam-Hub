@@ -208,7 +208,7 @@ pub(crate) async fn upload(
                 .and_then(|d| d.and_hms_opt(0, 0, 0))
                 .unwrap()
                 .and_utc();
-            let used = match owner.store.confirmed_usage(ctx.user_id, day).await {
+            let used = match owner.store.admission_usage(ctx.user_id, day).await {
                 Ok(u) => u,
                 Err(_) => return internal(),
             };

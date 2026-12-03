@@ -18,14 +18,7 @@ pub enum State {
     Cancelled,
 }
 
-#[derive(Serialize, Deserialize)]
-pub struct ResultSegment {
-    pub start_ms: u64,
-    pub end_ms: u64,
-    pub text: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub speaker: Option<String>,
-}
+pub use super::segments::Segment as ResultSegment;
 
 #[derive(Serialize, Deserialize)]
 pub struct JobError {

@@ -108,6 +108,7 @@ impl Owner {
 
     /// Must be called before returning 202 or opening the HTTP listener on recovery.
     pub fn launch(self: &Arc<Self>, user: Uuid, revision: i64, saved: SavedJob, media: MediaJob) {
+        media.retain_for_recovery();
         let job = saved.public.job_id;
         let cancel = CancellationToken::new();
         let done = CancellationToken::new();
@@ -158,10 +159,17 @@ impl Owner {
         mut media: MediaJob,
         cancel: &CancellationToken,
     ) {
-        let result = tokio::select! {
-            biased;
-            _=cancel.cancelled()=>Err(Failure::Stale),
-            run=tokio::time::timeout(Duration::from_secs(6*3600),self.process(user,&mut rev,&mut s,&mut media,cancel))=>run.unwrap_or(Err(Failure::Unavailable)),
+        let remaining = (s.public.created_at + chrono::Duration::hours(6) - self.clock.now())
+            .to_std()
+            .unwrap_or_default();
+        let result = if remaining.is_zero() {
+            Err(Failure::Unavailable)
+        } else {
+            tokio::select! {
+                biased;
+                _=cancel.cancelled()=>Err(Failure::Stale),
+                run=tokio::time::timeout(remaining,self.process(user,&mut rev,&mut s,&mut media,cancel))=>run.unwrap_or(Err(Failure::Unavailable)),
+            }
         };
         cancel.cancel();
         if media.cleanup_wait().await.is_err() {
@@ -266,22 +274,28 @@ impl Owner {
                 self.save(user, rev, s, None).await?;
                 task
             };
+            let mut transient_failures = 0;
             let (segments, seconds) = loop {
-                match self.provider.poll(task).await.map_err(Failure::vendor)? {
-                    Status::Pending => tokio::time::sleep(Duration::from_secs(2)).await,
-                    Status::Completed {
+                match self.provider.poll(task).await {
+                    Err(VendorError::Unavailable) if transient_failures < 3 => {
+                        transient_failures += 1;
+                        tokio::time::sleep(Duration::from_secs(1 << transient_failures)).await;
+                    }
+                    Err(error) => return Err(Failure::vendor(error)),
+                    Ok(Status::Pending) => {
+                        transient_failures = 0;
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                    Ok(Status::Completed {
                         segments,
                         usage_seconds,
-                    } => break (segments, usage_seconds),
+                    }) => break (segments, usage_seconds),
                 }
             };
             if seconds > samples.div_ceil(16_000) {
                 return Err(Failure::Invalid);
             }
             for seg in segments {
-                if seg.end_ms > samples.div_ceil(16) {
-                    return Err(Failure::Invalid);
-                }
                 s.partial.push(ResultSegment {
                     start_ms: s
                         .offset_ms
@@ -312,6 +326,8 @@ impl Owner {
                 .await
                 .map_err(|_| Failure::Internal)?;
         }
+        s.partial = super::segments::validate(std::mem::take(&mut s.partial))
+            .map_err(|_| Failure::Invalid)?;
         Ok(())
     }
 

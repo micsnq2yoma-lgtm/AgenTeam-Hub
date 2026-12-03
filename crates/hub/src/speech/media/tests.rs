@@ -369,6 +369,7 @@ fn input_command_is_seekable_fixed_format_and_does_not_inherit_environment() {
             path: dir.0.join("not-a-user-filename"),
             reservation: 0,
             cleaned: true,
+            durable: std::sync::atomic::AtomicBool::new(false),
         }),
         media_type: MediaType::Mp4,
         chunk_path: None,

@@ -84,6 +84,7 @@ pub trait QuotaStore: Send + Sync {
         event: Option<QuotaEvent>,
     ) -> StoreResult<bool>;
     async fn quota_event(&self, user: Uuid, job: Uuid, event: QuotaEvent) -> StoreResult<()>;
+    async fn admission_usage(&self, user: Uuid, day: NaiveDate) -> StoreResult<Usage>;
     async fn confirmed_usage(&self, user: Uuid, day: NaiveDate) -> StoreResult<Usage>;
 }
 

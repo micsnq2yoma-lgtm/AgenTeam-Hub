@@ -722,6 +722,17 @@ impl QuotaStore for MemoryStore {
             }
             None => {
                 db.jobs.remove(&key);
+                // Keep settled accounting while detaching the expired client intent.
+                let old_key = db
+                    .speech_usage
+                    .iter()
+                    .find(|(_, v)| v.request.user == user && v.request.job == job)
+                    .map(|(k, _)| *k);
+                if let Some(mut entry) = old_key.and_then(|k| db.speech_usage.remove(&k)) {
+                    entry.request.key = Uuid::new_v4();
+                    entry.request.fingerprint = [0; 32];
+                    db.speech_usage.insert((user, entry.request.key), entry);
+                }
             }
         }
         Ok(true)
@@ -740,6 +751,9 @@ impl QuotaStore for MemoryStore {
         Ok(())
     }
 
+    async fn admission_usage(&self, user: Uuid, day: NaiveDate) -> StoreResult<Usage> {
+        self.lock().usage(user, day, true)
+    }
     async fn confirmed_usage(&self, user: Uuid, day: NaiveDate) -> StoreResult<Usage> {
         self.lock().usage(user, day, false)
     }

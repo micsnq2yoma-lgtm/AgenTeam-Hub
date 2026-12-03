@@ -1,9 +1,11 @@
 /// A provider segment on the normalized job timeline. Transcript text must
 /// never become part of an error or diagnostic.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Segment {
     pub text: String,
     pub start_ms: u64,
     pub end_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub speaker: Option<String>,
 }
 

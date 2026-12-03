@@ -220,3 +220,136 @@ async fn member_upload_delivery_cancel_and_failure() {
     std::fs::remove_file(root.join(".lock")).unwrap();
     std::fs::remove_dir(root).unwrap();
 }
+
+#[tokio::test]
+async fn restart_resumes_known_vendor_and_releases_missing_media_and_timeout() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    use hub::clock::Clock;
+    use hub::speech::jobs::{SavedJob, State, Status as Job};
+    use hub::store::quota::{Admission, Limits, QuotaStore, Reservation};
+    let root = std::env::temp_dir().join(format!("hub-recovery-{}", Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let store = Arc::new(MemoryStore::new());
+    let clock = Arc::new(ManualClock::default());
+    let h = Harness::with(store.clone(), Default::default());
+    h.invite("restart@example.com").await;
+    let access = h.email_login("restart@example.com").await;
+    let token = access["access_token"].as_str().unwrap();
+    let who = h.get("/v1/me", token).await;
+    let member = Uuid::parse_str(who.body["user"]["id"].as_str().unwrap()).unwrap();
+    let mut ids = vec![];
+    let limits = Limits {
+        daily_ms: 60_000,
+        monthly_ms: 60_000,
+    };
+    for case in 0..3 {
+        let job = Uuid::new_v4();
+        let attempt = Uuid::new_v4();
+        let dir = root.join(attempt.to_string());
+        std::fs::create_dir(&dir).unwrap();
+        if case != 1 {
+            std::fs::write(dir.join("input"), audio()).unwrap();
+        }
+        let created = if case == 2 {
+            clock.now() - chrono::Duration::hours(7)
+        } else {
+            clock.now()
+        };
+        let state = SavedJob {
+            public: Job {
+                job_id: job,
+                state: State::Running,
+                created_at: created,
+                updated_at: created,
+                expires_at: None,
+                segments: None,
+                error: None,
+            },
+            attempt,
+            content_type: "audio/wav".into(),
+            language: None,
+            diarization: true,
+            speakers: None,
+            offset_ms: 0,
+            decode: None,
+            task: Some(Uuid::new_v4()),
+            submitting: false,
+            partial: vec![],
+            billed_ms: 0,
+            collected: false,
+            deleted: false,
+        };
+        let r = Reservation {
+            user: member,
+            key: Uuid::new_v4(),
+            job,
+            fingerprint: [2; 32],
+            day: clock.now().date_naive(),
+            estimated_ms: 1000,
+        };
+        assert_eq!(
+            store
+                .admit_job(&r, limits, Some(&serde_json::to_vec(&state).unwrap()))
+                .await
+                .unwrap(),
+            Admission::Created(job)
+        );
+        ids.push(job);
+    }
+    let (links, mut rx) = mpsc::unbounded_channel();
+    let provider = Arc::new(Provider {
+        links,
+        state: AtomicU8::new(1),
+    });
+    let mut owner = Arc::new(
+        Owner::new(
+            MediaExecutor::new(MediaConfig {
+                root: root.clone(),
+                ..Default::default()
+            })
+            .unwrap(),
+            store.clone(),
+            clock.clone(),
+            provider,
+            "https://hub.invalid".parse().unwrap(),
+            2,
+            limits,
+        )
+        .unwrap(),
+    );
+    owner.recover().await.unwrap();
+    let h = Harness::with_speech(
+        store.clone(),
+        Default::default(),
+        Default::default(),
+        Some(owner.clone()),
+    );
+    let succeeded = wait_for(
+        &h,
+        &format!("/v1/speech/jobs/{}", ids[0]),
+        token,
+        "succeeded",
+    )
+    .await;
+    assert_eq!(succeeded.body["segments"].as_array().unwrap().len(), 1);
+    for job in &ids[1..] {
+        let failed = wait_for(&h, &format!("/v1/speech/jobs/{job}"), token, "failed").await;
+        assert_eq!(failed.body["error"]["code"], "upstream_unavailable");
+    }
+    assert!(
+        rx.try_recv().is_err(),
+        "recovery submitted a duplicate task"
+    );
+    assert!(owner.media.attempts().unwrap().is_empty());
+    clock.advance(chrono::Duration::hours(25));
+    hub::speech::jobs::expire(store.as_ref(), clock.now())
+        .await
+        .unwrap();
+    assert!(store.job_keys().await.unwrap().is_empty());
+    drop(h);
+    drop(owner);
+    std::fs::remove_file(root.join(".lock")).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
