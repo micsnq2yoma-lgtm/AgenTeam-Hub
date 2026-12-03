@@ -42,6 +42,7 @@ pub const MAX_BODY_BYTES: usize = 16 * 1024;
 pub struct AppState {
     pub svc: Arc<AuthService>,
     pub skills: Arc<SkillsService>,
+    pub speech: Option<Arc<crate::speech::owner::Owner>>,
     pub speech_limits: crate::store::quota::Limits,
     /// Use `X-Forwarded-For` (rightmost entry) as the client IP. Enable only behind a
     /// reverse proxy that overwrites/appends it (the bundled Caddy does).
@@ -78,6 +79,16 @@ pub fn router(state: AppState) -> Router {
             "/v1/publish/skills",
             post(publish_skill).layer(DefaultBodyLimit::max(MAX_PUBLISH_BODY_BYTES)),
         )
+        .route(
+            "/v1/speech/jobs/{id}",
+            get(read_speech_job)
+                .delete(crate::speech::routes::delete_job)
+                .head(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+        )
+        .route(
+            "/v1/speech/blobs/{token}",
+            get(crate::speech::routes::blob).head(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+        )
         .route("/v1/speech/usage", get(member_usage))
         .route("/v1/admin/speech/usage/{member}", get(admin_usage))
         .route("/healthz", get(|| async { "ok" }))
@@ -87,6 +98,13 @@ pub fn router(state: AppState) -> Router {
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(30),
         ))
+        .route(
+            "/v1/speech/jobs",
+            post(crate::speech::routes::upload).layer(TimeoutLayer::with_status_code(
+                StatusCode::REQUEST_TIMEOUT,
+                Duration::from_secs(600),
+            )),
+        )
         .layer(
             TraceLayer::new_for_http()
                 .make_span_with(request_span)
@@ -224,6 +242,18 @@ impl FromRequestParts<AppState> for Publisher {
         state.skills.authenticate_publisher(bearer(parts)?).await?;
         Ok(Publisher)
     }
+}
+
+async fn read_speech_job(
+    State(st): State<AppState>,
+    Authed(member): Authed,
+    Path(job): Path<String>,
+) -> Result<Response, ApiError> {
+    let job = Uuid::parse_str(&job).map_err(|_| ApiError::new(ErrorCode::JobNotFound))?;
+    let result =
+        crate::speech::jobs::read(st.svc.store().as_ref(), member.user_id, job, st.svc.now())
+            .await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response())
 }
 
 async fn member_usage(

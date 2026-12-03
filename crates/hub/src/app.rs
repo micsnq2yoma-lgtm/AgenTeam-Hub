@@ -74,6 +74,7 @@ pub fn pepper(cfg: &Config) -> anyhow::Result<Vec<u8>> {
 
 pub struct Services {
     pub auth: Arc<AuthService>,
+    pub speech: Option<Arc<crate::speech::owner::Owner>>,
     pub skills: Arc<SkillsService>,
 }
 
@@ -85,7 +86,29 @@ pub async fn build_services(cfg: &Config) -> anyhow::Result<Services> {
     if keys.is_empty() {
         tracing::warn!("no [skills] trusted_keys configured; Skill publishing is refused");
     }
+    let speech = if let Some(provider) = &cfg.speech.provider {
+        let key = std::env::var(&provider.key_env)
+            .map_err(|_| anyhow::anyhow!("speech credential unavailable"))?;
+        let vendor = crate::speech::vendor::Paraformer::new(
+            provider.api_origin.parse()?,
+            provider.result_origin.parse()?,
+            key,
+        )?;
+        let mut owner = Arc::new(crate::speech::owner::Owner::new(
+            crate::speech::media::MediaExecutor::new(cfg.speech.media.clone())?,
+            store.clone(),
+            clock.clone(),
+            Arc::new(vendor),
+            provider.public_origin.parse()?,
+            provider.concurrency,
+        )?);
+        owner.recover().await?;
+        Some(owner)
+    } else {
+        None
+    };
     Ok(Services {
+        speech,
         auth: Arc::new(AuthService::new(
             store,
             build_sms(cfg).context("sms")?,

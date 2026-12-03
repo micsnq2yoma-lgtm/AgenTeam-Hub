@@ -290,6 +290,10 @@ impl MediaExecutor {
 
     /// Lists opaque attempt IDs only, never paths or input names. The durable
     /// job owner reconciles these IDs before serving requests after restart.
+    pub fn max_upload_bytes(&self) -> u64 {
+        self.0.config.max_upload_bytes
+    }
+
     pub fn attempts(&self) -> Result<Vec<Uuid>, MediaError> {
         let mut attempts = Vec::new();
         for entry in fs::read_dir(&self.0.config.root).map_err(|_| MediaError::Storage)? {
@@ -534,6 +538,13 @@ impl Drop for MediaFiles {
 }
 
 impl MediaJob {
+    pub fn decoded_duration_ms(&self) -> Option<u64> {
+        self.pcm_bytes.map(|n| n.div_ceil(32))
+    }
+    pub fn input_digest(&self) -> [u8; 32] {
+        self.input_digest
+    }
+
     /// Container-declared milliseconds, rounded up, for planning only. This is
     /// NOT trusted for quotas or completion: actual decoded sample counts in
     /// PreparedChunk are authoritative. There is no aggregate duration cutoff.
@@ -756,6 +767,17 @@ impl MediaJob {
             }
             Err(_) => Err(MediaError::Cleanup),
         }
+    }
+
+    /// Wait until existing child and response-reader leases close before acknowledging deletion.
+    pub async fn cleanup_wait(self) -> Result<(), MediaError> {
+        if let Some(access) = &self.chunk_access {
+            access.lock().map_err(|_| MediaError::Cleanup)?.closed = true;
+        }
+        while Arc::strong_count(&self.files) > 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        self.cleanup()
     }
 
     pub fn cleanup(self) -> Result<(), MediaError> {

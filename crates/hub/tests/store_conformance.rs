@@ -493,6 +493,10 @@ async fn http_flow(store: Arc<dyn HubStore>) {
         h.get("/v1/speech/usage", "invalid").await.status,
         StatusCode::UNAUTHORIZED
     );
+    let missing = format!("/v1/speech/jobs/{}", Uuid::new_v4());
+    let missing = h.get(&missing, token).await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    assert_eq!(missing.code(), "job_not_found");
     let job = Uuid::new_v4();
     use hub::clock::Clock;
     use hub::store::quota::{Limits, QuotaEvent, Reservation};

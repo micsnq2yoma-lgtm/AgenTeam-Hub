@@ -54,6 +54,17 @@ impl Default for Config {
 pub struct SpeechConfig {
     pub daily_minutes: u32,
     pub monthly_minutes: u32,
+    pub provider: Option<SpeechProviderConfig>,
+    pub media: crate::speech::media::MediaConfig,
+}
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpeechProviderConfig {
+    pub api_origin: String,
+    pub result_origin: String,
+    pub public_origin: String,
+    pub key_env: String,
+    pub concurrency: usize,
 }
 
 impl SpeechConfig {

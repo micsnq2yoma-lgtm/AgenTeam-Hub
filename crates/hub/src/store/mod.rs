@@ -162,7 +162,7 @@ pub enum RotateOutcome {
 }
 
 #[async_trait]
-pub trait Store: quota::QuotaStore + Send + Sync {
+pub trait Store: quota::QuotaStore + blobs::BlobStore + Send + Sync {
     // --- invites (admin CLI) ---
     /// Insert, or re-activate a revoked invite. Returns the stored invite.
     async fn add_invite(

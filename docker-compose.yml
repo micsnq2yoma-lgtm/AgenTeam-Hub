@@ -34,9 +34,11 @@ services:
       HUB_CODE_PEPPER: ${HUB_CODE_PEPPER:?set HUB_CODE_PEPPER in .env}
       ALIBABA_CLOUD_ACCESS_KEY_ID: ${ALIBABA_CLOUD_ACCESS_KEY_ID:-}
       ALIBABA_CLOUD_ACCESS_KEY_SECRET: ${ALIBABA_CLOUD_ACCESS_KEY_SECRET:-}
+      HUB_SPEECH_PROVIDER_KEY: ${HUB_SPEECH_PROVIDER_KEY:-}
       HUB_SMTP_PASSWORD: ${HUB_SMTP_PASSWORD:-}
       RUST_LOG: ${RUST_LOG:-info}
     volumes:
+      - speech_spool:/var/lib/hub/speech-media
       - ./config/hub.toml:/etc/hub/hub.toml:ro
     expose: ["8080"]
     # `internal` reaches PostgreSQL; `edge` gives egress to Aliyun / SMTP and Caddy.
@@ -68,5 +70,6 @@ networks:
 
 volumes:
   pgdata: {}
+  speech_spool: {}
   caddy_data: {}
   caddy_config: {}

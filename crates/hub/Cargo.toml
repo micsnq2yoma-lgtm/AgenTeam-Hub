@@ -36,7 +36,7 @@ sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio
 subtle = "2.6.1"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time", "process", "io-util"] }
-tokio-util = { version = "0.7", features = ["rt"] }
+tokio-util = { version = "0.7", features = ["rt","io"] }
 fs2 = "0.4"
 toml = "1.2.3"
 tower = "0.5.3"
