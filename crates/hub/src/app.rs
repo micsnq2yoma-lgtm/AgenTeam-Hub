@@ -80,6 +80,9 @@ pub struct Services {
 
 pub async fn build_services(cfg: &Config) -> anyhow::Result<Services> {
     let pg = Arc::new(connect_store(cfg).await.context("database")?);
+    pg.release_missing_speech_jobs()
+        .await
+        .context("recover speech usage")?;
     let store: Arc<dyn Store> = pg.clone();
     let clock = Arc::new(SystemClock);
     let keys = TrustedKeys::from_base64(&cfg.skills.trusted_keys).context("[skills]")?;
