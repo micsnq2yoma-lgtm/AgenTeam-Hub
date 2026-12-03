@@ -586,6 +586,13 @@ async fn blob_response_streams_wav_and_releases_reader_on_cancel() {
 
     let response = chunk_response(chunk.open().unwrap(), cancel.clone());
     cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while chunk.open().is_err() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("idle response retained its reader after cancellation");
     assert!(to_bytes(response.into_body(), 1024).await.is_err());
     assert!(chunk.open().is_ok());
     job.cleanup().unwrap();
