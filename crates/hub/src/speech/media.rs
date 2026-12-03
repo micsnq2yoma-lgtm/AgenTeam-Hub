@@ -25,6 +25,7 @@ const PCM_BYTES_PER_MS: u64 = 32; // mono, 16 kHz, signed 16-bit
 const HEADER_BYTES: u64 = 44;
 const IO_BUFFER: usize = 16 * 1024;
 const PROBE_BYTES: usize = 8192;
+const WEBM_HEADER_BYTES: u64 = 64 * 1024;
 
 /// Only fixed, non-sensitive errors leave this boundary, including spawn/IO
 /// failures. Never attach an OS error, command Debug, argv, stdout or stderr.
@@ -350,6 +351,9 @@ impl MediaExecutor {
         let n = file.read(&mut header).map_err(|_| MediaError::Storage)?;
         if !media_type.header_matches(&header[..n]) {
             return Err(MediaError::InvalidMedia);
+        }
+        if media_type == MediaType::Webm {
+            check_webm_doctype(&mut file, total)?;
         }
         check_cancel(cancel)?;
         Ok(job)
@@ -881,6 +885,80 @@ fn parse_duration(bytes: &[u8]) -> Result<u64, MediaError> {
         .and_then(|n| n.checked_add(millis))
         .filter(|n| *n > 0)
         .ok_or(MediaError::InvalidMedia)
+}
+
+fn read_ebml_vint(reader: &mut impl Read, id: bool) -> Result<(u64, u32), MediaError> {
+    let mut first = [0; 1];
+    reader
+        .read_exact(&mut first)
+        .map_err(|_| MediaError::InvalidMedia)?;
+    let width = first[0].leading_zeros() + 1;
+    if width > if id { 4 } else { 8 } {
+        return Err(MediaError::InvalidMedia);
+    }
+    let mut value = if id {
+        u64::from(first[0])
+    } else {
+        u64::from(first[0]) & (0xff_u64 >> width)
+    };
+    for _ in 1..width {
+        reader
+            .read_exact(&mut first)
+            .map_err(|_| MediaError::InvalidMedia)?;
+        value = (value << 8) | u64::from(first[0]);
+    }
+    // Unknown-length elements are not valid in the finite EBML header.
+    if !id && value == (1_u64 << (7 * width)) - 1 {
+        return Err(MediaError::InvalidMedia);
+    }
+    Ok((value, width))
+}
+
+fn check_webm_doctype(reader: &mut (impl Read + Seek), input_bytes: u64) -> Result<(), MediaError> {
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|_| MediaError::Storage)?;
+    if read_ebml_vint(reader, true)?.0 != 0x1a45dfa3 {
+        return Err(MediaError::InvalidMedia);
+    }
+    let (size, width) = read_ebml_vint(reader, false)?;
+    let end = size
+        .checked_add(4 + u64::from(width))
+        .ok_or(MediaError::InvalidMedia)?;
+    if end > input_bytes || end > WEBM_HEADER_BYTES {
+        return Err(MediaError::InvalidMedia);
+    }
+    let mut found = false;
+    while reader.stream_position().map_err(|_| MediaError::Storage)? < end {
+        let id = read_ebml_vint(reader, true)?.0;
+        let size = read_ebml_vint(reader, false)?.0;
+        let position = reader.stream_position().map_err(|_| MediaError::Storage)?;
+        let next = position
+            .checked_add(size)
+            .filter(|next| *next <= end)
+            .ok_or(MediaError::InvalidMedia)?;
+        if id == 0x4282 {
+            if found || size != 4 {
+                return Err(MediaError::UnsupportedMedia);
+            }
+            let mut doctype = [0; 4];
+            reader
+                .read_exact(&mut doctype)
+                .map_err(|_| MediaError::InvalidMedia)?;
+            if doctype != *b"webm" {
+                return Err(MediaError::UnsupportedMedia);
+            }
+            found = true;
+        }
+        reader
+            .seek(SeekFrom::Start(next))
+            .map_err(|_| MediaError::Storage)?;
+    }
+    if found {
+        Ok(())
+    } else {
+        Err(MediaError::UnsupportedMedia)
+    }
 }
 
 fn seconds(ms: u64) -> String {

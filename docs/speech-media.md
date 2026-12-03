@@ -13,6 +13,8 @@ No independent queue, daemon, timer, provider request or transcript DB is added.
   Header checks precede fixed-demuxer probing. Parameters cannot widen codecs;
   Ogg must be Opus and WebM must be audio Opus/Vorbis. Non-audio streams are
   rejected. Multiple audio streams are mixed rather than silently discarded.
+  WebM requires one exact `webm` EBML DocType in a finite header of at most
+  64 KiB; the shared Matroska decoder does not authorize a Matroska upload.
 - A private administrator-selected root contains UUID directories, fixed input
   names and unique output names. A root lock excludes another executor process.
   Symlinks in the root path are rejected. The root must not be writable by other

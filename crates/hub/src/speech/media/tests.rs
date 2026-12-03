@@ -760,7 +760,8 @@ async fn real_ffmpeg_decodes_all_six_containers_and_seeks_tail_moov_without_reus
             .unwrap();
         assert!(
             (15990..=16000).contains(&first.samples),
-            "decoded frame count out of range"
+            "synthetic {extension} sample count out of range: {}",
+            first.samples
         );
         let mut header = [0; 44];
         first.open().unwrap().read_exact(&mut header).unwrap();
@@ -825,6 +826,50 @@ async fn real_ogg_codec_must_be_opus_and_playlist_header_cannot_read_another_fil
         job.chunk(0, &CancellationToken::new()).await.is_err(),
         "playlist reached decoder"
     );
+}
+
+#[test]
+fn webm_header_requires_bounded_complete_unique_doctype() {
+    let valid = b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm";
+    assert_eq!(
+        check_webm_doctype(&mut std::io::Cursor::new(valid), valid.len() as u64),
+        Ok(())
+    );
+    for invalid in [
+        b"\x1a\x45\xdf\xa3\xff".as_slice(),
+        b"\x1a\x45\xdf\xa3\x01\xff\xff\xff\xff\xff\xff\xff",
+        b"\x1a\x45\xdf\xa3\x87\x42\x82\x84web",
+        b"\x1a\x45\xdf\xa3\x8e\x42\x82\x84webm\x42\x82\x84webm",
+        b"\x1a\x45\xdf\xa3\x20\xff\xff",
+    ] {
+        assert!(
+            check_webm_doctype(&mut std::io::Cursor::new(invalid), invalid.len() as u64).is_err(),
+            "invalid EBML header accepted"
+        );
+    }
+}
+
+#[tokio::test]
+async fn matroska_with_allowed_codec_is_not_accepted_as_webm() {
+    let dir = Temp::new();
+    let source = dir.0.join("synthetic.wav");
+    let encoded = dir.0.join("synthetic.mkv");
+    fs::write(&source, stereo_synthesis()).unwrap();
+    encode_fixture(&source, &encoded, "libopus");
+    let bytes = fs::read(encoded).unwrap();
+    let executor = real_pool(&dir);
+    assert!(matches!(
+        executor
+            .ingest(
+                Uuid::new_v4(),
+                MediaType::Webm,
+                bytes.as_slice(),
+                &CancellationToken::new()
+            )
+            .await,
+        Err(MediaError::UnsupportedMedia)
+    ));
+    assert!(executor.attempts().unwrap().is_empty());
 }
 
 fn external_alias_mp4(bytes: &[u8], name: &[u8]) -> Vec<u8> {
