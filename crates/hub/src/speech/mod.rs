@@ -2,3 +2,4 @@
 //! contract decisions; these components own neither a job queue nor job state.
 pub mod media;
 pub mod segments;
+pub mod vendor;
