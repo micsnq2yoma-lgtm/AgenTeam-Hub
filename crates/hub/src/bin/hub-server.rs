@@ -37,6 +37,7 @@ async fn main() -> anyhow::Result<()> {
 
     let app = router(AppState {
         svc,
+        speech_limits: cfg.speech.limits(),
         skills: services.skills,
         trust_proxy_headers: cfg.trust_proxy_headers,
     });

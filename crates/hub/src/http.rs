@@ -42,6 +42,7 @@ pub const MAX_BODY_BYTES: usize = 16 * 1024;
 pub struct AppState {
     pub svc: Arc<AuthService>,
     pub skills: Arc<SkillsService>,
+    pub speech_limits: crate::store::quota::Limits,
     /// Use `X-Forwarded-For` (rightmost entry) as the client IP. Enable only behind a
     /// reverse proxy that overwrites/appends it (the bundled Caddy does).
     pub trust_proxy_headers: bool,
@@ -77,6 +78,8 @@ pub fn router(state: AppState) -> Router {
             "/v1/publish/skills",
             post(publish_skill).layer(DefaultBodyLimit::max(MAX_PUBLISH_BODY_BYTES)),
         )
+        .route("/v1/speech/usage", get(member_usage))
+        .route("/v1/admin/speech/usage/{member}", get(admin_usage))
         .route("/healthz", get(|| async { "ok" }))
         .fallback(|| async { ApiError::new(ErrorCode::NotFound) })
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -221,6 +224,50 @@ impl FromRequestParts<AppState> for Publisher {
         state.skills.authenticate_publisher(bearer(parts)?).await?;
         Ok(Publisher)
     }
+}
+
+async fn member_usage(
+    State(st): State<AppState>,
+    Authed(member): Authed,
+) -> Result<Response, ApiError> {
+    usage(&st, member.user_id).await
+}
+
+async fn admin_usage(
+    State(st): State<AppState>,
+    Admin(_): Admin,
+    Path(member): Path<Uuid>,
+) -> Result<Response, ApiError> {
+    usage(&st, member).await
+}
+
+async fn usage(st: &AppState, member: Uuid) -> Result<Response, ApiError> {
+    use chrono::{Datelike, Months};
+    use serde_json::json;
+    let day = st.svc.now().date_naive();
+    let used = st
+        .svc
+        .store()
+        .confirmed_usage(member, day)
+        .await
+        .map_err(|_| ApiError::new(ErrorCode::Internal))?;
+    let next_day = day.succ_opt();
+    let next_month = day
+        .with_day(1)
+        .and_then(|first| first.checked_add_months(Months::new(1)));
+    let window = |amount: i64, limit: i64, reset: Option<chrono::NaiveDate>| {
+        let reset = reset
+            .and_then(|d| d.and_hms_opt(0, 0, 0))
+            .ok_or_else(|| ApiError::new(ErrorCode::Internal))?;
+        Ok::<_, ApiError>(
+            json!({"used_minutes":amount as f64 / 60_000.0, "limit_minutes":limit as f64 / 60_000.0, "resets_at":reset.and_utc()}),
+        )
+    };
+    Ok(Json(json!({
+        "day": window(used.daily_ms,st.speech_limits.daily_ms,next_day)?,
+        "month": window(used.monthly_ms,st.speech_limits.monthly_ms,next_month)?
+    }))
+    .into_response())
 }
 
 // -------------------------------------------------------------------- handlers

@@ -28,6 +28,7 @@ pub struct Config {
     pub sms: SmsConfig,
     pub mail: MailConfig,
     pub skills: SkillsConfig,
+    pub speech: SpeechConfig,
 }
 
 impl Default for Config {
@@ -42,6 +43,24 @@ impl Default for Config {
             sms: SmsConfig::default(),
             mail: MailConfig::default(),
             skills: SkillsConfig::default(),
+            speech: SpeechConfig::default(),
+        }
+    }
+}
+
+/// Speech admission budgets in minutes. Operators explicitly enable spending.
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SpeechConfig {
+    pub daily_minutes: u32,
+    pub monthly_minutes: u32,
+}
+
+impl SpeechConfig {
+    pub fn limits(&self) -> crate::store::quota::Limits {
+        crate::store::quota::Limits {
+            daily_ms: i64::from(self.daily_minutes) * 60_000,
+            monthly_ms: i64::from(self.monthly_minutes) * 60_000,
         }
     }
 }

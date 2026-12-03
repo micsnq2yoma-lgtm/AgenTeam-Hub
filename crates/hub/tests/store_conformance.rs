@@ -483,6 +483,58 @@ async fn http_flow(store: Arc<dyn HubStore>) {
         .await;
     assert_eq!(me.status, StatusCode::OK);
     assert_eq!(me.body["identities"][0]["value"], "flow@example.com");
+
+    let token = r.body["access_token"].as_str().unwrap();
+    let member = me.body["user"]["id"].as_str().unwrap();
+    let member_id = Uuid::parse_str(member).unwrap();
+    let admin_url = format!("/v1/admin/speech/usage/{member}");
+    assert_eq!(h.get(&admin_url, token).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        h.get("/v1/speech/usage", "invalid").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    let job = Uuid::new_v4();
+    use hub::clock::Clock;
+    use hub::store::quota::{Limits, QuotaEvent, Reservation};
+    h.store
+        .reserve(
+            &Reservation {
+                user: member_id,
+                key: Uuid::new_v4(),
+                job,
+                fingerprint: [3; 32],
+                day: h.clock.now().date_naive(),
+                estimated_ms: 40_000,
+            },
+            Limits {
+                daily_ms: 60_000,
+                monthly_ms: 60_000,
+            },
+        )
+        .await
+        .unwrap();
+    let usage = h.get("/v1/speech/usage", token).await;
+    assert_eq!(usage.body["day"]["used_minutes"], 0.0);
+    assert_eq!(usage.body["day"]["limit_minutes"], 60.0);
+    h.store
+        .quota_event(member_id, job, QuotaEvent::ProviderSucceeded(30_000))
+        .await
+        .unwrap();
+    h.hub_store
+        .set_role(&Identifier::email("flow@example.com").unwrap(), Role::Admin)
+        .await
+        .unwrap();
+    let admin = h.get(&admin_url, token).await;
+    assert_eq!(admin.status, StatusCode::OK);
+    assert_eq!(admin.body["month"]["used_minutes"], 0.5);
+    assert_eq!(admin.body, h.get("/v1/speech/usage", token).await.body);
+    let deadline =
+        chrono::DateTime::parse_from_rfc3339(admin.body["day"]["resets_at"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(
+        deadline.date_naive(),
+        h.clock.now().date_naive().succ_opt().unwrap()
+    );
 }
 
 #[tokio::test]

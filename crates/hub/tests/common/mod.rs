@@ -73,6 +73,11 @@ impl Harness {
         let skills = SkillsService::new(hub_store.clone(), clock.clone(), keys);
         let app = router(AppState {
             svc: Arc::new(svc),
+            speech_limits: hub::config::SpeechConfig {
+                daily_minutes: 60,
+                monthly_minutes: 300,
+            }
+            .limits(),
             skills: Arc::new(skills),
             trust_proxy_headers: false,
         });
