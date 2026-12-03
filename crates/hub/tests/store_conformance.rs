@@ -783,6 +783,8 @@ async fn quota_conformance(store: Arc<dyn Store>, user: Uuid, day: chrono::Naive
         (Admission::Exceeded, Admission::Created(id)) if id == b.job => (&b, &a),
         result => panic!("concurrent quota: {result:?}"),
     };
+    assert!(store.has_upload_intent(user, winner.key).await.unwrap());
+    assert!(!store.has_upload_intent(user, loser.key).await.unwrap());
     assert_eq!(
         store.confirmed_usage(user, day).await.unwrap(),
         Usage::default()

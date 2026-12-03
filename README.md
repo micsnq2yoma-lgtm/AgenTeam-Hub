@@ -76,7 +76,9 @@ HUB_TEST_DATABASE_URL=postgres://user@127.0.0.1/hub_test cargo test --test store
 
 默认额度为零。启用前在 `[speech]` 设置每日、每月额度，在 `[speech.provider]` 设置厂商 API、结果文件与 Hub 的 HTTPS 源站、凭据环境变量名和全局并发数。Compose 把 `HUB_SPEECH_PROVIDER_KEY` 传给 Hub，文件只写环境变量名。生产厂商为异步文件识别 Paraformer-v2。客户端无需厂商账号或密钥。
 
-音频保存在 Hub 用户独占的 `speech_spool` 卷，FFmpeg 一次解码到单声道 16 kHz PCM WAV，按样本读取分块。Hub 私有结果在完成后保留 24 小时。备份排除任务正文和下载授权，访问日志只记录路由模板。预占用于判断新任务能否受理，展示用量在厂商成功且 Hub 结算后更新。资源上限和验收证据见[媒体执行边界](docs/speech-media.md)与[S2 交付记录](docs/delivery/S2.md)。
+音频保存在 Hub 用户独占的 `speech_spool` 卷，FFmpeg 一次解码到单声道 16 kHz PCM WAV。默认四小时以内整段提交，保留厂商返回的说话人标签。默认卷预算 4 GiB。上传期限按最大输入和 64 KiB/s 上行计算，另计探测、整段解码和写盘受理时间。默认 200 MiB 输入得到 3,680 秒，请同步核对入口代理的超时配置。资源上限和验收证据见[媒体执行边界](docs/speech-media.md)与[S2 交付记录](docs/delivery/S2.md)。
+
+Hub 完成任务后保留私有结果 24 小时。备份排除任务正文和下载授权，访问日志只记录路由模板。预占参与新任务的额度判断，厂商成功且 Hub 结算后更新显示用量。客户端首次读取结果后保留计费。未领取的结果过期，或从备份恢复后已经无法领取，系统释放该笔用量。
 
 ## 部署（香港 2C4G 服务器）
 

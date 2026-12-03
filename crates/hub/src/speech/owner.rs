@@ -95,10 +95,11 @@ impl Owner {
         {
             return None;
         }
-        Some(super::blob::chunk_response(
-            chunk.open().ok()?,
-            running.cancel.clone(),
-        ))
+        let mut response = super::blob::chunk_response(chunk.open().ok()?, running.cancel.clone());
+        response
+            .headers_mut()
+            .insert(axum::http::header::CONTENT_LENGTH, chunk.wav_bytes().into());
+        Some(response)
     }
 
     pub async fn stop(&self, job: Uuid) {
@@ -252,6 +253,8 @@ impl Owner {
                 }
             }
             let samples = chunk.samples;
+            let single =
+                s.offset_ms == 0 && media.decoded_duration_ms() == Some(samples.div_ceil(16));
             self.active
                 .lock()
                 .expect("speech owner lock")
@@ -290,16 +293,16 @@ impl Owner {
                 self.save(user, rev, s, None).await?;
                 task
             };
-            let mut transient_failures = 0;
+            let mut retry_seconds = 2;
             let (segments, seconds) = loop {
                 match self.provider.poll(task).await {
-                    Err(VendorError::Unavailable) if transient_failures < 3 => {
-                        transient_failures += 1;
-                        tokio::time::sleep(Duration::from_secs(1 << transient_failures)).await;
+                    Err(VendorError::Unavailable) => {
+                        tokio::time::sleep(Duration::from_secs(retry_seconds)).await;
+                        retry_seconds = (retry_seconds * 2).min(60);
                     }
                     Err(error) => return Err(Failure::vendor(error)),
                     Ok(Status::Pending) => {
-                        transient_failures = 0;
+                        retry_seconds = 2;
                         tokio::time::sleep(Duration::from_secs(2)).await;
                     }
                     Ok(Status::Completed {
@@ -322,7 +325,11 @@ impl Owner {
                         .checked_add(seg.end_ms)
                         .ok_or(Failure::Invalid)?,
                     text: seg.text,
-                    speaker: seg.speaker.map(|id| format!("{}-{id}", s.offset_ms)),
+                    speaker: if single {
+                        seg.speaker
+                    } else {
+                        seg.speaker.map(|id| format!("{}-{id}", s.offset_ms))
+                    },
                 });
             }
             s.offset_ms += samples.div_ceil(16);
@@ -423,7 +430,7 @@ impl Failure {
     }
     fn job_error(&self) -> JobError {
         let (code, message, retry) = match self {
-            Self::Quota => ("quota_exceeded", "transcription quota exceeded", Some(30)),
+            Self::Quota => ("quota_exceeded", "transcription quota exceeded", None),
             Self::Media => ("unsupported_media_type", "unsupported audio", None),
             Self::Unavailable | Self::Internal => (
                 "upstream_unavailable",

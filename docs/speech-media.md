@@ -29,8 +29,13 @@ deployment checks.
   authority. Chunks report actual decoded samples (mono 16 kHz PCM in WAV).
   Successful empty decoding at a nonzero offset reports EOF; empty first audio
   is an error. The owner must not stop at the declared container duration.
-- Only one chunk is retained per attempt, default 10 minutes (configurable up to
-  two hours). The decoded recording is bounded to four hours by default.
+- The defaults accept four decoded hours per recording and submit the entire
+  recording as one WAV. The Hub preserves the provider's speaker IDs on this
+  path. A deployment that accepts files above the provider's single-file limit
+  uses the default `chunk_ms = 43,200,000` (twelve hours). A smaller value is appropriate only for
+  a documented tighter provider limit. In the resulting multi-file job the
+  Hub prefixes each provider ID with the chunk start in milliseconds. Speaker
+  identities and sentences can change at these boundaries.
   Old chunk references fail after replacement/cleanup and never reopen a later
   generation through a reused filename.
 - `PreparedChunk::open` returns a leased `Read + Seek` reader, not a raw File.
@@ -46,7 +51,7 @@ deployment checks.
 | Resource | Enforcement |
 |---|---|
 | Input | 200 MiB streaming counter; excess block not written |
-| Shared spool | 2 GiB shared budget (max_spool_bytes) for originals, decoded WAVs and one outstanding chunk per job; reopen counts existing orphans |
+| Shared spool | 4 GiB. A reservation covers a 200 MiB input and two four-hour WAVs (decoded file and leased chunk), 1,131,315,288 bytes total. Three such reservations fit. Reopen accounts for orphans. |
 | Decoded duration | max_decoded_seconds = 14,400. Mono PCM consumes 32,000 bytes/sec (115.2 MB/hour), or 460,800,044 bytes including the four-hour WAV header. The smaller of this cap and the bytes available after reserving the input and chunk applies while consuming stdout, before each disk write. Excess fails with OutputLimit. |
 | Processes | One shared semaphore; busy response rather than another queue |
 | Decoder/encoder/filter threads | One each |
@@ -61,6 +66,25 @@ total memory limit. CPU time is not a CPU percentage. Cgroup CPU/RAM/PID limits
 and actual volume capacity remain deployment requirements. These defaults do
 not assert the shared 2-core host passed a capacity test. The spool budget is
 not an OS filesystem quota or protection against unrelated host writers.
+
+## Provider file and transfer limits
+
+Paraformer-v2's hard file limits are 2 GB and 12 hours. Canonical PCM uses
+32,000 bytes/s, so a twelve-hour WAV is 1,382,400,044 bytes. The four-hour
+default is 460,800,044 bytes. Alibaba recommends at most two hours with
+diarization enabled. Jobs between two and four hours keep a single speaker
+namespace and may fail or time out at the provider. See the official
+[file limits](https://help.aliyun.com/zh/model-studio/non-realtime-speech-recognition-user-guide)
+and [Paraformer HTTP API](https://help.aliyun.com/zh/model-studio/paraformer-recorded-speech-recognition-restful-api).
+
+Decoding runs once for the full input, under the existing fixed 120 CPU-second
+and 300 wall-second limits. Larger chunks change file copying and transmission,
+not the samples that FFmpeg decodes. After the provider claims a download
+within ten minutes, the reader streams until completion, cancellation or the
+six-hour job deadline. The claim expiry does not cut off an open response.
+At 1 MiB/s, a full default WAV takes about 440 seconds to transfer; at
+256 KiB/s it takes about 1,758 seconds. The callback advertises its exact WAV
+Content-Length. Production throughput has not been measured.
 
 ## Cancellation, cleanup and recovery
 
@@ -92,14 +116,14 @@ bounded buffer. OS errors, command Debug, argv, paths and raw output are never
 attached to errors/logs. Error values have fixed messages. Tests contain no real
 recording or transcript; failing privacy assertions do not print their canaries.
 
-## Remaining integration gates
+## Quota and deployment verification
 
-Speech routes, Store methods, provider, quota settlement and periodic/restart
-owner cleanup remain unimplemented. Before enabling them, resolve accounting;
-implement owner CAS/reconciliation, one-time blobs, bounded upload/poll lifetimes
-and speech-POST-only body-limit exceptions; redact URI tokens; isolate test
-identity/DB/media; exclude audio and 24-hour results from the current 14-day
-whole-DB backup; verify capacity and real provider behavior.
+Successful provider completion confirms usage. The first successful result
+read retains that charge. If the result expires uncollected, or a backup is
+restored without its private job checkpoint, Hub releases uncollected usage
+because the client cannot collect that result. Collected charges survive.
+Production callback reachability, machine capacity and a real provider call
+remain deployment checks.
 
 References: [FFmpeg protocols](https://ffmpeg.org/ffmpeg-protocols.html),
 [MOV demuxer](https://ffmpeg.org/ffmpeg-formats.html#mov_002fmp4_002f3gp),

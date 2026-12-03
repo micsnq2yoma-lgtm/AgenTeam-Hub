@@ -899,6 +899,16 @@ async fn usage(
 
 #[async_trait]
 impl QuotaStore for PgStore {
+    async fn has_upload_intent(&self, user: Uuid, key: Uuid) -> StoreResult<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM speech_usage WHERE user_id=$1 AND intent=$2)",
+        )
+        .bind(user)
+        .bind(key)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     async fn admit_job(
         &self,
         r: &Reservation,

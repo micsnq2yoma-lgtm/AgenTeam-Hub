@@ -77,4 +77,5 @@ monthly_minutes = 0
 [speech.media]
 max_upload_bytes = 209715200
 max_decoded_seconds = 14400
-max_spool_bytes = 2147483648
+max_spool_bytes = 4294967296
+chunk_ms = 43200000

@@ -602,6 +602,10 @@ impl Inner {
 
 #[async_trait]
 impl QuotaStore for MemoryStore {
+    async fn has_upload_intent(&self, user: Uuid, key: Uuid) -> StoreResult<bool> {
+        Ok(self.lock().speech_usage.contains_key(&(user, key)))
+    }
+
     async fn admit_job(
         &self,
         r: &Reservation,

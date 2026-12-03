@@ -138,6 +138,15 @@ fn duration_and_limits_do_not_cap_total_recording_length() {
         ..MediaConfig::default()
     };
     assert!(config.validate().is_ok());
+    assert_eq!(config.chunk_ms, 12 * 3600 * 1000);
+    assert_eq!(config.chunk_bytes().unwrap(), 460_800_044);
+    assert_eq!(config.reservation().unwrap(), 1_131_315_288);
+    assert_eq!(config.max_spool_bytes / config.reservation().unwrap(), 3);
+    let executor = MediaExecutor::open(config.clone()).unwrap();
+    assert_eq!(executor.upload_timeout(), Duration::from_secs(3680));
+    drop(executor);
+    config.chunk_ms = 12 * 3600 * 1000 + 1;
+    assert_eq!(config.validate(), Err(MediaError::Configuration));
     config.chunk_ms = u64::MAX;
     assert_eq!(config.validate(), Err(MediaError::Configuration));
 }

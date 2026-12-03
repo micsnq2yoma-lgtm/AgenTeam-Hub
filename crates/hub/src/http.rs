@@ -50,6 +50,12 @@ pub struct AppState {
 }
 
 pub fn router(state: AppState) -> Router {
+    let upload_timeout = state
+        .speech
+        .as_ref()
+        .map_or(Duration::from_secs(30), |owner| {
+            owner.media.upload_timeout()
+        });
     Router::new()
         .route("/v1/auth/sms/send", post(sms_send))
         .route("/v1/auth/sms/verify", post(sms_verify))
@@ -102,7 +108,7 @@ pub fn router(state: AppState) -> Router {
             "/v1/speech/jobs",
             post(crate::speech::routes::upload).layer(TimeoutLayer::with_status_code(
                 StatusCode::REQUEST_TIMEOUT,
-                Duration::from_secs(600),
+                upload_timeout,
             )),
         )
         .layer(

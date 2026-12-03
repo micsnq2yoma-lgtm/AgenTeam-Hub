@@ -94,10 +94,10 @@ impl Default for MediaConfig {
             ffmpeg: "/usr/bin/ffmpeg".into(),
             ffprobe: "/usr/bin/ffprobe".into(),
             max_upload_bytes: 200 * MIB,
-            max_spool_bytes: 2 * 1024 * MIB,
+            max_spool_bytes: 4 * 1024 * MIB,
             max_decoded_seconds: 4 * 3600,
             max_processes: 1,
-            chunk_ms: 10 * 60 * 1000,
+            chunk_ms: 12 * 3600 * 1000,
             address_space_bytes: 1024 * MIB,
             cpu_seconds: 120,
             probe_timeout_seconds: 60,
@@ -148,11 +148,17 @@ impl MediaConfig {
     }
 
     fn chunk_bytes(&self) -> Result<u64, MediaError> {
-        // Provider slices remain <= two hours; no bound on the number of slices.
-        if self.chunk_ms == 0 || self.chunk_ms > 2 * 60 * 60 * 1000 {
+        // Paraformer-v2 accepts up to 12 hours and 2 GB per file. At 32 KB/s
+        // the duration cap binds first, even with the WAV header.
+        if self.chunk_ms == 0 || self.chunk_ms > 12 * 3600 * 1000 {
             return Err(MediaError::Configuration);
         }
+        let deploy_ms = self
+            .max_decoded_seconds
+            .checked_mul(1000)
+            .ok_or(MediaError::Configuration)?;
         self.chunk_ms
+            .min(deploy_ms)
             .checked_mul(PCM_BYTES_PER_MS)
             .and_then(|n| n.checked_add(HEADER_BYTES))
             .filter(|n| *n <= u32::MAX as u64)
@@ -292,6 +298,16 @@ impl MediaExecutor {
     /// job owner reconciles these IDs before serving requests after restart.
     pub fn max_upload_bytes(&self) -> u64 {
         self.0.config.max_upload_bytes
+    }
+
+    pub fn upload_timeout(&self) -> Duration {
+        let config = &self.0.config;
+        // Budget for a 64 KiB/s uplink, probe, full decode when duration is
+        // missing, and 60 seconds for staging and admission.
+        Duration::from_secs(config.max_upload_bytes.div_ceil(64 * 1024))
+            .saturating_add(Duration::from_secs(config.probe_timeout_seconds).saturating_mul(2))
+            .saturating_add(Duration::from_secs(config.chunk_timeout_seconds))
+            .saturating_add(Duration::from_secs(60))
     }
 
     pub fn attempts(&self) -> Result<Vec<Uuid>, MediaError> {
@@ -961,6 +977,10 @@ pub struct PreparedChunk {
 }
 
 impl PreparedChunk {
+    pub(super) fn wav_bytes(&self) -> u64 {
+        HEADER_BYTES + self.samples * 2
+    }
+
     /// Read-only leased handle. Close it before requesting the next slice.
     /// Cleanup closes new opens; existing readers retain disk capacity until
     /// their file descriptors close. No raw File/FD escape hatch is exposed.

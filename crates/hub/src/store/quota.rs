@@ -65,6 +65,7 @@ pub trait QuotaStore: Send + Sync {
         limits: Limits,
         payload: Option<&[u8]>,
     ) -> StoreResult<Admission>;
+    async fn has_upload_intent(&self, user: Uuid, key: Uuid) -> StoreResult<bool>;
     async fn job_checkpoint(&self, user: Uuid, job: Uuid) -> StoreResult<Option<Checkpoint>>;
     async fn resize_hold(
         &self,

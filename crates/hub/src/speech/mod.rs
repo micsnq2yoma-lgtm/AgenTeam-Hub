@@ -1,5 +1,5 @@
-//! Speech execution components. The durable S2 job/Store integration is pending
-//! contract decisions; these components own neither a job queue nor job state.
+//! The speech job owner coordinates bounded media processing, provider work,
+//! and durable transitions through the Hub Store.
 pub mod blob;
 pub mod jobs;
 pub mod media;

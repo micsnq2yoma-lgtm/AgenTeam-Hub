@@ -96,6 +96,18 @@ fn unsupported_options_and_plaintext_configuration_are_rejected() {
 /// vendor fetching one WAV over an actual loopback connection.
 #[tokio::test]
 async fn owner_and_provider_complete_the_single_use_download_roundtrip() {
+    // A normal recording longer than the historical ten-minute slice must
+    // still be a single submission. Four transient failures exercise retry.
+    owner_roundtrip(601, None, 4).await;
+}
+
+#[tokio::test]
+async fn provider_limit_splits_wavs_and_scopes_diarization_per_submission() {
+    // Scale the provider file cap down so the boundary fits a small fixture.
+    owner_roundtrip(6, Some(3_000), 0).await;
+}
+
+async fn owner_roundtrip(seconds: u32, provider_chunk_ms: Option<u64>, poll_failures: usize) {
     if !cfg!(target_os = "linux") {
         return;
     }
@@ -123,8 +135,12 @@ async fn owner_and_provider_complete_the_single_use_download_roundtrip() {
     let hub_origin =
         Url::parse(&format!("https://{}/", hub_listener.local_addr().unwrap())).unwrap();
     let expected_hub = hub_origin.clone();
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let submissions = Arc::new(AtomicUsize::new(0));
+    let requests = submissions.clone();
     // The fixture uses a plaintext loopback listener for the production HTTPS URL.
     let fetch = move |headers: HeaderMap, Json(body): Json<Value>| {
+        requests.fetch_add(1, Ordering::SeqCst);
         let expected = expected_hub.clone();
         async move {
             assert!(headers.contains_key("authorization"));
@@ -138,15 +154,32 @@ async fn owner_and_provider_complete_the_single_use_download_roundtrip() {
                 .unwrap();
             let first = client.get(url.clone()).send().await.unwrap();
             assert_eq!(first.status(), reqwest::StatusCode::OK);
-            assert!(first.bytes().await.unwrap().starts_with(b"RIFF"));
+            let length = first
+                .content_length()
+                .expect("WAV has exact Content-Length");
+            let payload = first.bytes().await.unwrap();
+            assert!(payload.starts_with(b"RIFF"));
+            assert_eq!(payload.len() as u64, length);
             let replay = client.get(url).send().await.unwrap();
             assert_eq!(replay.status(), reqwest::StatusCode::NOT_FOUND);
             Json(json!({"output":{"task_id":Uuid::nil(),"task_status":"PENDING"}}))
         }
     };
+    let polls = Arc::new(AtomicUsize::new(0));
+    let observed_polls = polls.clone();
+    let poll_with_outage = move |origin, id, headers| {
+        let index = observed_polls.fetch_add(1, Ordering::SeqCst);
+        async move {
+            if index < poll_failures {
+                axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response()
+            } else {
+                poll(origin, id, headers).await.into_response()
+            }
+        }
+    };
     let fake = Router::new()
         .route("/api/v1/services/audio/asr/transcription", post(fetch))
-        .route("/api/v1/tasks/{id}", get(poll))
+        .route("/api/v1/tasks/{id}", get(poll_with_outage))
         .route("/result/{id}", get(result))
         .with_state(fake_origin.clone());
     let server = tokio::spawn(async move { axum::serve(fake_listener, fake).await.unwrap() });
@@ -171,12 +204,13 @@ async fn owner_and_provider_complete_the_single_use_download_roundtrip() {
     let root = std::env::temp_dir().join(format!("hub-roundtrip-{}", Uuid::new_v4()));
     let exec = MediaExecutor::new(MediaConfig {
         root: root.clone(),
+        chunk_ms: provider_chunk_ms.unwrap_or_else(|| MediaConfig::default().chunk_ms),
         ..Default::default()
     })
     .unwrap();
     let limits = Limits {
-        daily_ms: 10_000,
-        monthly_ms: 10_000,
+        daily_ms: i64::from(seconds) * 1000,
+        monthly_ms: i64::from(seconds) * 1000,
     };
     let owner = Arc::new(
         Owner::new(
@@ -204,7 +238,8 @@ async fn owner_and_provider_complete_the_single_use_download_roundtrip() {
         .with_state(owner.clone());
     let callback = tokio::spawn(async move { axum::serve(hub_listener, hub).await.unwrap() });
     let mut wav = Vec::from(&b"RIFF"[..]);
-    wav.extend((36 + 96000u32).to_le_bytes());
+    let pcm_bytes = 32_000 * seconds;
+    wav.extend((36 + pcm_bytes).to_le_bytes());
     wav.extend(b"WAVEfmt ");
     wav.extend(16u32.to_le_bytes());
     wav.extend(1u16.to_le_bytes());
@@ -214,8 +249,8 @@ async fn owner_and_provider_complete_the_single_use_download_roundtrip() {
     wav.extend(2u16.to_le_bytes());
     wav.extend(16u16.to_le_bytes());
     wav.extend(b"data");
-    wav.extend(96000u32.to_le_bytes());
-    wav.resize(96044, 0);
+    wav.extend(pcm_bytes.to_le_bytes());
+    wav.resize(44 + pcm_bytes as usize, 0);
     let attempt = Uuid::new_v4();
     let media = owner
         .media
@@ -265,7 +300,8 @@ async fn owner_and_provider_complete_the_single_use_download_roundtrip() {
         .await
         .unwrap();
     owner.launch(member.id, 0, saved, media);
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+    let expected_submits = if provider_chunk_ms.is_some() { 2 } else { 1 };
+    tokio::time::timeout(std::time::Duration::from_secs(90), async {
         loop {
             let info = crate::speech::jobs::read(store.as_ref(), member.id, job, clock.now())
                 .await
@@ -275,7 +311,16 @@ async fn owner_and_provider_complete_the_single_use_download_roundtrip() {
                 "owner/provider roundtrip failed"
             );
             if info.state == JobState::Succeeded {
-                assert_eq!(info.segments.unwrap()[0].end_ms, 3000);
+                let segments = info.segments.unwrap();
+                assert_eq!(segments.len(), expected_submits);
+                assert_eq!(segments[0].end_ms, 3000);
+                if expected_submits == 1 {
+                    assert_eq!(segments[0].speaker.as_deref(), Some("0"));
+                } else {
+                    assert_eq!(segments[0].speaker.as_deref(), Some("0-0"));
+                    assert_eq!(segments[1].speaker.as_deref(), Some("3000-0"));
+                    assert_eq!(segments[1].start_ms, 3000);
+                }
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -283,13 +328,18 @@ async fn owner_and_provider_complete_the_single_use_download_roundtrip() {
     })
     .await
     .unwrap();
+    assert_eq!(submissions.load(Ordering::SeqCst), expected_submits);
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        expected_submits + poll_failures
+    );
     assert_eq!(
         store
             .confirmed_usage(member.id, now.date_naive())
             .await
             .unwrap()
             .daily_ms,
-        3000
+        3000 * expected_submits as i64
     );
     server.abort();
     callback.abort();

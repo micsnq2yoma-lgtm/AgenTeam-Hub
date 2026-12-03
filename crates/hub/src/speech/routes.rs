@@ -46,6 +46,25 @@ fn internal() -> Response {
 fn invalid() -> Response {
     ApiError::new(ErrorCode::InvalidRequest).into_response()
 }
+fn quota_exceeded(now: chrono::DateTime<chrono::Utc>, monthly: bool) -> Response {
+    use chrono::{Datelike, Months};
+    let day = now.date_naive();
+    let reset = if monthly {
+        day.with_day(1)
+            .and_then(|d| d.checked_add_months(Months::new(1)))
+    } else {
+        day.succ_opt()
+    };
+    let delay = reset
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .map(|d| (d.and_utc() - now).num_seconds().max(1) as u64);
+    fail(
+        "quota_exceeded",
+        StatusCode::TOO_MANY_REQUESTS,
+        "transcription quota exceeded",
+        delay,
+    )
+}
 fn media_error(e: MediaError) -> Response {
     match e {
         MediaError::Busy | MediaError::Timeout | MediaError::Storage => busy(),
@@ -110,6 +129,25 @@ pub(crate) async fn upload(
         .is_some_and(|n| n > owner.media.max_upload_bytes())
     {
         return media_error(MediaError::InputLimit);
+    }
+    let now = owner.clock.now();
+    let usage = match owner
+        .store
+        .admission_usage(ctx.user_id, now.date_naive())
+        .await
+    {
+        Ok(u) => u,
+        Err(_) => return internal(),
+    };
+    let monthly_full = usage.monthly_ms >= st.speech_limits.monthly_ms;
+    if monthly_full || usage.daily_ms >= st.speech_limits.daily_ms {
+        // Existing intents still need the exact input fingerprint to return the
+        // original job or a conflict, even at a full window.
+        match owner.store.has_upload_intent(ctx.user_id, key).await {
+            Ok(false) => return quota_exceeded(now, monthly_full),
+            Ok(true) => {}
+            Err(_) => return internal(),
+        }
     }
     let job = Uuid::new_v4();
     let attempt = Uuid::new_v4();
@@ -195,34 +233,14 @@ pub(crate) async fn upload(
             )
         }
         Ok(Admission::Exceeded) => {
-            use chrono::{Datelike, Months};
             let day = now.date_naive();
-            let next = day
-                .succ_opt()
-                .and_then(|d| d.and_hms_opt(0, 0, 0))
-                .unwrap()
-                .and_utc();
-            let month = day
-                .with_day(1)
-                .and_then(|d| d.checked_add_months(Months::new(1)))
-                .and_then(|d| d.and_hms_opt(0, 0, 0))
-                .unwrap()
-                .and_utc();
             let used = match owner.store.admission_usage(ctx.user_id, day).await {
                 Ok(u) => u,
                 Err(_) => return internal(),
             };
-            let reset =
-                if used.monthly_ms.saturating_add(estimated_ms) > st.speech_limits.monthly_ms {
-                    month
-                } else {
-                    next
-                };
-            return fail(
-                "quota_exceeded",
-                StatusCode::TOO_MANY_REQUESTS,
-                "transcription quota exceeded",
-                Some((reset - now).num_seconds().max(1) as u64),
+            return quota_exceeded(
+                now,
+                used.monthly_ms.saturating_add(estimated_ms) > st.speech_limits.monthly_ms,
             );
         }
         Err(_) => return internal(),

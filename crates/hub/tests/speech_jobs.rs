@@ -86,13 +86,16 @@ fn audio() -> Vec<u8> {
     bytes
 }
 async fn upload(h: &Harness, token: &str, key: Uuid) -> common::Resp {
+    upload_body(h, token, key, Body::from(audio())).await
+}
+async fn upload_body(h: &Harness, token: &str, key: Uuid, body: Body) -> common::Resp {
     let req = Request::builder()
         .method(Method::POST)
         .uri("/v1/speech/jobs")
         .header("Content-Type", "audio/wav")
         .header("Idempotency-Key", key.to_string())
         .header("Authorization", format!("Bearer {token}"))
-        .body(Body::from(audio()))
+        .body(body)
         .unwrap();
     h.raw(req, IP).await
 }
@@ -194,7 +197,7 @@ async fn member_upload_delivery_cancel_and_failure() {
     provider.state.store(1, Ordering::SeqCst);
     let done = wait_for(&h, &path, token, "succeeded").await;
     assert_eq!(done.body["segments"][0]["end_ms"], 500);
-    assert!(done.body["segments"][0]["speaker"].is_string());
+    assert_eq!(done.body["segments"][0]["speaker"], "0");
     assert_eq!(submit(&h, token, key).await, job);
     assert_eq!(
         h.get("/v1/speech/usage", token).await.body["day"]["used_minutes"],
@@ -268,10 +271,30 @@ async fn member_upload_delivery_cancel_and_failure() {
             .unwrap(),
         Admission::Created(full.job)
     );
-    let rejected = upload(&h, other, Uuid::new_v4()).await;
+    let unread = futures_util::stream::poll_fn(
+        |_| -> std::task::Poll<Option<Result<axum::body::Bytes, std::io::Error>>> {
+            panic!("exhausted quota consumed the upload body")
+        },
+    );
+    let rejected = upload_body(&h, other, Uuid::new_v4(), Body::from_stream(unread)).await;
     assert_eq!(rejected.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(rejected.code(), "quota_exceeded");
     assert!(rejected.headers.contains_key("Retry-After"));
+    let next_day = full
+        .day
+        .succ_opt()
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc();
+    assert_eq!(
+        rejected.body["error"]["retry_after_seconds"],
+        (next_day - h.clock.now()).num_seconds()
+    );
+    assert_eq!(
+        upload(&h, other, full.key).await.status,
+        StatusCode::CONFLICT
+    );
     assert_eq!(
         h.get("/v1/speech/usage", other).await.body["day"]["used_minutes"],
         0.0
