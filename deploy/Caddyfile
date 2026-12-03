@@ -3,12 +3,24 @@
 }
 
 {$HUB_DOMAIN} {
-	request_body {
-		max_size 64KB
+	@speechUpload {
+		method POST
+		path /v1/speech/jobs
 	}
 	# Caddy overwrites X-Forwarded-For from untrusted clients, so the rightmost
 	# entry Hub sees is the real client IP (hub.toml: trust_proxy_headers = true).
-	reverse_proxy hub:8080
+	handle @speechUpload {
+		request_body {
+			max_size 209715200
+		}
+		reverse_proxy hub:8080
+	}
+	handle {
+		request_body {
+			max_size 64KB
+		}
+		reverse_proxy hub:8080
+	}
 	header {
 		Strict-Transport-Security "max-age=31536000"
 		X-Content-Type-Options "nosniff"
