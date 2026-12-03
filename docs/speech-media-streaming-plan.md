@@ -24,6 +24,12 @@ test environment has been deployed. Nothing in this document treats a future
 container configuration as an existing safeguard. Until the resource decision,
 implementation and deployment gates pass, speech remains disabled.
 
+[Independent design review of the first proposal](delivery/S2-streaming-review.md)
+is preserved at its reviewed `f7c072b` snapshot. The requirements below now
+incorporate its lifecycle, atomic accounting and provider-holding corrections.
+**These are documented requirements, not implemented or dynamically verified
+protections.** The reviewer did not approve implementation or deployment.
+
 ## One decoder, consecutive samples
 
 1. The same attempt ingests a private seekable regular file, validates MIME,
@@ -38,7 +44,9 @@ implementation and deployment gates pass, speech remains disabled.
    sample boundaries. A 10-minute block contains 9,600,000 mono samples; the
    next block starts at the previous block's cumulative sample count. Preserve
    an odd trailing byte in a bounded carry buffer; odd bytes at EOF are an
-   error. Container timestamps/duration never decide the sample offset.
+   error. Limit each pipe read to the remaining block bytes (and account for
+   the carry), so even-byte overflow is never discarded or put into another
+   uncharged buffer. Container timestamps/duration never decide the sample offset.
 4. Materialize at most one WAV block under a unique filename. Preserve the
    generation check and one active leased reader; the next block cannot replace
    a block whose reader remains open. The internal API becomes sequential
@@ -66,9 +74,40 @@ while a child or reader still holds the corresponding resource. The existing
 intended S2 owner must bound provider polling/retries and cancel the attempt
 when that workflow terminates; this component does not add a second scheduler.
 
+Those provider bounds are **not defined or implemented by this media phase**.
+Before S2 enables it, explicitly define the provider operation deadline,
+retry/backoff budget, maximum prepared-block/reader holding time and terminal
+action at each limit. Persist the applicable deadline/budget in the existing
+job/attempt so a retry or process restart cannot reset an unlimited holding
+period. If indefinite provider waiting is desired, an explicit owner-controlled
+resource-release/restart policy must be chosen and its prefix-replay cost
+reviewed. Do not silently invent numeric limits, that policy or a scheduler
+inside the media helper. The CPU-model decision does not satisfy these gates.
+
 The child remains monitored during provider waits. A backpressured pipe is not assumed
 to prevent every CPU loop. Waiting does not reset or exempt its CPU budget.
 Cancellation must interrupt both active reading and provider-wait phases.
+
+### Active-call cancellation versus legitimate idle
+
+Keeping the decoder in `MediaJob` means dropping a borrowed
+`next_chunk(&mut job)` future does **not** drop its child guard. On the first
+poll, arm an active-call guard tied to the same attempt cancellation state and
+generation, before the first await. A never-polled future starts no operation.
+Disarm only when a complete block has successfully returned to the caller, or
+an unambiguous successful terminal EOF has returned. A `select!`/timeout drop
+of an armed future synchronously invalidates its generation and requests the
+same invocation's kill/reap cleanup, even if the caller retains `MediaJob`.
+That cleanup must run without another call/poll, provider response or job drop.
+Its shared ephemeral resource lease holds the child/permit/files until reap;
+the surviving job refuses subsequent work for the terminated generation.
+
+After successful block handoff, the disarmed state is legitimate provider wait;
+it must not be confused with an abandoned in-progress read. CPU monitoring and
+explicit cancellation remain active in that state. Dropping the whole job uses
+the same idempotent terminal path. Cancellation racing with handoff must be
+ordered by the shared generation state so a late block is never published.
+No new durable job authority is introduced by this active-call guard.
 
 ## Proposed limits and their real strength
 
@@ -102,12 +141,21 @@ failure must not self-join or leave cleanup dependent on provider completion.
 The child guard/reaper retains process and file leases throughout this sequence.
 Test those orders with a held provider, a stalled consumer and delayed reap.
 
-A budget baseline advances only after a complete block has been handed off,
-its reader is closed and the owner begins the next block. Monitoring during
-the provider wait continues against the previous baseline; unused budget does
-not accumulate. Prefix replay after restart uses the same per-block accounting
-while discarding acknowledged samples. A final partial block receives one
-block budget. There is no number-of-blocks or aggregate audio-duration limit.
+Each block has an immutable identity: attempt generation, block sequence and
+decoded sample interval. Baseline advancement is one one-way transition under
+the same state lock/order as the CPU monitor: obtain a **current** CPU reading,
+charge/check every CPU tick since the old baseline, reject a terminal/expired
+generation, verify the old block has actually completed and been handed off and
+its reader closed, then advance the identity and baseline exactly once. Only
+then may the owner begin the next block. A stale last-monitor reading cannot
+erase CPU consumed just before the boundary; failure cannot reopen a generation.
+
+Provider waits, reader reopens, API retries and repeating the same expected
+offset retain the old identity/baseline. Fast calls without corresponding
+complete PCM cannot replenish the budget. Unused allowance is discarded, not
+banked. Prefix replay uses equivalent actual completed-block transitions while
+discarding acknowledged samples. A final partial block receives one block
+budget. There is no number-of-blocks or aggregate audio-duration limit.
 
 **Sampling is weaker than the present kernel CPU-seconds cap.** A 100 ms target
 interval does not guarantee a 100 ms maximum overshoot: OS scheduling, runtime
@@ -127,6 +175,9 @@ container/Compose state has not established those controls. If strict kernel
 CPU-seconds limits per block are required, this proposal does not satisfy that
 requirement; do not implement it under a claim of equivalent enforcement.
 
+If Hub and decoder share the same quota, it covers their combined CPU use; it
+neither reserves CPU for the monitor nor guarantees its scheduling latency.
+
 `-max_alloc` remains only a single-allocation bound. Neither the spool ledger
 nor container memory is a filesystem quota. Unrelated host writers, total Hub
 FDs and arbitrary executable descendants are not bounded by these statements.
@@ -136,8 +187,13 @@ FDs and arbitrary executable descendants are not bounded by these statements.
 - EOF is successful only after child success and aligned final PCM. Hold a
   final partial block until the successful exit is confirmed. A decoder error
   after complete earlier blocks fails the attempt; it does not authorize a
-  successful terminal result. Earlier provider artifacts are governed by the
-  existing intended owner/contract, not settled by the media component.
+  successful terminal result. All earlier full blocks are provisional, not a
+  successfully completed recording. Expose distinct successful versus failed/
+  cancelled end signals. Only successful decoder end plus provider/Store
+  generation checks can publish aggregate success; an error after submission
+  must not leave the prefix labelled as a successfully completed recording.
+  Earlier provider artifacts are governed by the existing intended owner/
+  contract, not settled by the media component.
 - Cancellation closes new reader access, invalidates the generation and kills
   the process group. Explicit paths await child reap; future-abort cleanup keeps
   the owned permit and file reservation until the same child is confirmed
@@ -151,11 +207,16 @@ FDs and arbitrary executable descendants are not bounded by these statements.
 - After a crash, reconcile the same durable job/attempt before restart. Reopen
   the validated original and decode **once from the beginning**, discarding the
   previously acknowledged sample prefix with bounded buffers and block budgets.
-  Verify the stored input identity, generation and acknowledged sample boundary
-  before exposing new output. Do not use container duration as the restart point
+  Verify the stored input identity, generation, acknowledged sample boundary
+  and decode recipe identity (FFmpeg version/build, resampling/mixing policy and
+  relevant options) before exposing new output. Recipe mismatch invalidates
+  offset resume; any retry/restart must use the existing owner's explicit
+  attempt/generation policy. Do not use container duration as the restart point
   or decode every prefix again for every later block. A restart is linear in the
   prefix length and can be expensive; retries must remain under the existing
-  job owner. Durable acknowledgement/retry semantics are not added by this plan.
+  job owner, including repeated prefix replays across restarts. Per-block CPU
+  accounting does not bound aggregate recovery cost. Durable acknowledgement/
+  retry semantics are not added by this plan.
 
 ## Required implementation and acceptance checks
 
@@ -168,16 +229,26 @@ FDs and arbitrary executable descendants are not bounded by these statements.
    blocks exceeding 120 cumulative CPU seconds but each under budget; over-budget
    current block; CPU activity while provider waits; no budget banking; missing
    counters; delayed monitoring; PID lifetime; bounded pipe/buffer/file use.
+   Exercise a delayed CPU observation at a block boundary, CPU consumed during
+   provider wait just before advancement, and repeated starts/retries of one
+   identity. A monitor failure racing with advancement must remain terminal.
    Verify real Linux CPU behavior separately, including monitor-delay limits.
 3. Verify process/spool capacity stays reserved during backpressure and provider
    wait, single-reader enforcement, cancellation in each phase, future abort,
    timeout, output overflow, immediate retry before reap, cleanup failure and
    orphan recovery. Cover failed empty output, odd PCM EOF, terminal races and
-   refusal of late generation output. Do not equate eventual exit with immediate
-   physical resource reclamation.
+   refusal of late generation output. Separately drop a pending borrowed chunk
+   future while keeping the job alive, drop the whole job, and race cancellation
+   with successful handoff; only completed handoff enters legal provider idle.
+   Verify non-block-aligned pipe reads preserve every complete sample and that
+   earlier full chunks cannot publish aggregate success after a later failure.
+   Do not equate eventual exit with immediate physical resource reclamation.
 4. Verify restart discards the acknowledged prefix in one pass, never republishes
    old blocks, keeps per-block work bounded and does not impose aggregate duration
-   limits. Integrate with real Store/CAS tests only after those S2 semantics exist.
+   limits. Reject mismatched decode recipe identity and cover repeated restart
+   budget handling. Integrate with real Store/CAS tests only after those S2
+   semantics exist; define and test provider deadline/retry/reader holding
+   policies there before enabling the component.
 5. Preserve environment clearing, stderr discard and fixed errors on spawn,
    monitoring, decode, cleanup and abort failures. Fake canaries, argv, paths,
    audio, transcript and token values must not enter logs, snapshots or assertion
