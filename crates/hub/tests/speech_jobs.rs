@@ -289,7 +289,7 @@ async fn member_upload_delivery_cancel_and_failure() {
         .and_utc();
     assert_eq!(
         rejected.body["error"]["retry_after_seconds"],
-        (next_day - h.clock.now()).num_seconds()
+        (next_day - owner.clock.now()).num_seconds()
     );
     assert_eq!(
         upload(&h, other, full.key).await.status,

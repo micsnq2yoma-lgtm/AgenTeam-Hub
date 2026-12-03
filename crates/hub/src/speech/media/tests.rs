@@ -385,6 +385,7 @@ fn input_command_is_seekable_fixed_format_and_does_not_inherit_environment() {
         chunk_access: None,
         audio_streams: None,
         pcm_bytes: None,
+        chunk_ms: 20,
         input_digest: [0; 32],
         checkpoint: None,
         recipe: None,
@@ -1141,6 +1142,49 @@ async fn normal_exit_reaps_parent_and_terminates_leftover_descendants_without_pi
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("media descendant survived normal parent exit");
+}
+
+#[tokio::test]
+async fn restart_preserves_the_submitted_wav_boundary_when_deployment_chunks_grow() {
+    for legacy in [false, true] {
+        let dir = Temp::new();
+        let executor = real_pool(&dir);
+        let id = Uuid::new_v4();
+        let cancel = CancellationToken::new();
+        let source = stereo_synthesis();
+        let mut job = executor
+            .ingest(id, MediaType::Wav, source.as_slice(), &cancel)
+            .await
+            .unwrap();
+        let first = job.chunk(0, &cancel).await.unwrap().unwrap();
+        assert_eq!(first.samples, 16_000);
+        let mut checkpoint = job.checkpoint().unwrap();
+        if legacy {
+            checkpoint.chunk_ms = None;
+        }
+        let mut config = executor.0.config.clone();
+        config.max_decoded_seconds = 4;
+        config.chunk_ms = 4000;
+        job.retain_for_recovery();
+        drop(job);
+        drop(executor);
+
+        let mut restarted = MediaExecutor::open(config).unwrap();
+        let mut resumed = restarted
+            .restore(id, MediaType::Wav, Some(checkpoint))
+            .unwrap();
+        assert_eq!(resumed.restored_checkpoint().unwrap().chunk_ms, Some(1000));
+        assert_eq!(
+            resumed.chunk(0, &cancel).await.unwrap().unwrap().samples,
+            16_000
+        );
+        assert_eq!(
+            resumed.chunk(1000, &cancel).await.unwrap().unwrap().samples,
+            16_000
+        );
+        assert!(resumed.chunk(2000, &cancel).await.unwrap().is_none());
+        resumed.cleanup().unwrap();
+    }
 }
 
 #[tokio::test]

@@ -384,6 +384,7 @@ impl Owner {
             );
             match restored {
                 Ok(m) => {
+                    saved.decode = m.restored_checkpoint();
                     self.launch(user, revision, saved, m);
                 }
                 Err(_) => {

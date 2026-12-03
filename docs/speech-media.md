@@ -110,6 +110,12 @@ ownership to prevent live-job deletion. Container shutdown is not deletion;
 the media spool must never enter backups. No timer or Store recovery is wired
 by this component alone.
 
+The checkpoint also preserves the submitted chunk width across a subsequent
+configuration change. For a pre-migration checkpoint Hub reads the sample
+count from its private outstanding slice and checks the canonical WAV header
+before resuming. If the previous boundary cannot be established or exceeds
+the new resource budget, the job fails and releases its hold.
+
 Spawn clears the inherited environment, including credentials and FFREPORT.
 Stderr goes directly to the null device. Only selected probe fields enter a
 bounded buffer. OS errors, command Debug, argv, paths and raw output are never

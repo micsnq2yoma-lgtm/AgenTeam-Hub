@@ -25,6 +25,7 @@ use uuid::Uuid;
 const MIB: u64 = 1024 * 1024;
 const PCM_BYTES_PER_MS: u64 = 32; // mono, 16 kHz, signed 16-bit
 const HEADER_BYTES: u64 = 44;
+const PROVIDER_MAX_CHUNK_MS: u64 = 12 * 3600 * 1000;
 const IO_BUFFER: usize = 16 * 1024;
 const PROBE_BYTES: usize = 8192;
 const WEBM_HEADER_BYTES: u64 = 64 * 1024;
@@ -97,7 +98,7 @@ impl Default for MediaConfig {
             max_spool_bytes: 4 * 1024 * MIB,
             max_decoded_seconds: 4 * 3600,
             max_processes: 1,
-            chunk_ms: 12 * 3600 * 1000,
+            chunk_ms: PROVIDER_MAX_CHUNK_MS,
             address_space_bytes: 1024 * MIB,
             cpu_seconds: 120,
             probe_timeout_seconds: 60,
@@ -150,7 +151,7 @@ impl MediaConfig {
     fn chunk_bytes(&self) -> Result<u64, MediaError> {
         // Paraformer-v2 accepts up to 12 hours and 2 GB per file. At 32 KB/s
         // the duration cap binds first, even with the WAV header.
-        if self.chunk_ms == 0 || self.chunk_ms > 12 * 3600 * 1000 {
+        if !(1..=PROVIDER_MAX_CHUNK_MS).contains(&self.chunk_ms) {
             return Err(MediaError::Configuration);
         }
         let deploy_ms = self
@@ -364,7 +365,7 @@ impl MediaExecutor {
         &mut self,
         id: Uuid,
         media_type: MediaType,
-        checkpoint: Option<DecodeCheckpoint>,
+        mut checkpoint: Option<DecodeCheckpoint>,
     ) -> Result<MediaJob, MediaError> {
         let pool = &self.0;
         let mut orphans = pool
@@ -385,6 +386,9 @@ impl MediaExecutor {
         let mut input = File::open(original).map_err(|_| MediaError::Storage)?;
         let mut digest = Sha256::new();
         std::io::copy(&mut input, &mut digest).map_err(|_| MediaError::Storage)?;
+        let legacy = checkpoint.as_ref().is_some_and(|c| c.chunk_ms.is_none());
+        let mut saved_chunk_ms = checkpoint.as_ref().and_then(|c| c.chunk_ms);
+        let mut legacy_path = None;
         for entry in fs::read_dir(&path).map_err(|_| MediaError::Storage)? {
             let entry = entry.map_err(|_| MediaError::Storage)?;
             if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
@@ -401,7 +405,46 @@ impl MediaExecutor {
             {
                 return Err(MediaError::Storage);
             }
+            if legacy {
+                if saved_chunk_ms.is_some() {
+                    return Err(MediaError::InvalidMedia);
+                }
+                // Pre-D1 checkpoints did not store the slice width. The WAV
+                // prepared before submit supplies its exact prior boundary.
+                let mut wav = File::open(entry.path()).map_err(|_| MediaError::Storage)?;
+                let length = wav.metadata().map_err(|_| MediaError::Storage)?.len();
+                let pcm = length
+                    .checked_sub(HEADER_BYTES)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|n| *n > 0 && *n % 2 == 0 && *n <= u32::MAX - 36)
+                    .ok_or(MediaError::InvalidMedia)?;
+                let mut header = [0; HEADER_BYTES as usize];
+                wav.read_exact(&mut header)
+                    .map_err(|_| MediaError::InvalidMedia)?;
+                if header != wav_header(pcm) {
+                    return Err(MediaError::InvalidMedia);
+                }
+                saved_chunk_ms = Some(u64::from(pcm).div_ceil(PCM_BYTES_PER_MS));
+                // Preserve the legacy evidence through a second startup crash.
+                // The owner persists the migrated checkpoint before chunk().
+                legacy_path = Some(entry.path());
+                continue;
+            }
             fs::remove_file(entry.path()).map_err(|_| MediaError::Cleanup)?;
+        }
+        let chunk_ms = if checkpoint.is_some() {
+            saved_chunk_ms.ok_or(MediaError::InvalidMedia)?
+        } else {
+            pool.config.chunk_ms
+        };
+        let deploy_ms = pool.config.max_decoded_seconds * 1000;
+        if !(1..=PROVIDER_MAX_CHUNK_MS).contains(&chunk_ms)
+            || chunk_ms.min(deploy_ms) > pool.config.chunk_ms.min(deploy_ms)
+        {
+            return Err(MediaError::Configuration);
+        }
+        if let Some(c) = &mut checkpoint {
+            c.chunk_ms = Some(chunk_ms);
         }
         let mut used = pool.reserved.lock().map_err(|_| MediaError::Storage)?;
         let occupied = *used;
@@ -422,10 +465,11 @@ impl MediaExecutor {
                 durable: std::sync::atomic::AtomicBool::new(false),
             }),
             media_type,
-            chunk_path: None,
+            chunk_path: legacy_path,
             chunk_access: None,
             audio_streams: None,
             pcm_bytes: None,
+            chunk_ms,
             input_digest: digest.finalize().into(),
             checkpoint,
             recipe: None,
@@ -468,6 +512,7 @@ impl MediaExecutor {
             chunk_access: None,
             audio_streams: None,
             pcm_bytes: None,
+            chunk_ms: self.0.config.chunk_ms,
             input_digest: [0; 32],
             checkpoint: None,
             recipe: None,
@@ -528,6 +573,7 @@ pub struct MediaJob {
     chunk_access: Option<Arc<Mutex<ChunkAccess>>>,
     audio_streams: Option<usize>,
     pcm_bytes: Option<u64>,
+    chunk_ms: u64,
     input_digest: [u8; 32],
     recipe: Option<[u8; 32]>,
     checkpoint: Option<DecodeCheckpoint>,
@@ -538,6 +584,8 @@ pub struct MediaJob {
 pub struct DecodeCheckpoint {
     recipe: [u8; 32],
     samples: u64,
+    #[serde(default)]
+    chunk_ms: Option<u64>,
 }
 
 // Also held by each live/reaping child. Unlink and budget release occur only
@@ -572,6 +620,9 @@ impl Drop for MediaFiles {
 }
 
 impl MediaJob {
+    pub(super) fn restored_checkpoint(&self) -> Option<DecodeCheckpoint> {
+        self.checkpoint.clone()
+    }
     pub fn retain_for_recovery(&self) {
         self.files
             .durable
@@ -580,7 +631,7 @@ impl MediaJob {
 
     pub fn billable_ceiling_ms(&self) -> Option<i64> {
         let samples = self.pcm_bytes? / 2;
-        let per_chunk = self.files.executor.0.config.chunk_ms.checked_mul(16)?;
+        let per_chunk = self.chunk_ms.checked_mul(16)?;
         let whole = samples / per_chunk;
         let last = samples % per_chunk;
         let seconds = whole
@@ -691,8 +742,11 @@ impl MediaJob {
                 Ok(None)
             };
         }
-        let bytes =
-            (total - offset).min(self.files.executor.0.config.chunk_bytes()? - HEADER_BYTES);
+        let bytes = (total - offset).min(
+            self.chunk_ms
+                .checked_mul(PCM_BYTES_PER_MS)
+                .ok_or(MediaError::Configuration)?,
+        );
         let output = self.files.path.join(format!("{}.wav", Uuid::new_v4()));
         self.chunk_path = Some(output.clone());
         let mut source = File::open(spool).map_err(|_| MediaError::Storage)?;
@@ -749,6 +803,7 @@ impl MediaJob {
         Some(DecodeCheckpoint {
             recipe: self.recipe?,
             samples: self.pcm_bytes? / 2,
+            chunk_ms: Some(self.chunk_ms),
         })
     }
 
