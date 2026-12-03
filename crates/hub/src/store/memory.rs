@@ -21,6 +21,7 @@ use crate::skills::{
 #[derive(Default)]
 struct Inner {
     users: HashMap<Uuid, User>,
+    speech_usage: HashMap<(Uuid, Uuid), UsageEntry>,
     identities: HashMap<Identifier, IdentityRecord>,
     invites: HashMap<Identifier, Invite>,
     devices: HashMap<Uuid, Device>,
@@ -557,5 +558,90 @@ impl SkillStore for MemoryStore {
             }
         }
         Ok(counts.into_iter().collect())
+    }
+}
+
+use super::quota::{
+    month, transition, Admission, Limits, QuotaEvent, QuotaStore, Reservation, Usage,
+};
+use chrono::NaiveDate;
+
+struct UsageEntry {
+    request: Reservation,
+    state: String,
+    amount: i64,
+}
+
+impl Inner {
+    fn usage(&self, user: Uuid, day: NaiveDate, include_reserved: bool) -> StoreResult<Usage> {
+        let mut result = Usage::default();
+        for entry in self.speech_usage.values().filter(|e| {
+            e.request.user == user
+                && month(e.request.day) == month(day)
+                && (matches!(e.state.as_str(), "confirmed" | "collected")
+                    || include_reserved && e.state == "reserved")
+        }) {
+            result.monthly_ms = result
+                .monthly_ms
+                .checked_add(entry.amount)
+                .ok_or_else(|| anyhow::anyhow!("quota overflow"))?;
+            if entry.request.day == day {
+                result.daily_ms = result
+                    .daily_ms
+                    .checked_add(entry.amount)
+                    .ok_or_else(|| anyhow::anyhow!("quota overflow"))?;
+            }
+        }
+        Ok(result)
+    }
+}
+
+#[async_trait]
+impl QuotaStore for MemoryStore {
+    async fn reserve(&self, r: &Reservation, limits: Limits) -> StoreResult<Admission> {
+        let mut db = self.lock();
+        anyhow::ensure!(db.users.contains_key(&r.user), "unknown member");
+        if let Some(entry) = db.speech_usage.get(&(r.user, r.key)) {
+            return Ok(if entry.request.fingerprint == r.fingerprint {
+                Admission::Existing(entry.request.job)
+            } else {
+                Admission::Conflict
+            });
+        }
+        if !limits.permits(db.usage(r.user, r.day, true)?, r.estimated_ms)? {
+            return Ok(Admission::Exceeded);
+        }
+        anyhow::ensure!(
+            !db.speech_usage
+                .values()
+                .any(|e| e.request.user == r.user && e.request.job == r.job),
+            "duplicate job"
+        );
+        db.speech_usage.insert(
+            (r.user, r.key),
+            UsageEntry {
+                request: r.clone(),
+                state: "reserved".into(),
+                amount: r.estimated_ms,
+            },
+        );
+        Ok(Admission::Created(r.job))
+    }
+
+    async fn quota_event(&self, user: Uuid, job: Uuid, event: QuotaEvent) -> StoreResult<()> {
+        let mut db = self.lock();
+        let entry = db
+            .speech_usage
+            .values_mut()
+            .find(|e| e.request.user == user && e.request.job == job)
+            .ok_or_else(|| anyhow::anyhow!("unknown reservation"))?;
+        let (state, amount) = transition(&entry.state, entry.amount, event)?;
+        entry.state = state.to_owned();
+        entry.amount = amount;
+        Ok(())
+    }
+
+    async fn confirmed_usage(&self, user: Uuid, day: NaiveDate) -> StoreResult<Usage> {
+        self.lock().usage(user, day, false)
     }
 }

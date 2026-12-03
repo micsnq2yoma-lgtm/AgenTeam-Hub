@@ -69,6 +69,7 @@ async fn conformance(store: Arc<dyn Store>) {
         store.is_login_eligible(&email).await.unwrap(),
         "registered stays eligible"
     );
+    quota_conformance(store.clone(), user.id, now.date_naive()).await;
     let invites = store.list_invites().await.unwrap();
     assert_eq!(invites[0].used_by, Some(user.id));
     assert!(
@@ -529,4 +530,106 @@ async fn postgres_store_conforms() {
         .await
         .unwrap();
     outcome.unwrap();
+}
+
+async fn quota_conformance(store: Arc<dyn Store>, user: Uuid, day: chrono::NaiveDate) {
+    use hub::store::quota::{Admission, Limits, QuotaEvent::*, Reservation, Usage};
+    let limits = Limits {
+        daily_ms: 60_000,
+        monthly_ms: 90_000,
+    };
+    let request = || Reservation {
+        user,
+        day,
+        key: Uuid::new_v4(),
+        job: Uuid::new_v4(),
+        fingerprint: [1; 32],
+        estimated_ms: 60_000,
+    };
+    let a = request();
+    let b = request();
+    let (x, y) = tokio::join!(store.reserve(&a, limits), store.reserve(&b, limits));
+    let (winner, loser) = match (x.unwrap(), y.unwrap()) {
+        (Admission::Created(id), Admission::Exceeded) if id == a.job => (&a, &b),
+        (Admission::Exceeded, Admission::Created(id)) if id == b.job => (&b, &a),
+        result => panic!("concurrent quota: {result:?}"),
+    };
+    assert_eq!(
+        store.confirmed_usage(user, day).await.unwrap(),
+        Usage::default()
+    );
+    assert_eq!(
+        store.reserve(winner, limits).await.unwrap(),
+        Admission::Existing(winner.job)
+    );
+    let mut conflict = winner.clone();
+    conflict.fingerprint = [2; 32];
+    assert_eq!(
+        store.reserve(&conflict, limits).await.unwrap(),
+        Admission::Conflict
+    );
+    for _ in 0..2 {
+        store
+            .quota_event(user, winner.job, ProviderSucceeded(12_345))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        store.confirmed_usage(user, day).await.unwrap().daily_ms,
+        12_345
+    );
+    assert_eq!(
+        store.reserve(loser, limits).await.unwrap(),
+        Admission::Exceeded
+    );
+    store
+        .quota_event(user, winner.job, ExpiredUncollected)
+        .await
+        .unwrap();
+    for reason in [Failed, Cancelled, TimedOut, ExpiredUncollected] {
+        let r = request();
+        assert_eq!(
+            store.reserve(&r, limits).await.unwrap(),
+            Admission::Created(r.job)
+        );
+        store.quota_event(user, r.job, reason).await.unwrap();
+        store
+            .quota_event(user, r.job, ProviderSucceeded(99))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.confirmed_usage(user, day).await.unwrap(),
+            Usage::default()
+        );
+    }
+    let r = request();
+    store.reserve(&r, limits).await.unwrap();
+    store
+        .quota_event(user, r.job, ProviderSucceeded(60_000))
+        .await
+        .unwrap();
+    store
+        .quota_event(user, r.job, ResultCollected)
+        .await
+        .unwrap();
+    store
+        .quota_event(user, r.job, ExpiredUncollected)
+        .await
+        .unwrap();
+    let tomorrow = day.succ_opt().unwrap();
+    assert_eq!(
+        store.confirmed_usage(user, tomorrow).await.unwrap(),
+        Usage {
+            daily_ms: 0,
+            monthly_ms: 60_000
+        }
+    );
+    let r = Reservation {
+        day: tomorrow,
+        ..request()
+    };
+    assert_eq!(
+        store.reserve(&r, limits).await.unwrap(),
+        Admission::Exceeded
+    );
 }

@@ -850,3 +850,91 @@ impl SkillStore for PgStore {
             .collect()
     }
 }
+
+use super::quota::{
+    month, transition, Admission, Limits, QuotaEvent, QuotaStore, Reservation, Usage,
+};
+use chrono::NaiveDate;
+
+// Serialize admission and settlement per member, including their first intent.
+async fn lock_quota_member(tx: &mut sqlx::PgConnection, user: Uuid) -> StoreResult<()> {
+    sqlx::query("SELECT id FROM users WHERE id=$1 FOR UPDATE")
+        .bind(user)
+        .fetch_one(tx)
+        .await?;
+    Ok(())
+}
+
+async fn usage(
+    db: &mut sqlx::PgConnection,
+    user: Uuid,
+    day: NaiveDate,
+    include_reserved: bool,
+) -> StoreResult<Usage> {
+    let (daily_ms, monthly_ms): (i64,i64) = sqlx::query_as(
+        "SELECT COALESCE(SUM(duration_ms) FILTER (WHERE admitted_day=$2),0)::bigint, COALESCE(SUM(duration_ms),0)::bigint
+        FROM speech_usage WHERE user_id=$1 AND admitted_day >= $3 AND admitted_day < ($3::date + INTERVAL '1 month')
+        AND (state IN ('confirmed','collected') OR ($4 AND state='reserved'))")
+        .bind(user).bind(day).bind(month(day)).bind(include_reserved).fetch_one(db).await?;
+    Ok(Usage {
+        daily_ms,
+        monthly_ms,
+    })
+}
+
+#[async_trait]
+impl QuotaStore for PgStore {
+    async fn reserve(&self, r: &Reservation, limits: Limits) -> StoreResult<Admission> {
+        let mut tx = self.pool.begin().await?;
+        lock_quota_member(&mut tx, r.user).await?;
+        let existing: Option<(Uuid, Vec<u8>)> = sqlx::query_as(
+            "SELECT job_id,fingerprint FROM speech_usage WHERE user_id=$1 AND intent=$2",
+        )
+        .bind(r.user)
+        .bind(r.key)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((job, fingerprint)) = existing {
+            return Ok(if fingerprint == r.fingerprint {
+                Admission::Existing(job)
+            } else {
+                Admission::Conflict
+            });
+        }
+        if !limits.permits(usage(&mut tx, r.user, r.day, true).await?, r.estimated_ms)? {
+            return Ok(Admission::Exceeded);
+        }
+        sqlx::query("INSERT INTO speech_usage (user_id,intent,job_id,fingerprint,admitted_day,state,duration_ms) VALUES ($1,$2,$3,$4,$5,'reserved',$6)")
+            .bind(r.user).bind(r.key).bind(r.job).bind(r.fingerprint.as_slice()).bind(r.day).bind(r.estimated_ms).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(Admission::Created(r.job))
+    }
+    async fn quota_event(&self, user: Uuid, job: Uuid, event: QuotaEvent) -> StoreResult<()> {
+        let mut tx = self.pool.begin().await?;
+        lock_quota_member(&mut tx, user).await?;
+        let (state, amount): (String, i64) = sqlx::query_as(
+            "SELECT state,duration_ms FROM speech_usage WHERE user_id=$1 AND job_id=$2",
+        )
+        .bind(user)
+        .bind(job)
+        .fetch_one(&mut *tx)
+        .await?;
+        let (next_state, next_amount) = transition(&state, amount, event)?;
+        if next_state != state || next_amount != amount {
+            sqlx::query(
+                "UPDATE speech_usage SET state=$3,duration_ms=$4 WHERE user_id=$1 AND job_id=$2",
+            )
+            .bind(user)
+            .bind(job)
+            .bind(next_state)
+            .bind(next_amount)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+    async fn confirmed_usage(&self, user: Uuid, day: NaiveDate) -> StoreResult<Usage> {
+        usage(&mut *self.pool.acquire().await?, user, day, false).await
+    }
+}
