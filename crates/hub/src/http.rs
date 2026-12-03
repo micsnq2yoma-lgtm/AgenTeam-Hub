@@ -4,7 +4,8 @@
 //!   CORS headers browsers refuse cross-origin reads of every response.
 //! * Bodies are limited to 16 KiB (16 MiB only for CI Skill publishing); oversize
 //!   requests get `payload_too_large`.
-//! * Request tracing logs method, path and status only — never headers or bodies.
+//! * Request tracing logs a standard method, registered route template, status and
+//!   latency — never raw URIs, dynamic path values, headers or bodies.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -12,7 +13,7 @@ use std::time::Duration;
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{
-    ConnectInfo, DefaultBodyLimit, FromRequest, FromRequestParts, Path, Request, State,
+    ConnectInfo, DefaultBodyLimit, FromRequest, FromRequestParts, MatchedPath, Path, Request, State,
 };
 use axum::http::request::Parts;
 use axum::http::{header, HeaderValue, StatusCode};
@@ -21,7 +22,7 @@ use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::de::DeserializeOwned;
 use tower_http::timeout::TimeoutLayer;
-use tower_http::trace::{DefaultMakeSpan, TraceLayer};
+use tower_http::trace::{DefaultOnResponse, TraceLayer};
 use uuid::Uuid;
 
 use crate::api::{
@@ -41,12 +42,20 @@ pub const MAX_BODY_BYTES: usize = 16 * 1024;
 pub struct AppState {
     pub svc: Arc<AuthService>,
     pub skills: Arc<SkillsService>,
+    pub speech: Option<Arc<crate::speech::owner::Owner>>,
+    pub speech_limits: crate::store::quota::Limits,
     /// Use `X-Forwarded-For` (rightmost entry) as the client IP. Enable only behind a
     /// reverse proxy that overwrites/appends it (the bundled Caddy does).
     pub trust_proxy_headers: bool,
 }
 
 pub fn router(state: AppState) -> Router {
+    let upload_timeout = state
+        .speech
+        .as_ref()
+        .map_or(Duration::from_secs(30), |owner| {
+            owner.media.upload_timeout()
+        });
     Router::new()
         .route("/v1/auth/sms/send", post(sms_send))
         .route("/v1/auth/sms/verify", post(sms_verify))
@@ -76,6 +85,18 @@ pub fn router(state: AppState) -> Router {
             "/v1/publish/skills",
             post(publish_skill).layer(DefaultBodyLimit::max(MAX_PUBLISH_BODY_BYTES)),
         )
+        .route(
+            "/v1/speech/jobs/{id}",
+            get(read_speech_job)
+                .delete(crate::speech::routes::delete_job)
+                .head(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+        )
+        .route(
+            "/v1/speech/blobs/{token}",
+            get(crate::speech::routes::blob).head(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+        )
+        .route("/v1/speech/usage", get(member_usage))
+        .route("/v1/admin/speech/usage/{member}", get(admin_usage))
         .route("/healthz", get(|| async { "ok" }))
         .fallback(|| async { ApiError::new(ErrorCode::NotFound) })
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -83,11 +104,44 @@ pub fn router(state: AppState) -> Router {
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(30),
         ))
+        .route(
+            "/v1/speech/jobs",
+            post(crate::speech::routes::upload).layer(TimeoutLayer::with_status_code(
+                StatusCode::REQUEST_TIMEOUT,
+                upload_timeout,
+            )),
+        )
         .layer(
             TraceLayer::new_for_http()
-                .make_span_with(DefaultMakeSpan::new().include_headers(false)),
+                .make_span_with(request_span)
+                .on_response(DefaultOnResponse::new().include_headers(false)),
         )
         .with_state(state)
+}
+
+fn request_span(request: &Request) -> tracing::Span {
+    // Axum supplies this from the registered router, never from path parameters.
+    // In particular, do not fall back to the raw URI for an unmatched route:
+    // URLs may carry bearer credentials (including future speech blob tokens).
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(MatchedPath::as_str)
+        .unwrap_or("unknown");
+    // Extension methods are arbitrary client input too. Emit only fixed labels.
+    let method = match request.method().as_str() {
+        "GET" => "GET",
+        "HEAD" => "HEAD",
+        "POST" => "POST",
+        "PUT" => "PUT",
+        "DELETE" => "DELETE",
+        "CONNECT" => "CONNECT",
+        "OPTIONS" => "OPTIONS",
+        "TRACE" => "TRACE",
+        "PATCH" => "PATCH",
+        _ => "OTHER",
+    };
+    tracing::debug_span!("request", method, route)
 }
 
 // ------------------------------------------------------------------ extractors
@@ -194,6 +248,62 @@ impl FromRequestParts<AppState> for Publisher {
         state.skills.authenticate_publisher(bearer(parts)?).await?;
         Ok(Publisher)
     }
+}
+
+async fn read_speech_job(
+    State(st): State<AppState>,
+    Authed(member): Authed,
+    Path(job): Path<String>,
+) -> Result<Response, ApiError> {
+    let job = Uuid::parse_str(&job).map_err(|_| ApiError::new(ErrorCode::JobNotFound))?;
+    let result =
+        crate::speech::jobs::read(st.svc.store().as_ref(), member.user_id, job, st.svc.now())
+            .await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response())
+}
+
+async fn member_usage(
+    State(st): State<AppState>,
+    Authed(member): Authed,
+) -> Result<Response, ApiError> {
+    usage(&st, member.user_id).await
+}
+
+async fn admin_usage(
+    State(st): State<AppState>,
+    Admin(_): Admin,
+    Path(member): Path<Uuid>,
+) -> Result<Response, ApiError> {
+    usage(&st, member).await
+}
+
+async fn usage(st: &AppState, member: Uuid) -> Result<Response, ApiError> {
+    use chrono::{Datelike, Months};
+    use serde_json::json;
+    let day = st.svc.now().date_naive();
+    let used = st
+        .svc
+        .store()
+        .confirmed_usage(member, day)
+        .await
+        .map_err(|_| ApiError::new(ErrorCode::Internal))?;
+    let next_day = day.succ_opt();
+    let next_month = day
+        .with_day(1)
+        .and_then(|first| first.checked_add_months(Months::new(1)));
+    let window = |amount: i64, limit: i64, reset: Option<chrono::NaiveDate>| {
+        let reset = reset
+            .and_then(|d| d.and_hms_opt(0, 0, 0))
+            .ok_or_else(|| ApiError::new(ErrorCode::Internal))?;
+        Ok::<_, ApiError>(
+            json!({"used_minutes":amount as f64 / 60_000.0, "limit_minutes":limit as f64 / 60_000.0, "resets_at":reset.and_utc()}),
+        )
+    };
+    Ok(Json(json!({
+        "day": window(used.daily_ms,st.speech_limits.daily_ms,next_day)?,
+        "month": window(used.monthly_ms,st.speech_limits.monthly_ms,next_month)?
+    }))
+    .into_response())
 }
 
 // -------------------------------------------------------------------- handlers

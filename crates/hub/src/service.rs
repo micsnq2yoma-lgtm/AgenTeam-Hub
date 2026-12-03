@@ -127,6 +127,10 @@ impl AuthService {
         &self.store
     }
 
+    pub(crate) fn now(&self) -> DateTime<Utc> {
+        self.clock.now()
+    }
+
     pub fn policy(&self) -> &AuthPolicy {
         &self.policy
     }

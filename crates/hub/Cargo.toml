@@ -23,6 +23,7 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock", "s
 clap = { version = "4.6.10", features = ["derive", "env"] }
 ed25519-dalek = "2.2"
 hex = "0.4.3"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hmac = "0.12"
 lettre = { version = "0.11.24", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls-tls", "pool"] }
 percent-encoding = "2.3.2"
@@ -34,7 +35,9 @@ sha2 = "0.10"
 sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "macros", "chrono", "uuid"] }
 subtle = "2.6.1"
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time", "process", "io-util"] }
+tokio-util = { version = "0.7", features = ["rt","io"] }
+fs2 = "0.4"
 toml = "1.2.3"
 tower = "0.5.3"
 tower-http = { version = "0.7.1", features = ["limit", "timeout", "trace"] }
@@ -42,6 +45,9 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json", "fmt"] }
 url = "2.5.9"
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 http-body-util = "0.1.5"

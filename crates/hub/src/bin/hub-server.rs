@@ -22,12 +22,18 @@ async fn main() -> anyhow::Result<()> {
     let services = build_services(&cfg).await?;
     let svc = services.auth;
 
-    // Hourly housekeeping: expired email codes and long-dead sessions.
+    // Expiry is enforced on read as well as by this cleanup pass.
     let store = svc.store().clone();
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(3600));
+        let mut tick = tokio::time::interval(Duration::from_secs(60));
         loop {
             tick.tick().await;
+            if hub::speech::jobs::expire(store.as_ref(), chrono::Utc::now())
+                .await
+                .is_err()
+            {
+                tracing::warn!("speech expiry cleanup deferred");
+            }
             match store.purge_expired(chrono::Utc::now()).await {
                 Ok(n) => tracing::debug!(rows = n, "purged expired rows"),
                 Err(e) => tracing::warn!(error = %e, "purge failed"),
@@ -37,6 +43,8 @@ async fn main() -> anyhow::Result<()> {
 
     let app = router(AppState {
         svc,
+        speech: services.speech,
+        speech_limits: cfg.speech.limits(),
         skills: services.skills,
         trust_proxy_headers: cfg.trust_proxy_headers,
     });

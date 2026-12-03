@@ -34,9 +34,27 @@ jobs:
       HUB_TEST_DATABASE_URL: postgres://hub:hub@127.0.0.1:5432/hub_test
     steps:
       - uses: actions/checkout@v4
+      - name: Install media test tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
       # rustup reads rust-toolchain.toml and installs the pinned toolchain.
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
+      - run: rustfmt --edition 2021 --check crates/hub/src/speech/media/fake_child.rs
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+
+  media-bookworm:
+    # The runtime image is Debian bookworm (FFmpeg 5.1), not the Ubuntu runner's
+    # newer FFmpeg. Exercise the real decoder and Linux child limits on both.
+    runs-on: ubuntu-24.04
+    container: rust:1.92.0-bookworm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: apt-get update && apt-get install -y --no-install-recommends ffmpeg
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: media-bookworm
+      - run: ffmpeg -version | head -n 1
+      - run: cargo test --locked -p hub --lib speech::media

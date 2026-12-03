@@ -18,4 +18,5 @@ pub mod ratelimit;
 pub mod service;
 pub mod skills;
 pub mod sms;
+pub mod speech;
 pub mod store;

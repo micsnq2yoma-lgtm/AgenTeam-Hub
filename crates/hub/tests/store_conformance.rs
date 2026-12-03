@@ -69,6 +69,7 @@ async fn conformance(store: Arc<dyn Store>) {
         store.is_login_eligible(&email).await.unwrap(),
         "registered stays eligible"
     );
+    quota_conformance(store.clone(), user.id, now.date_naive()).await;
     let invites = store.list_invites().await.unwrap();
     assert_eq!(invites[0].used_by, Some(user.id));
     assert!(
@@ -482,10 +483,67 @@ async fn http_flow(store: Arc<dyn HubStore>) {
         .await;
     assert_eq!(me.status, StatusCode::OK);
     assert_eq!(me.body["identities"][0]["value"], "flow@example.com");
+
+    let token = r.body["access_token"].as_str().unwrap();
+    let member = me.body["user"]["id"].as_str().unwrap();
+    let member_id = Uuid::parse_str(member).unwrap();
+    let admin_url = format!("/v1/admin/speech/usage/{member}");
+    assert_eq!(h.get(&admin_url, token).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        h.get("/v1/speech/usage", "invalid").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    let missing = format!("/v1/speech/jobs/{}", Uuid::new_v4());
+    let missing = h.get(&missing, token).await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    assert_eq!(missing.code(), "job_not_found");
+    let job = Uuid::new_v4();
+    use hub::clock::Clock;
+    use hub::store::quota::{Limits, QuotaEvent, Reservation};
+    h.store
+        .reserve(
+            &Reservation {
+                user: member_id,
+                key: Uuid::new_v4(),
+                job,
+                fingerprint: [3; 32],
+                day: h.clock.now().date_naive(),
+                estimated_ms: 40_000,
+            },
+            Limits {
+                daily_ms: 60_000,
+                monthly_ms: 60_000,
+            },
+        )
+        .await
+        .unwrap();
+    let usage = h.get("/v1/speech/usage", token).await;
+    assert_eq!(usage.body["day"]["used_minutes"], 0.0);
+    assert_eq!(usage.body["day"]["limit_minutes"], 60.0);
+    h.store
+        .quota_event(member_id, job, QuotaEvent::ProviderSucceeded(30_000))
+        .await
+        .unwrap();
+    h.hub_store
+        .set_role(&Identifier::email("flow@example.com").unwrap(), Role::Admin)
+        .await
+        .unwrap();
+    let admin = h.get(&admin_url, token).await;
+    assert_eq!(admin.status, StatusCode::OK);
+    assert_eq!(admin.body["month"]["used_minutes"], 0.5);
+    assert_eq!(admin.body, h.get("/v1/speech/usage", token).await.body);
+    let deadline =
+        chrono::DateTime::parse_from_rfc3339(admin.body["day"]["resets_at"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(
+        deadline.date_naive(),
+        h.clock.now().date_naive().succ_opt().unwrap()
+    );
 }
 
 #[tokio::test]
 async fn memory_store_conforms() {
+    blob_conformance(Arc::new(MemoryStore::new())).await;
     conformance(Arc::new(MemoryStore::new())).await;
     skills_conformance(Arc::new(MemoryStore::new())).await;
     http_flow(Arc::new(MemoryStore::new())).await;
@@ -514,7 +572,9 @@ async fn postgres_store_conforms() {
                 .expect("connect scoped");
             store.migrate().await.expect("migrate");
             if run == 0 {
+                restore_usage_without_private_checkpoints(&store).await;
                 let store = Arc::new(store);
+                blob_conformance(store.clone()).await;
                 conformance(store.clone()).await;
                 skills_conformance(store).await;
             } else {
@@ -529,4 +589,278 @@ async fn postgres_store_conforms() {
         .await
         .unwrap();
     outcome.unwrap();
+}
+
+async fn restore_usage_without_private_checkpoints(store: &PgStore) {
+    let user = Uuid::new_v4();
+    sqlx::query("INSERT INTO users(id,created_at) VALUES ($1,now())")
+        .bind(user)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let mut expected = Vec::new();
+    for (state, checkpoint, after, duration) in [
+        ("reserved", false, "released", 0),
+        ("confirmed", false, "released", 0),
+        ("collected", false, "collected", 3000),
+        ("reserved", true, "reserved", 3000),
+        ("confirmed", true, "confirmed", 3000),
+    ] {
+        let id = Uuid::new_v4();
+        let key = Uuid::new_v4();
+        sqlx::query("INSERT INTO speech_usage(user_id,intent,job_id,fingerprint,admitted_day,state,duration_ms)
+                     VALUES ($1,$2,$3,$4,CURRENT_DATE,$5,3000)")
+            .bind(user).bind(key).bind(id).bind([0u8;32].as_slice()).bind(state)
+            .execute(store.pool()).await.unwrap();
+        if checkpoint {
+            sqlx::query("INSERT INTO speech_jobs(user_id,job_id,payload) VALUES ($1,$2,$3)")
+                .bind(user)
+                .bind(id)
+                .bind([0u8].as_slice())
+                .execute(store.pool())
+                .await
+                .unwrap();
+        }
+        expected.push((id, key, after, duration));
+    }
+    assert_eq!(store.release_missing_speech_jobs().await.unwrap(), 2);
+    assert_eq!(store.release_missing_speech_jobs().await.unwrap(), 0);
+    for (job, key, state, duration) in expected {
+        let actual: (Uuid, String, i64) = sqlx::query_as(
+            "SELECT intent,state,duration_ms FROM speech_usage WHERE user_id=$1 AND job_id=$2",
+        )
+        .bind(user)
+        .bind(job)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(actual, (key, state.to_owned(), duration));
+    }
+}
+
+async fn blob_conformance(store: Arc<dyn hub::store::blobs::BlobStore>) {
+    use hub::store::blobs::BlobBinding;
+    let now = chrono::Utc::now();
+    let b = BlobBinding {
+        job: Uuid::new_v4(),
+        attempt: Uuid::new_v4(),
+        start_ms: 1000,
+    };
+    let old = store.issue_blob(b, now).await.unwrap();
+    let token = store.issue_blob(b, now).await.unwrap();
+    assert!(store.claim_blob(&old, now).await.unwrap().is_none());
+    assert!(store
+        .claim_blob(&"0".repeat(43), now)
+        .await
+        .unwrap()
+        .is_none());
+    let (a, c) = tokio::join!(store.claim_blob(&token, now), store.claim_blob(&token, now));
+    assert_eq!(
+        [a.unwrap(), c.unwrap()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>(),
+        vec![b]
+    );
+    let expired = store.issue_blob(b, now).await.unwrap();
+    assert!(store
+        .claim_blob(&expired, now + chrono::Duration::minutes(10))
+        .await
+        .unwrap()
+        .is_none());
+    let revoked = store.issue_blob(b, now).await.unwrap();
+    store.revoke_blobs(b.job).await.unwrap();
+    assert!(store.claim_blob(&revoked, now).await.unwrap().is_none());
+}
+
+async fn quota_conformance(store: Arc<dyn Store>, user: Uuid, day: chrono::NaiveDate) {
+    use hub::store::quota::{Admission, Limits, QuotaEvent::*, Reservation, Usage};
+    let limits = Limits {
+        daily_ms: 60_000,
+        monthly_ms: 90_000,
+    };
+    let request = || Reservation {
+        user,
+        day,
+        key: Uuid::new_v4(),
+        job: Uuid::new_v4(),
+        fingerprint: [1; 32],
+        estimated_ms: 60_000,
+    };
+    // Two understated upload headers can both fit, but after actual sample counts
+    // are known only one worker may reserve the larger duration before submission.
+    let mut short_a = request();
+    let mut short_b = request();
+    short_a.estimated_ms = 1_000;
+    short_b.estimated_ms = 1_000;
+    for r in [&short_a, &short_b] {
+        assert_eq!(
+            store.reserve(r, limits).await.unwrap(),
+            Admission::Created(r.job)
+        );
+    }
+    let (resized_a, resized_b) = tokio::join!(
+        store.resize_hold(user, short_a.job, 59_000, limits),
+        store.resize_hold(user, short_b.job, 59_000, limits)
+    );
+    assert_ne!(resized_a.unwrap(), resized_b.unwrap());
+    for r in [&short_a, &short_b] {
+        store.quota_event(user, r.job, Cancelled).await.unwrap();
+    }
+    let job = request();
+    assert_eq!(
+        store
+            .admit_job(&job, limits, Some(b"queued"))
+            .await
+            .unwrap(),
+        Admission::Created(job.job)
+    );
+    assert_eq!(
+        store
+            .admit_job(&job, limits, Some(b"duplicate"))
+            .await
+            .unwrap(),
+        Admission::Existing(job.job)
+    );
+    let first = store.job_checkpoint(user, job.job).await.unwrap().unwrap();
+    assert_eq!(first.payload, b"queued");
+    assert!(store
+        .job_checkpoint(Uuid::new_v4(), job.job)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(store.job_keys().await.unwrap().contains(&(user, job.job)));
+    let (x, y) = tokio::join!(
+        store.change_job(
+            user,
+            job.job,
+            first.revision,
+            Some(b"done"),
+            Some(ProviderSucceeded(8_000))
+        ),
+        store.change_job(
+            user,
+            job.job,
+            first.revision,
+            Some(b"done"),
+            Some(ProviderSucceeded(8_000))
+        )
+    );
+    assert_ne!(x.unwrap(), y.unwrap());
+    assert_eq!(
+        store.confirmed_usage(user, day).await.unwrap().daily_ms,
+        8_000
+    );
+    let second = store.job_checkpoint(user, job.job).await.unwrap().unwrap();
+    assert_eq!(second.revision, first.revision + 1);
+    assert!(!store
+        .change_job(
+            user,
+            job.job,
+            first.revision,
+            None,
+            Some(ExpiredUncollected)
+        )
+        .await
+        .unwrap());
+    assert!(store
+        .change_job(
+            user,
+            job.job,
+            second.revision,
+            None,
+            Some(ExpiredUncollected)
+        )
+        .await
+        .unwrap());
+    assert!(store.job_checkpoint(user, job.job).await.unwrap().is_none());
+    assert_eq!(store.confirmed_usage(user, day).await.unwrap().daily_ms, 0);
+    let a = request();
+    let b = request();
+    let (x, y) = tokio::join!(store.reserve(&a, limits), store.reserve(&b, limits));
+    let (winner, loser) = match (x.unwrap(), y.unwrap()) {
+        (Admission::Created(id), Admission::Exceeded) if id == a.job => (&a, &b),
+        (Admission::Exceeded, Admission::Created(id)) if id == b.job => (&b, &a),
+        result => panic!("concurrent quota: {result:?}"),
+    };
+    assert!(store.has_upload_intent(user, winner.key).await.unwrap());
+    assert!(!store.has_upload_intent(user, loser.key).await.unwrap());
+    assert_eq!(
+        store.confirmed_usage(user, day).await.unwrap(),
+        Usage::default()
+    );
+    assert_eq!(
+        store.reserve(winner, limits).await.unwrap(),
+        Admission::Existing(winner.job)
+    );
+    let mut conflict = winner.clone();
+    conflict.fingerprint = [2; 32];
+    assert_eq!(
+        store.reserve(&conflict, limits).await.unwrap(),
+        Admission::Conflict
+    );
+    for _ in 0..2 {
+        store
+            .quota_event(user, winner.job, ProviderSucceeded(12_345))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        store.confirmed_usage(user, day).await.unwrap().daily_ms,
+        12_345
+    );
+    assert_eq!(
+        store.reserve(loser, limits).await.unwrap(),
+        Admission::Exceeded
+    );
+    store
+        .quota_event(user, winner.job, ExpiredUncollected)
+        .await
+        .unwrap();
+    for reason in [Failed, Cancelled, TimedOut, ExpiredUncollected] {
+        let r = request();
+        assert_eq!(
+            store.reserve(&r, limits).await.unwrap(),
+            Admission::Created(r.job)
+        );
+        store.quota_event(user, r.job, reason).await.unwrap();
+        store
+            .quota_event(user, r.job, ProviderSucceeded(99))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.confirmed_usage(user, day).await.unwrap(),
+            Usage::default()
+        );
+    }
+    let r = request();
+    store.reserve(&r, limits).await.unwrap();
+    store
+        .quota_event(user, r.job, ProviderSucceeded(60_000))
+        .await
+        .unwrap();
+    store
+        .quota_event(user, r.job, ResultCollected)
+        .await
+        .unwrap();
+    store
+        .quota_event(user, r.job, ExpiredUncollected)
+        .await
+        .unwrap();
+    let tomorrow = day.succ_opt().unwrap();
+    assert_eq!(
+        store.confirmed_usage(user, tomorrow).await.unwrap(),
+        Usage {
+            daily_ms: 0,
+            monthly_ms: 60_000
+        }
+    );
+    let r = Reservation {
+        day: tomorrow,
+        ..request()
+    };
+    assert_eq!(
+        store.reserve(&r, limits).await.unwrap(),
+        Admission::Exceeded
+    );
 }

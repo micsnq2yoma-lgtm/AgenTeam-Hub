@@ -12,9 +12,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 FROM debian:bookworm-slim
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates tini \
+ && apt-get install -y --no-install-recommends ca-certificates tini ffmpeg \
  && rm -rf /var/lib/apt/lists/* \
- && useradd --system --uid 10001 --no-create-home hub
+ && useradd --system --uid 10001 --no-create-home hub \
+ && install -d -m 0700 -o hub -g hub /var/lib/hub/speech-media
 COPY --from=build /out/hub-server /out/hub-admin /usr/local/bin/
 USER hub
 ENV HUB_CONFIG=/etc/hub/hub.toml

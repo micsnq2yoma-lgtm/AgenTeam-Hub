@@ -21,6 +21,8 @@ use crate::skills::{
 #[derive(Default)]
 struct Inner {
     users: HashMap<Uuid, User>,
+    jobs: HashMap<(Uuid, Uuid), super::quota::Checkpoint>,
+    speech_usage: HashMap<(Uuid, Uuid), UsageEntry>,
     identities: HashMap<Identifier, IdentityRecord>,
     invites: HashMap<Identifier, Invite>,
     devices: HashMap<Uuid, Device>,
@@ -45,9 +47,12 @@ impl Inner {
     }
 }
 
+type BlobGrants = HashMap<Vec<u8>, (super::blobs::BlobBinding, DateTime<Utc>)>;
+
 #[derive(Default)]
 pub struct MemoryStore {
     inner: Mutex<Inner>,
+    pub(super) blob_grants: Mutex<BlobGrants>,
 }
 
 impl MemoryStore {
@@ -557,5 +562,203 @@ impl SkillStore for MemoryStore {
             }
         }
         Ok(counts.into_iter().collect())
+    }
+}
+
+use super::quota::{
+    month, transition, Admission, Limits, QuotaEvent, QuotaStore, Reservation, Usage,
+};
+use chrono::NaiveDate;
+
+struct UsageEntry {
+    request: Reservation,
+    state: String,
+    amount: i64,
+}
+
+impl Inner {
+    fn usage(&self, user: Uuid, day: NaiveDate, include_reserved: bool) -> StoreResult<Usage> {
+        let mut result = Usage::default();
+        for entry in self.speech_usage.values().filter(|e| {
+            e.request.user == user
+                && month(e.request.day) == month(day)
+                && (matches!(e.state.as_str(), "confirmed" | "collected")
+                    || include_reserved && e.state == "reserved")
+        }) {
+            result.monthly_ms = result
+                .monthly_ms
+                .checked_add(entry.amount)
+                .ok_or_else(|| anyhow::anyhow!("quota overflow"))?;
+            if entry.request.day == day {
+                result.daily_ms = result
+                    .daily_ms
+                    .checked_add(entry.amount)
+                    .ok_or_else(|| anyhow::anyhow!("quota overflow"))?;
+            }
+        }
+        Ok(result)
+    }
+}
+
+#[async_trait]
+impl QuotaStore for MemoryStore {
+    async fn has_upload_intent(&self, user: Uuid, key: Uuid) -> StoreResult<bool> {
+        Ok(self.lock().speech_usage.contains_key(&(user, key)))
+    }
+
+    async fn admit_job(
+        &self,
+        r: &Reservation,
+        limits: Limits,
+        payload: Option<&[u8]>,
+    ) -> StoreResult<Admission> {
+        let mut db = self.lock();
+        anyhow::ensure!(db.users.contains_key(&r.user), "unknown member");
+        if let Some(entry) = db.speech_usage.get(&(r.user, r.key)) {
+            return Ok(if entry.request.fingerprint == r.fingerprint {
+                Admission::Existing(entry.request.job)
+            } else {
+                Admission::Conflict
+            });
+        }
+        if !limits.permits(db.usage(r.user, r.day, true)?, r.estimated_ms)? {
+            return Ok(Admission::Exceeded);
+        }
+        anyhow::ensure!(
+            !db.speech_usage
+                .values()
+                .any(|e| e.request.user == r.user && e.request.job == r.job),
+            "duplicate job"
+        );
+        if let Some(bytes) = payload {
+            db.jobs.insert(
+                (r.user, r.job),
+                super::quota::Checkpoint {
+                    revision: 0,
+                    payload: bytes.to_owned(),
+                },
+            );
+        }
+        db.speech_usage.insert(
+            (r.user, r.key),
+            UsageEntry {
+                request: r.clone(),
+                state: "reserved".into(),
+                amount: r.estimated_ms,
+            },
+        );
+        Ok(Admission::Created(r.job))
+    }
+
+    async fn job_checkpoint(
+        &self,
+        user: Uuid,
+        job: Uuid,
+    ) -> StoreResult<Option<super::quota::Checkpoint>> {
+        Ok(self.lock().jobs.get(&(user, job)).cloned())
+    }
+    async fn resize_hold(
+        &self,
+        user: Uuid,
+        job: Uuid,
+        amount: i64,
+        limits: Limits,
+    ) -> StoreResult<bool> {
+        let mut db = self.lock();
+        let entry = db
+            .speech_usage
+            .values()
+            .find(|r| r.request.user == user && r.request.job == job && r.state == "reserved");
+        let Some(entry) = entry else { return Ok(false) };
+        let day = entry.request.day;
+        let key = entry.request.key;
+        let old = entry.amount;
+        let mut available = db.usage(user, day, true)?;
+        available.daily_ms -= old;
+        available.monthly_ms -= old;
+        if !limits.permits(available, amount)? {
+            return Ok(false);
+        }
+        db.speech_usage
+            .get_mut(&(user, key))
+            .expect("locked reservation")
+            .amount = amount;
+        Ok(true)
+    }
+    async fn job_keys(&self) -> StoreResult<Vec<(Uuid, Uuid)>> {
+        Ok(self.lock().jobs.keys().copied().collect())
+    }
+    async fn change_job(
+        &self,
+        user: Uuid,
+        job: Uuid,
+        revision: i64,
+        payload: Option<&[u8]>,
+        event: Option<QuotaEvent>,
+    ) -> StoreResult<bool> {
+        let mut db = self.lock();
+        let key = (user, job);
+        if db.jobs.get(&key).is_none_or(|c| c.revision != revision) {
+            return Ok(false);
+        }
+        let next_revision = revision
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("revision overflow"))?;
+        if let Some(event) = event {
+            let entry = db
+                .speech_usage
+                .values_mut()
+                .find(|e| e.request.user == user && e.request.job == job)
+                .ok_or_else(|| anyhow::anyhow!("unknown reservation"))?;
+            let (state, amount) = transition(&entry.state, entry.amount, event)?;
+            entry.state = state.to_owned();
+            entry.amount = amount;
+        }
+        match payload {
+            Some(bytes) => {
+                db.jobs.insert(
+                    key,
+                    super::quota::Checkpoint {
+                        revision: next_revision,
+                        payload: bytes.to_vec(),
+                    },
+                );
+            }
+            None => {
+                db.jobs.remove(&key);
+                // Keep settled accounting while detaching the expired client intent.
+                let old_key = db
+                    .speech_usage
+                    .iter()
+                    .find(|(_, v)| v.request.user == user && v.request.job == job)
+                    .map(|(k, _)| *k);
+                if let Some(mut entry) = old_key.and_then(|k| db.speech_usage.remove(&k)) {
+                    entry.request.key = Uuid::new_v4();
+                    entry.request.fingerprint = [0; 32];
+                    db.speech_usage.insert((user, entry.request.key), entry);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    async fn quota_event(&self, user: Uuid, job: Uuid, event: QuotaEvent) -> StoreResult<()> {
+        let mut db = self.lock();
+        let entry = db
+            .speech_usage
+            .values_mut()
+            .find(|e| e.request.user == user && e.request.job == job)
+            .ok_or_else(|| anyhow::anyhow!("unknown reservation"))?;
+        let (state, amount) = transition(&entry.state, entry.amount, event)?;
+        entry.state = state.to_owned();
+        entry.amount = amount;
+        Ok(())
+    }
+
+    async fn admission_usage(&self, user: Uuid, day: NaiveDate) -> StoreResult<Usage> {
+        self.lock().usage(user, day, true)
+    }
+    async fn confirmed_usage(&self, user: Uuid, day: NaiveDate) -> StoreResult<Usage> {
+        self.lock().usage(user, day, false)
     }
 }

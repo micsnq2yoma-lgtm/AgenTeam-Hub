@@ -58,6 +58,15 @@ impl Harness {
     }
 
     pub fn with_keys(hub_store: Arc<dyn HubStore>, policy: AuthPolicy, keys: TrustedKeys) -> Self {
+        Self::with_speech(hub_store, policy, keys, None)
+    }
+
+    pub fn with_speech(
+        hub_store: Arc<dyn HubStore>,
+        policy: AuthPolicy,
+        keys: TrustedKeys,
+        speech: Option<Arc<hub::speech::owner::Owner>>,
+    ) -> Self {
         let store: Arc<dyn Store> = hub_store.clone();
         let sms = Arc::new(FakeSms::new());
         let mail = Arc::new(FakeMail::new());
@@ -73,6 +82,13 @@ impl Harness {
         let skills = SkillsService::new(hub_store.clone(), clock.clone(), keys);
         let app = router(AppState {
             svc: Arc::new(svc),
+            speech,
+            speech_limits: hub::config::SpeechConfig {
+                daily_minutes: 60,
+                monthly_minutes: 300,
+                ..Default::default()
+            }
+            .limits(),
             skills: Arc::new(skills),
             trust_proxy_headers: false,
         });

@@ -11,8 +11,10 @@ use uuid::Uuid;
 
 use crate::identity::Identifier;
 
+pub mod blobs;
 pub mod memory;
 pub mod postgres;
+pub mod quota;
 
 pub use memory::MemoryStore;
 pub use postgres::PgStore;
@@ -160,7 +162,7 @@ pub enum RotateOutcome {
 }
 
 #[async_trait]
-pub trait Store: Send + Sync {
+pub trait Store: quota::QuotaStore + blobs::BlobStore + Send + Sync {
     // --- invites (admin CLI) ---
     /// Insert, or re-activate a revoked invite. Returns the stored invite.
     async fn add_invite(

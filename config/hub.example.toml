@@ -61,3 +61,21 @@ subject = "AgenTeam 登录验证码"
 # Public keys are not secrets. Keep the old key listed while rotating; with no keys,
 # publishing is refused.
 # trusted_keys = { "skills-2026" = "<base64 32-byte public key>" }
+
+
+[speech]
+daily_minutes = 0
+monthly_minutes = 0
+# Enable only after choosing a region, limits and a provider result origin.
+# [speech.provider]
+# api_origin = "https://provider-api.example.com"
+# result_origin = "https://provider-results.example.com"
+# public_origin = "https://hub.example.com"
+# key_env = "HUB_SPEECH_PROVIDER_KEY"
+# concurrency = 1
+
+[speech.media]
+max_upload_bytes = 209715200
+max_decoded_seconds = 14400
+max_spool_bytes = 4294967296
+chunk_ms = 43200000
