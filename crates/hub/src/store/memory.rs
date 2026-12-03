@@ -653,6 +653,34 @@ impl QuotaStore for MemoryStore {
     ) -> StoreResult<Option<super::quota::Checkpoint>> {
         Ok(self.lock().jobs.get(&(user, job)).cloned())
     }
+    async fn resize_hold(
+        &self,
+        user: Uuid,
+        job: Uuid,
+        amount: i64,
+        limits: Limits,
+    ) -> StoreResult<bool> {
+        let mut db = self.lock();
+        let entry = db
+            .speech_usage
+            .values()
+            .find(|r| r.request.user == user && r.request.job == job && r.state == "reserved");
+        let Some(entry) = entry else { return Ok(false) };
+        let day = entry.request.day;
+        let key = entry.request.key;
+        let old = entry.amount;
+        let mut available = db.usage(user, day, true)?;
+        available.daily_ms -= old;
+        available.monthly_ms -= old;
+        if !limits.permits(available, amount)? {
+            return Ok(false);
+        }
+        db.speech_usage
+            .get_mut(&(user, key))
+            .expect("locked reservation")
+            .amount = amount;
+        Ok(true)
+    }
     async fn job_keys(&self) -> StoreResult<Vec<(Uuid, Uuid)>> {
         Ok(self.lock().jobs.keys().copied().collect())
     }

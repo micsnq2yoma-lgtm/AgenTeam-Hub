@@ -66,6 +66,13 @@ pub trait QuotaStore: Send + Sync {
         payload: Option<&[u8]>,
     ) -> StoreResult<Admission>;
     async fn job_checkpoint(&self, user: Uuid, job: Uuid) -> StoreResult<Option<Checkpoint>>;
+    async fn resize_hold(
+        &self,
+        user: Uuid,
+        job: Uuid,
+        amount: i64,
+        limits: Limits,
+    ) -> StoreResult<bool>;
     async fn job_keys(&self) -> StoreResult<Vec<(Uuid, Uuid)>>;
     /// Replace (or purge) the payload and apply accounting in the same transaction.
     async fn change_job(

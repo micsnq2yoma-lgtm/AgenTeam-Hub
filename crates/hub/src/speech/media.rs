@@ -317,6 +317,19 @@ impl MediaExecutor {
     /// Call only for an attempt the durable owner has declared inactive, never
     /// concurrently with a live MediaJob for that ID. Does not change job state.
     pub fn discard_orphan(&mut self, id: Uuid) -> Result<(), MediaError> {
+        // Startup inventory entries are exclusively owned until restore removes them.
+        let mut orphans = self
+            .0
+            .startup_orphans
+            .lock()
+            .map_err(|_| MediaError::Storage)?;
+        if let Some(bytes) = orphans.get(&id).copied() {
+            remove_attempt(&self.0.config.root.join(id.to_string()))?;
+            self.release(bytes);
+            orphans.remove(&id);
+            return Ok(());
+        }
+        drop(orphans);
         // Require unique pool ownership so no live MediaJob or executor clone
         // can race filesystem reconciliation or release another reservation.
         let pool = Arc::get_mut(&mut self.0).ok_or(MediaError::Busy)?;
@@ -538,6 +551,16 @@ impl Drop for MediaFiles {
 }
 
 impl MediaJob {
+    pub fn billable_ceiling_ms(&self) -> Option<i64> {
+        let samples = self.pcm_bytes? / 2;
+        let per_chunk = self.files.executor.0.config.chunk_ms.checked_mul(16)?;
+        let whole = samples / per_chunk;
+        let last = samples % per_chunk;
+        let seconds = whole
+            .checked_mul(per_chunk.div_ceil(16_000))?
+            .checked_add(last.div_ceil(16_000))?;
+        i64::try_from(seconds.checked_mul(1000)?).ok()
+    }
     pub fn decoded_duration_ms(&self) -> Option<u64> {
         self.pcm_bytes.map(|n| n.div_ceil(32))
     }

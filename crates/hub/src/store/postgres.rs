@@ -937,6 +937,35 @@ impl QuotaStore for PgStore {
         tx.commit().await?;
         Ok(Admission::Created(r.job))
     }
+    async fn resize_hold(
+        &self,
+        user: Uuid,
+        job: Uuid,
+        amount: i64,
+        limits: Limits,
+    ) -> StoreResult<bool> {
+        let mut tx = self.pool.begin().await?;
+        lock_quota_member(&mut tx, user).await?;
+        let row:Option<(NaiveDate,i64)>=sqlx::query_as("SELECT admitted_day,duration_ms FROM speech_usage WHERE user_id=$1 AND job_id=$2 AND state='reserved'")
+            .bind(user).bind(job).fetch_optional(&mut *tx).await?;
+        let Some((day, old)) = row else {
+            return Ok(false);
+        };
+        let mut available = usage(&mut tx, user, day, true).await?;
+        available.daily_ms -= old;
+        available.monthly_ms -= old;
+        if !limits.permits(available, amount)? {
+            return Ok(false);
+        }
+        sqlx::query("UPDATE speech_usage SET duration_ms=$3 WHERE user_id=$1 AND job_id=$2")
+            .bind(user)
+            .bind(job)
+            .bind(amount)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
     async fn job_keys(&self) -> StoreResult<Vec<(Uuid, Uuid)>> {
         Ok(sqlx::query_as("SELECT user_id,job_id FROM speech_jobs")
             .fetch_all(&self.pool)

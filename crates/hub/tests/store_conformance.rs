@@ -687,6 +687,26 @@ async fn quota_conformance(store: Arc<dyn Store>, user: Uuid, day: chrono::Naive
         fingerprint: [1; 32],
         estimated_ms: 60_000,
     };
+    // Two understated upload headers can both fit, but after actual sample counts
+    // are known only one worker may reserve the larger duration before submission.
+    let mut short_a = request();
+    let mut short_b = request();
+    short_a.estimated_ms = 1_000;
+    short_b.estimated_ms = 1_000;
+    for r in [&short_a, &short_b] {
+        assert_eq!(
+            store.reserve(r, limits).await.unwrap(),
+            Admission::Created(r.job)
+        );
+    }
+    let (resized_a, resized_b) = tokio::join!(
+        store.resize_hold(user, short_a.job, 59_000, limits),
+        store.resize_hold(user, short_b.job, 59_000, limits)
+    );
+    assert_ne!(resized_a.unwrap(), resized_b.unwrap());
+    for r in [&short_a, &short_b] {
+        store.quota_event(user, r.job, Cancelled).await.unwrap();
+    }
     let job = request();
     assert_eq!(
         store

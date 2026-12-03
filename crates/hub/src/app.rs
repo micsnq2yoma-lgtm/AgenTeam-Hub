@@ -104,6 +104,7 @@ pub async fn build_services(cfg: &Config) -> anyhow::Result<Services> {
             Arc::new(vendor),
             provider.public_origin.parse()?,
             provider.concurrency,
+            cfg.speech.limits(),
         )?);
         owner.recover().await?;
         Some(owner)

@@ -31,6 +31,7 @@ pub struct Owner {
     pub clock: Arc<dyn Clock>,
     provider: Arc<dyn SpeechProvider>,
     origin: Url,
+    limits: crate::store::quota::Limits,
     slots: Semaphore,
     active: Mutex<HashMap<Uuid, Active>>,
 }
@@ -43,6 +44,7 @@ impl Owner {
         provider: Arc<dyn SpeechProvider>,
         origin: Url,
         concurrency: usize,
+        limits: crate::store::quota::Limits,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             concurrency > 0
@@ -62,6 +64,7 @@ impl Owner {
             clock,
             provider,
             origin,
+            limits,
             slots: Semaphore::new(concurrency),
             active: Mutex::default(),
         })
@@ -213,6 +216,17 @@ impl Owner {
             .await
             .map_err(Failure::media)?
         {
+            if s.offset_ms == 0 && s.task.is_none() {
+                let ceiling = media.billable_ceiling_ms().ok_or(Failure::Invalid)?;
+                if !self
+                    .store
+                    .resize_hold(user, job, ceiling, self.limits)
+                    .await
+                    .map_err(|_| Failure::Internal)?
+                {
+                    return Err(Failure::Quota);
+                }
+            }
             let samples = chunk.samples;
             self.active
                 .lock()
@@ -261,6 +275,9 @@ impl Owner {
                     } => break (segments, usage_seconds),
                 }
             };
+            if seconds > samples.div_ceil(16_000) {
+                return Err(Failure::Invalid);
+            }
             for seg in segments {
                 if seg.end_ms > samples.div_ceil(16) {
                     return Err(Failure::Invalid);
@@ -299,8 +316,8 @@ impl Owner {
     }
 
     pub async fn recover(self: &mut Arc<Self>) -> anyhow::Result<()> {
-        let mut media = self.media.clone();
-        let mut spools: std::collections::HashSet<_> = media.attempts()?.into_iter().collect();
+        let mut spools: std::collections::HashSet<_> = self.media.attempts()?.into_iter().collect();
+        let present = spools.clone();
         let mut waiting = Vec::new();
         for (user, job) in self.store.job_keys().await? {
             let Some(cp) = self.store.job_checkpoint(user, job).await? else {
@@ -314,8 +331,12 @@ impl Owner {
             waiting.push((user, cp.revision, saved));
         }
         for id in spools {
-            media.discard_orphan(id)?;
+            Arc::get_mut(self)
+                .ok_or_else(|| anyhow::anyhow!("speech recovery requires exclusive startup"))?
+                .media
+                .discard_orphan(id)?;
         }
+        let mut media = self.media.clone();
         for (user, mut revision, mut saved) in waiting {
             let restored = media.restore(
                 saved.attempt,
@@ -327,6 +348,9 @@ impl Owner {
                     self.launch(user, revision, saved, m);
                 }
                 Err(_) => {
+                    if present.contains(&saved.attempt) {
+                        media.discard_orphan(saved.attempt)?;
+                    }
                     saved.public.state = State::Failed;
                     saved.public.updated_at = self.clock.now();
                     saved.public.expires_at = Some(self.clock.now() + chrono::Duration::hours(24));
@@ -344,6 +368,7 @@ impl Owner {
 }
 
 enum Failure {
+    Quota,
     Stale,
     Internal,
     Invalid,
@@ -366,6 +391,7 @@ impl Failure {
     }
     fn job_error(&self) -> JobError {
         let (code, message, retry) = match self {
+            Self::Quota => ("quota_exceeded", "transcription quota exceeded", Some(30)),
             Self::Media => ("unsupported_media_type", "unsupported audio", None),
             Self::Unavailable | Self::Internal => (
                 "upstream_unavailable",
