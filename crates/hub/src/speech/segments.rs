@@ -11,9 +11,37 @@ pub struct Segment {
 #[error("transcription failed")]
 pub struct InvalidSegments;
 
+#[derive(Default)]
+struct OverlapBounds {
+    latest_end: u64,
+    latest_start_for_prior_half: u64,
+}
+
+impl OverlapBounds {
+    fn observe(&mut self, s: &Segment) {
+        let half = (s.end_ms - s.start_ms) / 2;
+        self.latest_end = self.latest_end.max(s.end_ms);
+        self.latest_start_for_prior_half = self
+            .latest_start_for_prior_half
+            .max(s.end_ms.saturating_sub(half.max(500)));
+    }
+
+    fn conflicts(&self, s: &Segment) -> bool {
+        let duration = s.end_ms - s.start_ms;
+        // Either half may be the shorter one. Once starts are ordered, only
+        // the greatest prior end and greatest prior end minus its threshold
+        // matter. Saturating subtraction avoids overflow near u64::MAX.
+        duration > 500
+            && (self.latest_end.saturating_sub(s.start_ms) > (duration / 2).max(500)
+                || self.latest_start_for_prior_half > s.start_ms)
+    }
+}
+
 pub fn validate(mut segments: Vec<Segment>) -> Result<Vec<Segment>, InvalidSegments> {
     segments.retain(|s| !s.text.trim().is_empty());
-    let mut active: Vec<&Segment> = Vec::new();
+    let mut all = OverlapBounds::default();
+    let mut unknown = OverlapBounds::default();
+    let mut speakers = std::collections::HashMap::<&str, OverlapBounds>::new();
     let mut last = None;
     for s in &segments {
         let key = (s.start_ms, s.end_ms);
@@ -21,20 +49,19 @@ pub fn validate(mut segments: Vec<Segment>) -> Result<Vec<Segment>, InvalidSegme
             return Err(InvalidSegments);
         }
         last = Some(key);
-        active.retain(|prior| prior.end_ms > s.start_ms);
-        for prior in &active {
-            let distinct = prior
-                .speaker
-                .as_deref()
-                .zip(s.speaker.as_deref())
-                .is_some_and(|(a, b)| !a.trim().is_empty() && !b.trim().is_empty() && a != b);
-            let intersection = prior.end_ms.min(s.end_ms) - s.start_ms;
-            let shorter = (prior.end_ms - prior.start_ms).min(s.end_ms - s.start_ms);
-            if !distinct && intersection > 500 && intersection > shorter / 2 {
+        if let Some(id) = s.speaker.as_deref().filter(|id| !id.trim().is_empty()) {
+            let same = speakers.entry(id).or_default();
+            if same.conflicts(s) || unknown.conflicts(s) {
                 return Err(InvalidSegments);
             }
+            same.observe(s);
+        } else {
+            if all.conflicts(s) {
+                return Err(InvalidSegments);
+            }
+            unknown.observe(s);
         }
-        active.push(s);
+        all.observe(s);
     }
     Ok(segments)
 }
@@ -58,6 +85,28 @@ mod tests {
         assert!(validate(vec![seg(2, 2, None)]).is_err());
         assert!(validate(vec![seg(1, 100, None), seg(0, 1, None)]).is_err());
     }
+    #[test]
+    fn bounds_match_pairwise_overlap_at_duration_and_integer_boundaries() {
+        for base in [0, u64::MAX - 5000] {
+            for a in [1u64, 499, 500, 501, 999, 1000, 1001, 1500, 2000] {
+                for b in [1, 500, 501, 999, 1000, 1001, 1500, 2000] {
+                    for shift in [0, 1, 499, 500, 501, 749, 750, 999, 1000, 2000] {
+                        if shift == 0 && b < a {
+                            continue;
+                        }
+                        let overlap = a.min(shift + b).saturating_sub(shift);
+                        let invalid = overlap > 500 && 2 * overlap > a.min(b);
+                        let result = validate(vec![
+                            seg(base, base + a, None),
+                            seg(base + shift, base + shift + b, Some("speaker")),
+                        ]);
+                        assert_eq!(result.is_err(), invalid, "a={a} b={b} shift={shift}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn overlap_uses_strict_thresholds_and_checks_nonadjacent_segments() {
         assert!(validate(vec![seg(0, 1000, None), seg(500, 1002, None)]).is_ok());
