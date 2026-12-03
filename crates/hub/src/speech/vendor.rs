@@ -57,9 +57,10 @@ impl Options {
 #[derive(Deserialize)]
 struct Sentence {
     pub text: String,
-    pub begin_time: Option<i64>,
-    pub end_time: Option<i64>,
-    pub speaker_id: Option<u64>,
+    // Interpret metadata only after the text has survived blank filtering.
+    pub begin_time: Option<serde_json::Value>,
+    pub end_time: Option<serde_json::Value>,
+    pub speaker_id: Option<serde_json::Value>,
 }
 
 pub enum Status {
@@ -232,15 +233,23 @@ impl SpeechProvider for Paraformer {
             if sentence.text.trim().is_empty() {
                 continue;
             }
-            let timestamp = |value: Option<i64>| {
+            let timestamp = |value: Option<serde_json::Value>| {
                 value
+                    .and_then(|v| v.as_i64())
                     .and_then(|v| u64::try_from(v).ok())
                     .ok_or(VendorError::Failed)
             };
             segments.push(Segment {
                 start_ms: timestamp(sentence.begin_time)?,
                 end_ms: timestamp(sentence.end_time)?,
-                speaker: sentence.speaker_id.map(|id| id.to_string()),
+                speaker: sentence
+                    .speaker_id
+                    .map(|id| {
+                        id.as_u64()
+                            .map(|n| n.to_string())
+                            .ok_or(VendorError::Failed)
+                    })
+                    .transpose()?,
                 text: sentence.text,
             });
         }

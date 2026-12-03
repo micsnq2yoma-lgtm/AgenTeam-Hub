@@ -28,7 +28,7 @@ async fn poll(Path(id): Path<Uuid>, State(url): State<Url>, headers: HeaderMap) 
 async fn result(Path(id): Path<Uuid>, headers: HeaderMap) -> Json<Value> {
     assert!(!headers.contains_key("authorization"));
     Json(json!({"transcripts":[{"channel_id":0,"sentences":[
-        {"text":"　","end_time":-1},
+        {"text":"　","end_time":"invalid","speaker_id":[]},
         {"begin_time":0,"end_time":if id.is_nil() {3000} else {0},"text":char::from(120),"speaker_id":0}
     ]}]}))
 }
