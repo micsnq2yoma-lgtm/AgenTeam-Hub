@@ -539,6 +539,7 @@ async fn http_flow(store: Arc<dyn HubStore>) {
 
 #[tokio::test]
 async fn memory_store_conforms() {
+    blob_conformance(Arc::new(MemoryStore::new())).await;
     conformance(Arc::new(MemoryStore::new())).await;
     skills_conformance(Arc::new(MemoryStore::new())).await;
     http_flow(Arc::new(MemoryStore::new())).await;
@@ -568,6 +569,7 @@ async fn postgres_store_conforms() {
             store.migrate().await.expect("migrate");
             if run == 0 {
                 let store = Arc::new(store);
+                blob_conformance(store.clone()).await;
                 conformance(store.clone()).await;
                 skills_conformance(store).await;
             } else {
@@ -582,6 +584,41 @@ async fn postgres_store_conforms() {
         .await
         .unwrap();
     outcome.unwrap();
+}
+
+async fn blob_conformance(store: Arc<dyn hub::store::blobs::BlobStore>) {
+    use hub::store::blobs::BlobBinding;
+    let now = chrono::Utc::now();
+    let b = BlobBinding {
+        job: Uuid::new_v4(),
+        attempt: Uuid::new_v4(),
+        start_ms: 1000,
+    };
+    let old = store.issue_blob(b, now).await.unwrap();
+    let token = store.issue_blob(b, now).await.unwrap();
+    assert!(store.claim_blob(&old, now).await.unwrap().is_none());
+    assert!(store
+        .claim_blob(&"0".repeat(43), now)
+        .await
+        .unwrap()
+        .is_none());
+    let (a, c) = tokio::join!(store.claim_blob(&token, now), store.claim_blob(&token, now));
+    assert_eq!(
+        [a.unwrap(), c.unwrap()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>(),
+        vec![b]
+    );
+    let expired = store.issue_blob(b, now).await.unwrap();
+    assert!(store
+        .claim_blob(&expired, now + chrono::Duration::minutes(10))
+        .await
+        .unwrap()
+        .is_none());
+    let revoked = store.issue_blob(b, now).await.unwrap();
+    store.revoke_blobs(b.job).await.unwrap();
+    assert!(store.claim_blob(&revoked, now).await.unwrap().is_none());
 }
 
 async fn quota_conformance(store: Arc<dyn Store>, user: Uuid, day: chrono::NaiveDate) {

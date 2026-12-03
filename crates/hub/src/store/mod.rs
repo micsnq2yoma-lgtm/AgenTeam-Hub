@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::identity::Identifier;
 
+pub mod blobs;
 pub mod memory;
 pub mod postgres;
 pub mod quota;
