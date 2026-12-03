@@ -53,12 +53,18 @@ services:
     environment:
       HUB_DOMAIN: ${HUB_DOMAIN:?set HUB_DOMAIN in .env}
       ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL in .env}
+      # Optional static download site; only used by deploy/sites/download.caddy.
+      DOWNLOAD_DOMAIN: ${DOWNLOAD_DOMAIN:-}
     ports:
       - "80:80"
       - "443:443"
       - "443:443/udp"
     volumes:
       - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      # Extra site files (deploy/sites/*.caddy, git-ignored) and the download tree.
+      # Both are read-only here; the Hub container mounts neither.
+      - ./deploy/sites:/etc/caddy/sites:ro
+      - ${DOWNLOAD_SITE_ROOT:-./download-site}:/srv/download:ro
       - caddy_data:/data
       - caddy_config:/config
     networks: [edge]

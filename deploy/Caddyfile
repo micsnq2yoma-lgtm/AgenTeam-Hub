@@ -28,3 +28,6 @@
 	}
 	# No access log: it would record client IPs and paths for every request.
 }
+
+# Optional extra sites such as the static download site (see deploy/sites/).
+import sites/*.caddy

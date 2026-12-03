@@ -1,0 +1,22 @@
+# Static download site for signed client components.
+# Copy to deploy/sites/download.caddy (git-ignored) and set DOWNLOAD_DOMAIN and
+# DOWNLOAD_SITE_ROOT in .env. The tree is published over SSH by the release
+# operator; Caddy mounts it read-only and the Hub container cannot see it.
+{$DOWNLOAD_DOMAIN} {
+	@unsafe not method GET HEAD
+	respond @unsafe 405
+	request_body {
+		max_size 0
+	}
+	root * /srv/download
+	# No directory listings: clients only fetch exact, signed or pinned paths.
+	file_server
+	@mutable path *.json *.sig
+	header @mutable Cache-Control "no-cache"
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		-Server
+	}
+	# No access log, matching the Hub site.
+}

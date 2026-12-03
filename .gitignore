@@ -5,3 +5,5 @@ caddy_data/
 caddy_config/
 *.log
 backups/
+deploy/sites/*.caddy
+download-site/

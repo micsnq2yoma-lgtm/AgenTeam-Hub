@@ -3,6 +3,8 @@
 #   17 3 * * * cd /opt/agenteam-hub && ./deploy/backup.sh >> backups/backup.log 2>&1
 # Ship ./backups to object storage (OSS / any S3) with your tool of choice.
 set -eu
+# Dumps contain member identifiers; keep them readable by the owner only.
+umask 077
 mkdir -p backups
 ts=$(date -u +%Y%m%dT%H%M%SZ)
 # Private transcripts and single-use grants expire independently of backups.
