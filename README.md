@@ -6,7 +6,7 @@
 - **Skills 中心**：团队 Skill 目录、CI 签名的 Skill 包、安装策略（必装 / 推荐 / 可选）、版本下架与安装统计。
 
 - API 契约以 [AgenTeam-Protocol](https://github.com/micsnq2yoma-lgtm/AgenTeam-Protocol) 的 `hub-api/auth.openapi.yaml`、`hub-api/skills.openapi.yaml` 为唯一权威；改接口先改契约。
-- Hub 不经手任何人的模型流量和第三方凭据。
+- Hub 除转写音频外不经手模型流量；只持有团队自有的识别密钥，音频转写完即删。转写服务正在开发：本分支目前只有受限媒体执行组件，尚未开放 speech HTTP 接口或调用厂商。
 - 技术栈：Rust 1.92（`rust-toolchain.toml`）、axum、tokio、PostgreSQL（sqlx）、Docker Compose + Caddy。
 
 ## 接口一览
@@ -52,6 +52,8 @@ Skills 中心（成员需登录；`/v1/admin/*` 需管理员角色；`/v1/publis
 
 ## 开发
 
+媒体测试需要本机 `ffmpeg`、`ffprobe` 在 PATH 中；只动态合成音频，不使用真实录音、网络或密钥。正式 CI 同时验证 Ubuntu 和运行镜像对应的 Debian Bookworm。非 Linux 仅运行测试，生产媒体构造器拒绝缺少硬资源限制的平台。
+
 ```sh
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
@@ -61,6 +63,10 @@ HUB_TEST_DATABASE_URL=postgres://user@127.0.0.1/hub_test cargo test --test store
 ```
 
 本地运行服务：设置 `HUB_DATABASE_URL`、`HUB_CODE_PEPPER`（≥32 字符），可选 `HUB_CONFIG=config/hub.toml`；不配置配置文件时短信和邮件均为 `disabled`。
+
+### 转写媒体阶段（尚未启用）
+
+`speech::media` 是由既定 S2 job/Store owner 调用的执行组件，不创建队列、转写存储或独立 daemon。资源上限、清理恢复接口和后续接入门槛见 [媒体执行边界](docs/speech-media.md)；阶段验收见 [S2 交付记录](docs/delivery/S2.md)。Dockerfile 已准备 FFmpeg 工具，现有 Compose 不会因此开启转写或创建媒体卷；实际部署仍需另行授权。
 
 ## 部署（香港 2C4G 服务器）
 
