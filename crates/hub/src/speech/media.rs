@@ -5,6 +5,7 @@
 //! after deciding that an attempt is no longer live, and must CAS its generation
 //! before publishing a prepared chunk. This module cannot decide durable state.
 
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -224,6 +225,7 @@ struct Pool {
     // shared disk accounting by opening the same root.
     _root_lock: File,
     reserved: Mutex<u64>,
+    startup_orphans: Mutex<HashMap<Uuid, u64>>,
     processes: Arc<Semaphore>,
     #[cfg(test)]
     test_child: Option<String>,
@@ -258,7 +260,21 @@ impl MediaExecutor {
         // Orphans are never silently forgotten. Their actual bytes count until
         // the durable owner asks us to discard the corresponding attempt.
         let occupied = spool_bytes(&config.root)?;
+        let mut startup_orphans = HashMap::new();
+        for entry in fs::read_dir(&config.root).map_err(|_| MediaError::Storage)? {
+            let entry = entry.map_err(|_| MediaError::Storage)?;
+            if entry.file_name() == ".lock" {
+                continue;
+            }
+            let id = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .ok_or(MediaError::Storage)?;
+            startup_orphans.insert(id, spool_bytes(&entry.path())?);
+        }
         Ok(Self(Arc::new(Pool {
+            startup_orphans: Mutex::new(startup_orphans),
             processes: Arc::new(Semaphore::new(config.max_processes)),
             config,
             _root_lock: lock,
@@ -302,6 +318,10 @@ impl MediaExecutor {
         let pool = Arc::get_mut(&mut self.0).ok_or(MediaError::Busy)?;
         let path = pool.config.root.join(id.to_string());
         remove_attempt(&path)?;
+        pool.startup_orphans
+            .get_mut()
+            .map_err(|_| MediaError::Storage)?
+            .remove(&id);
         *pool.reserved.lock().map_err(|_| MediaError::Storage)? = spool_bytes(&pool.config.root)?;
         Ok(())
     }
@@ -313,7 +333,12 @@ impl MediaExecutor {
         media_type: MediaType,
         checkpoint: Option<DecodeCheckpoint>,
     ) -> Result<MediaJob, MediaError> {
-        let pool = Arc::get_mut(&mut self.0).ok_or(MediaError::Busy)?;
+        let pool = &self.0;
+        let mut orphans = pool
+            .startup_orphans
+            .lock()
+            .map_err(|_| MediaError::Storage)?;
+        let owned = *orphans.get(&id).ok_or(MediaError::Busy)?;
         let path = pool.config.root.join(id.to_string());
         if !fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_dir()) {
             return Err(MediaError::Storage);
@@ -345,15 +370,16 @@ impl MediaExecutor {
             }
             fs::remove_file(entry.path()).map_err(|_| MediaError::Cleanup)?;
         }
-        let occupied = spool_bytes(&pool.config.root)?;
-        let owned = spool_bytes(&path)?;
+        let mut used = pool.reserved.lock().map_err(|_| MediaError::Storage)?;
+        let occupied = *used;
         let reservation = pool.config.reservation()?;
         let next = occupied
             .checked_sub(owned)
             .and_then(|n| n.checked_add(reservation))
             .filter(|n| *n <= pool.config.max_spool_bytes)
             .ok_or(MediaError::Busy)?;
-        *pool.reserved.get_mut().map_err(|_| MediaError::Storage)? = next;
+        *used = next;
+        orphans.remove(&id);
         Ok(MediaJob {
             files: Arc::new(MediaFiles {
                 executor: self.clone(),

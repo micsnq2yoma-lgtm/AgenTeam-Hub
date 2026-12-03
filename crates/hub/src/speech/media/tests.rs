@@ -73,6 +73,32 @@ fn tiny_wav() -> Vec<u8> {
     bytes
 }
 
+#[test]
+fn restore_multiple_live_attempts_with_independent_reservations() {
+    let dir = Temp::new();
+    let root = dir.0.join("spool");
+    let first = Uuid::new_v4();
+    let second = Uuid::new_v4();
+    for id in [first, second] {
+        let path = root.join(id.to_string());
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("input"), tiny_wav()).unwrap();
+    }
+    let mut executor = pool(&dir, "pcm");
+    let first_job = executor.restore(first, MediaType::Wav, None).unwrap();
+    assert!(matches!(
+        executor.restore(first, MediaType::Wav, None),
+        Err(MediaError::Busy)
+    ));
+    let second_job = executor.restore(second, MediaType::Wav, None).unwrap();
+    let reservation = executor.0.config.reservation().unwrap();
+    assert_eq!(*executor.0.reserved.lock().unwrap(), 2 * reservation);
+    first_job.cleanup().unwrap();
+    assert_eq!(*executor.0.reserved.lock().unwrap(), reservation);
+    second_job.cleanup().unwrap();
+    assert_eq!(*executor.0.reserved.lock().unwrap(), 0);
+}
+
 async fn ingest(executor: &MediaExecutor) -> MediaJob {
     executor
         .ingest(
