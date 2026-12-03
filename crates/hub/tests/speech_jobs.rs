@@ -49,6 +49,20 @@ impl SpeechProvider for Provider {
                 }],
                 usage_seconds: 1,
             }),
+            3 | 4 => Ok(Status::Completed {
+                segments: vec![Segment {
+                    start_ms: 0,
+                    end_ms: 0,
+                    text: if self.state.load(Ordering::SeqCst) == 3 {
+                        " "
+                    } else {
+                        "synthetic"
+                    }
+                    .into(),
+                    speaker: None,
+                }],
+                usage_seconds: 1,
+            }),
             _ => Err(VendorError::Failed),
         }
     }
@@ -71,7 +85,7 @@ fn audio() -> Vec<u8> {
     bytes.resize(44 + data_size as usize, 0);
     bytes
 }
-async fn submit(h: &Harness, token: &str, key: Uuid) -> String {
+async fn upload(h: &Harness, token: &str, key: Uuid) -> common::Resp {
     let req = Request::builder()
         .method(Method::POST)
         .uri("/v1/speech/jobs")
@@ -80,7 +94,10 @@ async fn submit(h: &Harness, token: &str, key: Uuid) -> String {
         .header("Authorization", format!("Bearer {token}"))
         .body(Body::from(audio()))
         .unwrap();
-    let r = h.raw(req, IP).await;
+    h.raw(req, IP).await
+}
+async fn submit(h: &Harness, token: &str, key: Uuid) -> String {
+    let r = upload(h, token, key).await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.code());
     r.body["job_id"].as_str().unwrap().to_owned()
 }
@@ -214,6 +231,51 @@ async fn member_upload_delivery_cancel_and_failure() {
     let failed = submit(&h, token, Uuid::new_v4()).await;
     let done = wait_for(&h, &format!("/v1/speech/jobs/{failed}"), token, "failed").await;
     assert_eq!(done.body["error"]["code"], "transcription_failed");
+    provider.state.store(3, Ordering::SeqCst);
+    let blank = submit(&h, token, Uuid::new_v4()).await;
+    let blank = wait_for(&h, &format!("/v1/speech/jobs/{blank}"), token, "succeeded").await;
+    assert!(blank.body["segments"].as_array().unwrap().is_empty());
+    provider.state.store(4, Ordering::SeqCst);
+    let invalid = submit(&h, token, Uuid::new_v4()).await;
+    let invalid = wait_for(&h, &format!("/v1/speech/jobs/{invalid}"), token, "failed").await;
+    assert_eq!(invalid.body["error"]["code"], "transcription_failed");
+    assert!(invalid.body.get("segments").is_none());
+
+    use hub::{
+        clock::Clock,
+        store::quota::{Admission, Limits, Reservation},
+    };
+    let other = other["access_token"].as_str().unwrap();
+    let me = h.get("/v1/me", other).await;
+    let full = Reservation {
+        user: Uuid::parse_str(me.body["user"]["id"].as_str().unwrap()).unwrap(),
+        job: Uuid::new_v4(),
+        key: Uuid::new_v4(),
+        day: h.clock.now().date_naive(),
+        estimated_ms: 3_600_000,
+        fingerprint: [9; 32],
+    };
+    assert_eq!(
+        h.store
+            .reserve(
+                &full,
+                Limits {
+                    daily_ms: 3_600_000,
+                    monthly_ms: 18_000_000
+                }
+            )
+            .await
+            .unwrap(),
+        Admission::Created(full.job)
+    );
+    let rejected = upload(&h, other, Uuid::new_v4()).await;
+    assert_eq!(rejected.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(rejected.code(), "quota_exceeded");
+    assert!(rejected.headers.contains_key("Retry-After"));
+    assert_eq!(
+        h.get("/v1/speech/usage", other).await.body["day"]["used_minutes"],
+        0.0
+    );
     assert!(owner.media.attempts().unwrap().is_empty());
     drop(h);
     drop(owner);
