@@ -106,17 +106,27 @@ test and format/lint commands.
 | D1 | `cargo fmt --check` and `cargo clippy --locked --all-targets -- -D warnings` passed |
 | D2 | 42 affected integration tests passed; full-library run passed locally with the PG limitation below |
 | D3 | In-memory store, fake mail/SMS, manual clock and synthetic markers; full suite also uses local loopback and synthetic media. No external network, real credentials or recordings |
-| D4 | Submitted for review through [Hub PR #1](https://github.com/micsnq2yoma-lgtm/AgenTeam-Hub/pull/1); exact-head formal CI links and results are tracked there. No new passing CI result at report preparation; the known Bookworm media failure remains |
+| D4 | Implementation `c09640816ed424d259b79c0edfbe4a4bbf8e2882`: [CI 47094821413](https://github.com/micsnq2yoma-lgtm/AgenTeam-Hub/actions/runs/47094821413) completed/failure. Ubuntu test job passed; Bookworm media job failed at the unchanged known WebM assertion. Overall D4 remains unmet; later report-only CI is tracked separately in [Hub PR #1](https://github.com/micsnq2yoma-lgtm/AgenTeam-Hub/pull/1) |
 | D5 | Code comments and this report describe the same logging boundary; [S2 report](S2.md) links this scoped status |
 | AC-S2-4 | Existing HTTP trace cases and auth masking pass locally; full speech/blob/provider logging remains unimplemented and unverified |
 | Other S2 acceptance items | Unchanged; this fix does not satisfy them |
 
 `HUB_TEST_DATABASE_URL` is not set locally. The existing PostgreSQL conformance
 test returns early in that condition; a local green test count is **not** real
-PostgreSQL validation. Linux/Bookworm execution, reverse-proxy/Caddy logs, deployed
-configuration and real vendor calls are not verified by this patch. The known
-Bookworm media-continuity failure remains independent and unresolved; it must
-not be hidden, skipped or reported as fixed by HTTP redaction.
+PostgreSQL validation. Formal CI separately ran on Ubuntu with its PostgreSQL
+service and configured test database: fmt, all-target Clippy, full cargo tests
+and `postgres_store_conforms` passed. The full run passed lib 43, admin 5,
+aliyun 2, auth 32, logging 2, skills 8 and store 2 tests. Both
+`http_trace_uses_safe_route_templates_on_success_and_rejection` and
+`identifiers_codes_and_tokens_never_reach_logs` passed there.
+
+The same run's Bookworm media job remained **24 passed, 1 failed**, with
+`synthetic webm sample count out of range: 15880` in the unchanged six-container
+test. This matches the previously recorded media defect, not a new trace-test
+failure or a transient network error. It was not retried or suppressed.
+Reverse-proxy/Caddy logs, deployed configuration and real vendor calls remain
+unverified. The independent standalone trace probes below were run only on
+Windows; the CI evidence above concerns the repository's committed tests.
 
 The [independent L4 review](S2-http-trace-review.md) passed this narrow patch:
 21 real-router requests, including a real 30-second timeout, and a failing
