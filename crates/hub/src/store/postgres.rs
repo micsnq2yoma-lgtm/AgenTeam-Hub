@@ -884,7 +884,12 @@ async fn usage(
 
 #[async_trait]
 impl QuotaStore for PgStore {
-    async fn reserve(&self, r: &Reservation, limits: Limits) -> StoreResult<Admission> {
+    async fn admit_job(
+        &self,
+        r: &Reservation,
+        limits: Limits,
+        payload: Option<&[u8]>,
+    ) -> StoreResult<Admission> {
         let mut tx = self.pool.begin().await?;
         lock_quota_member(&mut tx, r.user).await?;
         let existing: Option<(Uuid, Vec<u8>)> = sqlx::query_as(
@@ -906,35 +911,96 @@ impl QuotaStore for PgStore {
         }
         sqlx::query("INSERT INTO speech_usage (user_id,intent,job_id,fingerprint,admitted_day,state,duration_ms) VALUES ($1,$2,$3,$4,$5,'reserved',$6)")
             .bind(r.user).bind(r.key).bind(r.job).bind(r.fingerprint.as_slice()).bind(r.day).bind(r.estimated_ms).execute(&mut *tx).await?;
+        if let Some(bytes) = payload {
+            sqlx::query("INSERT INTO speech_jobs(user_id,job_id,payload) VALUES($1,$2,$3)")
+                .bind(r.user)
+                .bind(r.job)
+                .bind(bytes)
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
         Ok(Admission::Created(r.job))
+    }
+    async fn job_keys(&self) -> StoreResult<Vec<(Uuid, Uuid)>> {
+        Ok(sqlx::query_as("SELECT user_id,job_id FROM speech_jobs")
+            .fetch_all(&self.pool)
+            .await?)
+    }
+    async fn job_checkpoint(
+        &self,
+        user: Uuid,
+        job: Uuid,
+    ) -> StoreResult<Option<super::quota::Checkpoint>> {
+        let row: Option<(i64, Vec<u8>)> = sqlx::query_as(
+            "SELECT revision,payload FROM speech_jobs WHERE user_id=$1 AND job_id=$2",
+        )
+        .bind(user)
+        .bind(job)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|(revision, payload)| super::quota::Checkpoint { revision, payload }))
+    }
+    async fn change_job(
+        &self,
+        user: Uuid,
+        job: Uuid,
+        revision: i64,
+        payload: Option<&[u8]>,
+        event: Option<QuotaEvent>,
+    ) -> StoreResult<bool> {
+        let mut tx = self.pool.begin().await?;
+        lock_quota_member(&mut tx, user).await?;
+        let changed=match payload {
+            Some(bytes)=>sqlx::query("UPDATE speech_jobs SET revision=revision+1,payload=$4 WHERE user_id=$1 AND job_id=$2 AND revision=$3")
+                .bind(user).bind(job).bind(revision).bind(bytes).execute(&mut *tx).await?,
+            None=>sqlx::query("DELETE FROM speech_jobs WHERE user_id=$1 AND job_id=$2 AND revision=$3")
+                .bind(user).bind(job).bind(revision).execute(&mut *tx).await?
+        };
+        if changed.rows_affected() == 0 {
+            return Ok(false);
+        }
+        if let Some(event) = event {
+            apply_quota_event(&mut tx, user, job, event).await?;
+        }
+        tx.commit().await?;
+        Ok(true)
     }
     async fn quota_event(&self, user: Uuid, job: Uuid, event: QuotaEvent) -> StoreResult<()> {
         let mut tx = self.pool.begin().await?;
         lock_quota_member(&mut tx, user).await?;
-        let (state, amount): (String, i64) = sqlx::query_as(
-            "SELECT state,duration_ms FROM speech_usage WHERE user_id=$1 AND job_id=$2",
-        )
-        .bind(user)
-        .bind(job)
-        .fetch_one(&mut *tx)
-        .await?;
-        let (next_state, next_amount) = transition(&state, amount, event)?;
-        if next_state != state || next_amount != amount {
-            sqlx::query(
-                "UPDATE speech_usage SET state=$3,duration_ms=$4 WHERE user_id=$1 AND job_id=$2",
-            )
-            .bind(user)
-            .bind(job)
-            .bind(next_state)
-            .bind(next_amount)
-            .execute(&mut *tx)
-            .await?;
-        }
+        apply_quota_event(&mut tx, user, job, event).await?;
         tx.commit().await?;
         Ok(())
     }
     async fn confirmed_usage(&self, user: Uuid, day: NaiveDate) -> StoreResult<Usage> {
         usage(&mut *self.pool.acquire().await?, user, day, false).await
     }
+}
+
+async fn apply_quota_event(
+    db: &mut sqlx::PgConnection,
+    user: Uuid,
+    job: Uuid,
+    event: QuotaEvent,
+) -> StoreResult<()> {
+    let (state, amount): (String, i64) =
+        sqlx::query_as("SELECT state,duration_ms FROM speech_usage WHERE user_id=$1 AND job_id=$2")
+            .bind(user)
+            .bind(job)
+            .fetch_one(&mut *db)
+            .await?;
+    let (next_state, next_amount) = transition(&state, amount, event)?;
+    if next_state != state || next_amount != amount {
+        sqlx::query(
+            "UPDATE speech_usage SET state=$3,duration_ms=$4 WHERE user_id=$1 AND job_id=$2",
+        )
+        .bind(user)
+        .bind(job)
+        .bind(next_state)
+        .bind(next_amount)
+        .execute(&mut *db)
+        .await?;
+    }
+    Ok(())
 }

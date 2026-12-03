@@ -21,6 +21,7 @@ use crate::skills::{
 #[derive(Default)]
 struct Inner {
     users: HashMap<Uuid, User>,
+    jobs: HashMap<(Uuid, Uuid), super::quota::Checkpoint>,
     speech_usage: HashMap<(Uuid, Uuid), UsageEntry>,
     identities: HashMap<Identifier, IdentityRecord>,
     invites: HashMap<Identifier, Invite>,
@@ -598,7 +599,12 @@ impl Inner {
 
 #[async_trait]
 impl QuotaStore for MemoryStore {
-    async fn reserve(&self, r: &Reservation, limits: Limits) -> StoreResult<Admission> {
+    async fn admit_job(
+        &self,
+        r: &Reservation,
+        limits: Limits,
+        payload: Option<&[u8]>,
+    ) -> StoreResult<Admission> {
         let mut db = self.lock();
         anyhow::ensure!(db.users.contains_key(&r.user), "unknown member");
         if let Some(entry) = db.speech_usage.get(&(r.user, r.key)) {
@@ -617,6 +623,15 @@ impl QuotaStore for MemoryStore {
                 .any(|e| e.request.user == r.user && e.request.job == r.job),
             "duplicate job"
         );
+        if let Some(bytes) = payload {
+            db.jobs.insert(
+                (r.user, r.job),
+                super::quota::Checkpoint {
+                    revision: 0,
+                    payload: bytes.to_owned(),
+                },
+            );
+        }
         db.speech_usage.insert(
             (r.user, r.key),
             UsageEntry {
@@ -626,6 +641,59 @@ impl QuotaStore for MemoryStore {
             },
         );
         Ok(Admission::Created(r.job))
+    }
+
+    async fn job_checkpoint(
+        &self,
+        user: Uuid,
+        job: Uuid,
+    ) -> StoreResult<Option<super::quota::Checkpoint>> {
+        Ok(self.lock().jobs.get(&(user, job)).cloned())
+    }
+    async fn job_keys(&self) -> StoreResult<Vec<(Uuid, Uuid)>> {
+        Ok(self.lock().jobs.keys().copied().collect())
+    }
+    async fn change_job(
+        &self,
+        user: Uuid,
+        job: Uuid,
+        revision: i64,
+        payload: Option<&[u8]>,
+        event: Option<QuotaEvent>,
+    ) -> StoreResult<bool> {
+        let mut db = self.lock();
+        let key = (user, job);
+        if db.jobs.get(&key).is_none_or(|c| c.revision != revision) {
+            return Ok(false);
+        }
+        let next_revision = revision
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("revision overflow"))?;
+        if let Some(event) = event {
+            let entry = db
+                .speech_usage
+                .values_mut()
+                .find(|e| e.request.user == user && e.request.job == job)
+                .ok_or_else(|| anyhow::anyhow!("unknown reservation"))?;
+            let (state, amount) = transition(&entry.state, entry.amount, event)?;
+            entry.state = state.to_owned();
+            entry.amount = amount;
+        }
+        match payload {
+            Some(bytes) => {
+                db.jobs.insert(
+                    key,
+                    super::quota::Checkpoint {
+                        revision: next_revision,
+                        payload: bytes.to_vec(),
+                    },
+                );
+            }
+            None => {
+                db.jobs.remove(&key);
+            }
+        }
+        Ok(true)
     }
 
     async fn quota_event(&self, user: Uuid, job: Uuid, event: QuotaEvent) -> StoreResult<()> {

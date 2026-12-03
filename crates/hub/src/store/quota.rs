@@ -47,9 +47,35 @@ pub struct Usage {
     pub monthly_ms: i64,
 }
 
+/// A job payload is private, transient recovery data; it is deliberately not Debug.
+#[derive(Clone)]
+pub struct Checkpoint {
+    pub revision: i64,
+    pub payload: Vec<u8>,
+}
+
 #[async_trait]
 pub trait QuotaStore: Send + Sync {
-    async fn reserve(&self, request: &Reservation, limits: Limits) -> StoreResult<Admission>;
+    async fn reserve(&self, request: &Reservation, limits: Limits) -> StoreResult<Admission> {
+        self.admit_job(request, limits, None).await
+    }
+    async fn admit_job(
+        &self,
+        request: &Reservation,
+        limits: Limits,
+        payload: Option<&[u8]>,
+    ) -> StoreResult<Admission>;
+    async fn job_checkpoint(&self, user: Uuid, job: Uuid) -> StoreResult<Option<Checkpoint>>;
+    async fn job_keys(&self) -> StoreResult<Vec<(Uuid, Uuid)>>;
+    /// Replace (or purge) the payload and apply accounting in the same transaction.
+    async fn change_job(
+        &self,
+        user: Uuid,
+        job: Uuid,
+        revision: i64,
+        payload: Option<&[u8]>,
+        event: Option<QuotaEvent>,
+    ) -> StoreResult<bool>;
     async fn quota_event(&self, user: Uuid, job: Uuid, event: QuotaEvent) -> StoreResult<()>;
     async fn confirmed_usage(&self, user: Uuid, day: NaiveDate) -> StoreResult<Usage>;
 }

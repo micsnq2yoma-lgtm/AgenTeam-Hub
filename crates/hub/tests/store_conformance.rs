@@ -598,6 +598,74 @@ async fn quota_conformance(store: Arc<dyn Store>, user: Uuid, day: chrono::Naive
         fingerprint: [1; 32],
         estimated_ms: 60_000,
     };
+    let job = request();
+    assert_eq!(
+        store
+            .admit_job(&job, limits, Some(b"queued"))
+            .await
+            .unwrap(),
+        Admission::Created(job.job)
+    );
+    assert_eq!(
+        store
+            .admit_job(&job, limits, Some(b"duplicate"))
+            .await
+            .unwrap(),
+        Admission::Existing(job.job)
+    );
+    let first = store.job_checkpoint(user, job.job).await.unwrap().unwrap();
+    assert_eq!(first.payload, b"queued");
+    assert!(store
+        .job_checkpoint(Uuid::new_v4(), job.job)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(store.job_keys().await.unwrap().contains(&(user, job.job)));
+    let (x, y) = tokio::join!(
+        store.change_job(
+            user,
+            job.job,
+            first.revision,
+            Some(b"done"),
+            Some(ProviderSucceeded(8_000))
+        ),
+        store.change_job(
+            user,
+            job.job,
+            first.revision,
+            Some(b"done"),
+            Some(ProviderSucceeded(8_000))
+        )
+    );
+    assert_ne!(x.unwrap(), y.unwrap());
+    assert_eq!(
+        store.confirmed_usage(user, day).await.unwrap().daily_ms,
+        8_000
+    );
+    let second = store.job_checkpoint(user, job.job).await.unwrap().unwrap();
+    assert_eq!(second.revision, first.revision + 1);
+    assert!(!store
+        .change_job(
+            user,
+            job.job,
+            first.revision,
+            None,
+            Some(ExpiredUncollected)
+        )
+        .await
+        .unwrap());
+    assert!(store
+        .change_job(
+            user,
+            job.job,
+            second.revision,
+            None,
+            Some(ExpiredUncollected)
+        )
+        .await
+        .unwrap());
+    assert!(store.job_checkpoint(user, job.job).await.unwrap().is_none());
+    assert_eq!(store.confirmed_usage(user, day).await.unwrap().daily_ms, 0);
     let a = request();
     let b = request();
     let (x, y) = tokio::join!(store.reserve(&a, limits), store.reserve(&b, limits));

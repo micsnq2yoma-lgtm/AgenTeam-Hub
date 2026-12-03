@@ -5,6 +5,6 @@
 set -eu
 mkdir -p backups
 ts=$(date -u +%Y%m%dT%H%M%SZ)
-docker compose exec -T postgres pg_dump -U hub -d hub --format=custom > "backups/hub-$ts.dump"
+docker compose exec -T postgres pg_dump -U hub -d hub --format=custom --exclude-table-data=public.speech_jobs > "backups/hub-$ts.dump"
 find backups -name 'hub-*.dump' -mtime +14 -delete
 echo "backup ok: backups/hub-$ts.dump"
