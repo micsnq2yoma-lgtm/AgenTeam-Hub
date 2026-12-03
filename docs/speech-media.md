@@ -1,5 +1,11 @@
 # Speech media execution boundary
 
+**Not accepted:** the frozen `5aeebb9` implementation loses WebM samples across
+per-chunk seeks. See [independent review](delivery/S2-review.md),
+[CI results](delivery/S2.md) and the [pending continuous-decoding proposal](speech-media-streaming-plan.md).
+The limits below describe the existing candidate, not an approved replacement
+or deployed speech service.
+
 This is the approved FFmpeg/ffprobe execution phase of S2, not a running speech
 service. `MediaExecutor` owns resource reservations and process handles. The
 defined S2 service and Store remain responsible for durable jobs, generation
