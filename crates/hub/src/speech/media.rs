@@ -714,6 +714,9 @@ impl PreparedChunk {
         if access.closed {
             return Err(MediaError::Storage);
         }
+        if access.readers != 0 {
+            return Err(MediaError::Busy);
+        }
         let file = File::open(&self.path).map_err(|_| MediaError::Storage)?;
         access.readers += 1;
         Ok(ChunkReader {
@@ -1017,22 +1020,7 @@ impl ChildGuard {
             // Observe WITHOUT reaping: PID/group cannot be reused before all
             // descendants are terminated. Only then let Tokio reap the child.
             loop {
-                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-                let result = unsafe {
-                    libc::waitid(
-                        libc::P_PID,
-                        pid,
-                        &mut info,
-                        libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
-                    )
-                };
-                if result != 0 {
-                    if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                        continue;
-                    }
-                    return Err(MediaError::Execution);
-                }
-                if unsafe { info.si_pid() } != 0 {
+                if child_exited_without_reaping(pid)? {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1050,6 +1038,29 @@ impl ChildGuard {
         self.reaped = true;
         Ok(status)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn child_exited_without_reaping(pid: u32) -> Result<bool, MediaError> {
+    // siginfo_t contains raw pointers: keep it in synchronous scope so media
+    // futures stay Send, rather than retaining it across the async poll sleep.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid,
+            &mut info,
+            libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+        )
+    };
+    if result != 0 {
+        return if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            Ok(false)
+        } else {
+            Err(MediaError::Execution)
+        };
+    }
+    Ok(unsafe { info.si_pid() } != 0)
 }
 
 impl Drop for ChildGuard {

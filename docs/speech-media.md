@@ -30,6 +30,7 @@ No independent queue, daemon, timer, provider request or transcript DB is added.
   Old chunk references fail after replacement/cleanup and never reopen a later
   generation through a reused filename.
 - `PreparedChunk::open` returns a leased `Read + Seek` reader, not a raw File.
+  Only one reader may be open per chunk; another open returns Busy.
   An open reader blocks chunk replacement and retains the same file/spool lease.
   Explicit cleanup rejects new opens and reports deferred cleanup until existing
   readers close. Unlink is never treated as freeing bytes held by a reader FD.

@@ -549,6 +549,9 @@ async fn open_chunk_reader_holds_disk_capacity_and_blocks_replacement_until_clos
         .await
         .unwrap()
         .unwrap();
+    let reader = chunk.open().unwrap();
+    assert!(matches!(chunk.open(), Err(MediaError::Busy)));
+    drop(reader);
     let mut reader = chunk.open().unwrap();
     assert!(matches!(
         job.chunk(20, &CancellationToken::new()).await,
