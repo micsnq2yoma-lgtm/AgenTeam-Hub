@@ -1,5 +1,7 @@
 # Continuous speech decoding proposal — pending resource-model decision
 
+**Superseded by the approved L2 media decision.** The job decodes once to private bounded WAV storage and slices by sample offset. This proposal is retained for historical review.
+
 ## Status and reason to stop
 
 This is a design for review, **not implemented or approved for deployment**.

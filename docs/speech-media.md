@@ -1,10 +1,6 @@
 # Speech media execution boundary
 
-**Not accepted:** the frozen `5aeebb9` implementation loses WebM samples across
-per-chunk seeks. See [independent review](delivery/S2-review.md),
-[CI results](delivery/S2.md) and the [pending continuous-decoding proposal](speech-media-streaming-plan.md).
-The limits below describe the existing candidate, not an approved replacement
-or deployed speech service.
+The approved L2 design replaces per-chunk seeks. One bounded FFmpeg pass writes a canonical private WAV. Chunk extraction reads exact PCM byte ranges from that file.
 
 This is the approved FFmpeg/ffprobe execution phase of S2, not a running speech
 service. `MediaExecutor` owns resource reservations and process handles. The
@@ -34,7 +30,7 @@ No independent queue, daemon, timer, provider request or transcript DB is added.
   Successful empty decoding at a nonzero offset reports EOF; empty first audio
   is an error. The owner must not stop at the declared container duration.
 - Only one chunk is retained per attempt, default 10 minutes (configurable up to
-  two hours). There is no maximum number of slices or aggregate duration limit.
+  two hours). The decoded recording is bounded to four hours by default.
   Old chunk references fail after replacement/cleanup and never reopen a later
   generation through a reused filename.
 - `PreparedChunk::open` returns a leased `Read + Seek` reader, not a raw File.
@@ -50,12 +46,13 @@ No independent queue, daemon, timer, provider request or transcript DB is added.
 | Resource | Enforcement |
 |---|---|
 | Input | 200 MiB streaming counter; excess block not written |
-| Shared spool | 2 GiB reservations for original plus one worst-case chunk; reopen counts existing orphans |
+| Shared spool | 2 GiB shared budget (max_spool_bytes) for originals, decoded WAVs and one outstanding chunk per job; reopen counts existing orphans |
+| Decoded duration | max_decoded_seconds = 14,400. Mono PCM consumes 32,000 bytes/sec (115.2 MB/hour), or 460,800,044 bytes including the four-hour WAV header. The smaller of this cap and the bytes available after reserving the input and chunk applies while consuming stdout, before each disk write. Excess fails with OutputLimit. |
 | Processes | One shared semaphore; busy response rather than another queue |
 | Decoder/encoder/filter threads | One each |
 | Address space | Linux hard/soft `RLIMIT_AS` 1 GiB before exec |
 | CPU time | Linux hard/soft `RLIMIT_CPU` 120 accumulated CPU seconds per invocation |
-| Wall time | 60 seconds per probe, 300 per chunk; no aggregate timer |
+| Wall time | 60 seconds per probe, 300 per complete decode |
 | Output | 16 KiB IO buffer, 8 KiB probe JSON cap, PCM byte ceiling before writes |
 | Other child limits | Core off, 64 descriptors, regular-file writes disabled (`RLIMIT_FSIZE=0`; PCM uses stdout pipe) |
 
@@ -84,7 +81,7 @@ The owner must call `MediaJob::cleanup` on terminal outcomes; Drop is a fallback
 that removes the original and intermediates. Failed deletion emits only the
 fixed `cleanup_deferred` warning, retains its reservation and leaves the attempt
 discoverable. On startup the owner reconciles `attempts` against Store, then
-calls `discard_orphan` for inactive attempts only. This requires unique executor
+restores active attempts using `restore` with the Store-owned checkpoint and calls `discard_orphan` for inactive attempts only. Missing or length-mismatched WAVs are rebuilt from the original. The checkpoint binds actual FFmpeg version output, mix/PCM recipe and source SHA256. This requires unique executor
 ownership to prevent live-job deletion. Container shutdown is not deletion;
 the media spool must never enter backups. No timer or Store recovery is wired
 by this component alone.

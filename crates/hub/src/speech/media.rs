@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use fs2::FileExt;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -69,6 +70,7 @@ pub struct MediaConfig {
     pub ffprobe: PathBuf,
     pub max_upload_bytes: u64,
     pub max_spool_bytes: u64,
+    pub max_decoded_seconds: u64,
     pub max_processes: usize,
     /// A slice size, NOT an aggregate recording-duration limit.
     pub chunk_ms: u64,
@@ -92,6 +94,7 @@ impl Default for MediaConfig {
             ffprobe: "/usr/bin/ffprobe".into(),
             max_upload_bytes: 200 * MIB,
             max_spool_bytes: 2 * 1024 * MIB,
+            max_decoded_seconds: 4 * 3600,
             max_processes: 1,
             chunk_ms: 10 * 60 * 1000,
             address_space_bytes: 1024 * MIB,
@@ -104,12 +107,12 @@ impl Default for MediaConfig {
 
 impl MediaConfig {
     pub fn validate(&self) -> Result<(), MediaError> {
-        let chunk = self.chunk_bytes()?;
+        let reservation = self.reservation()?;
         if !self.root.is_absolute()
             || !self.ffmpeg.is_absolute()
             || !self.ffprobe.is_absolute()
             || self.max_upload_bytes == 0
-            || self.max_spool_bytes < self.max_upload_bytes.saturating_add(chunk)
+            || self.max_spool_bytes < reservation
             || !(1..=16).contains(&self.max_processes)
             || self.address_space_bytes < 64 * MIB
             || self.cpu_seconds == 0
@@ -119,6 +122,28 @@ impl MediaConfig {
             return Err(MediaError::Configuration);
         }
         Ok(())
+    }
+
+    fn pcm_limit(&self) -> Result<u64, MediaError> {
+        let available = self
+            .max_spool_bytes
+            .checked_sub(self.max_upload_bytes)
+            .and_then(|n| n.checked_sub(self.chunk_bytes().ok()?))
+            .and_then(|n| n.checked_sub(HEADER_BYTES))
+            .ok_or(MediaError::Configuration)?;
+        let duration_limit = self
+            .max_decoded_seconds
+            .checked_mul(32000)
+            .ok_or(MediaError::Configuration)?;
+        let limit = available.min(duration_limit).min(u64::from(u32::MAX) - 36) & !1;
+        if limit == 0 {
+            return Err(MediaError::Configuration);
+        }
+        Ok(limit)
+    }
+
+    fn reservation(&self) -> Result<u64, MediaError> {
+        Ok(self.max_upload_bytes + self.chunk_bytes()? + HEADER_BYTES + self.pcm_limit()?)
     }
 
     fn chunk_bytes(&self) -> Result<u64, MediaError> {
@@ -281,6 +306,71 @@ impl MediaExecutor {
         Ok(())
     }
 
+    /// Used during exclusive startup reconciliation for an active Store attempt.
+    pub fn restore(
+        &mut self,
+        id: Uuid,
+        media_type: MediaType,
+        checkpoint: Option<DecodeCheckpoint>,
+    ) -> Result<MediaJob, MediaError> {
+        let pool = Arc::get_mut(&mut self.0).ok_or(MediaError::Busy)?;
+        let path = pool.config.root.join(id.to_string());
+        if !fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_dir()) {
+            return Err(MediaError::Storage);
+        }
+        let original = path.join("input");
+        if !fs::symlink_metadata(&original)
+            .is_ok_and(|m| m.file_type().is_file() && m.len() <= pool.config.max_upload_bytes)
+        {
+            return Err(MediaError::Storage);
+        }
+        let mut input = File::open(original).map_err(|_| MediaError::Storage)?;
+        let mut digest = Sha256::new();
+        std::io::copy(&mut input, &mut digest).map_err(|_| MediaError::Storage)?;
+        for entry in fs::read_dir(&path).map_err(|_| MediaError::Storage)? {
+            let entry = entry.map_err(|_| MediaError::Storage)?;
+            if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                return Err(MediaError::Storage);
+            }
+            let name = entry.file_name();
+            if name == "input" || name == "decoded.wav" {
+                continue;
+            }
+            if name
+                .to_str()
+                .and_then(|n| n.strip_suffix(".wav"))
+                .is_none_or(|s| Uuid::parse_str(s).is_err())
+            {
+                return Err(MediaError::Storage);
+            }
+            fs::remove_file(entry.path()).map_err(|_| MediaError::Cleanup)?;
+        }
+        let occupied = spool_bytes(&pool.config.root)?;
+        let owned = spool_bytes(&path)?;
+        let reservation = pool.config.reservation()?;
+        let next = occupied
+            .checked_sub(owned)
+            .and_then(|n| n.checked_add(reservation))
+            .filter(|n| *n <= pool.config.max_spool_bytes)
+            .ok_or(MediaError::Busy)?;
+        *pool.reserved.get_mut().map_err(|_| MediaError::Storage)? = next;
+        Ok(MediaJob {
+            files: Arc::new(MediaFiles {
+                executor: self.clone(),
+                path,
+                reservation,
+                cleaned: false,
+            }),
+            media_type,
+            chunk_path: None,
+            chunk_access: None,
+            audio_streams: None,
+            pcm_bytes: None,
+            input_digest: digest.finalize().into(),
+            checkpoint,
+            recipe: None,
+        })
+    }
     /// Stream an already-authorized upload into an owner-selected random attempt
     /// ID. Failed/aborted uploads remove their partial files; filenames are fixed.
     pub async fn ingest<R: AsyncRead + Unpin>(
@@ -291,12 +381,7 @@ impl MediaExecutor {
         cancel: &CancellationToken,
     ) -> Result<MediaJob, MediaError> {
         check_cancel(cancel)?;
-        let reservation = self
-            .0
-            .config
-            .max_upload_bytes
-            .checked_add(self.0.config.chunk_bytes()?)
-            .ok_or(MediaError::Configuration)?;
+        let reservation = self.0.config.reservation()?;
         {
             let mut used = self.0.reserved.lock().map_err(|_| MediaError::Storage)?;
             let next = used.checked_add(reservation).ok_or(MediaError::Busy)?;
@@ -310,7 +395,7 @@ impl MediaExecutor {
             self.release(reservation);
             return Err(MediaError::Storage);
         }
-        let job = MediaJob {
+        let mut job = MediaJob {
             files: Arc::new(MediaFiles {
                 executor: self.clone(),
                 path,
@@ -321,11 +406,16 @@ impl MediaExecutor {
             chunk_path: None,
             chunk_access: None,
             audio_streams: None,
+            pcm_bytes: None,
+            input_digest: [0; 32],
+            checkpoint: None,
+            recipe: None,
         };
         private_permissions(&job.files.path, true)?;
         let mut file = create_private(&job.files.path.join("input"))?;
         let mut buffer = [0_u8; IO_BUFFER];
         let mut total = 0_u64;
+        let mut digest = Sha256::new();
         loop {
             let count = tokio::select! {
                 biased;
@@ -341,6 +431,7 @@ impl MediaExecutor {
             if total > self.0.config.max_upload_bytes {
                 return Err(MediaError::InputLimit);
             }
+            digest.update(&buffer[..count]);
             file.write_all(&buffer[..count])
                 .map_err(|_| MediaError::Storage)?;
         }
@@ -356,6 +447,7 @@ impl MediaExecutor {
             check_webm_doctype(&mut file, total)?;
         }
         check_cancel(cancel)?;
+        job.input_digest = digest.finalize().into();
         Ok(job)
     }
 
@@ -374,6 +466,17 @@ pub struct MediaJob {
     chunk_path: Option<PathBuf>,
     chunk_access: Option<Arc<Mutex<ChunkAccess>>>,
     audio_streams: Option<usize>,
+    pcm_bytes: Option<u64>,
+    input_digest: [u8; 32],
+    recipe: Option<[u8; 32]>,
+    checkpoint: Option<DecodeCheckpoint>,
+}
+
+/// Store-owned metadata for the last complete WAV. Do not log the fingerprint.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct DecodeCheckpoint {
+    recipe: [u8; 32],
+    samples: u64,
 }
 
 // Also held by each live/reaping child. Unlink and budget release occur only
@@ -456,13 +559,115 @@ impl MediaJob {
             // or billing based on attacker-controlled declared duration.
             self.declared_duration_ms(cancel).await?;
         }
-        let chunk_ms = self.files.executor.0.config.chunk_ms;
-        start_ms
-            .checked_add(chunk_ms)
-            .ok_or(MediaError::InvalidMedia)?;
         self.remove_chunk()?;
+        check_cancel(cancel)?;
+        if self.recipe.is_none() {
+            let mut hash = Sha256::new();
+            hash.update(b"speech-decode/v1/first-audio-or-amix-longest-dropout0/mono-16000-s16le");
+            hash.update(self.media_type.demuxer());
+            hash.update(self.input_digest);
+            hash.update(self.decoder_version(cancel).await?);
+            let recipe = hash.finalize().into();
+            self.recipe = Some(recipe);
+            if let Some(checkpoint) = self.checkpoint.take() {
+                if checkpoint.recipe == recipe {
+                    let limit = self.files.executor.0.config.pcm_limit()?;
+                    self.pcm_bytes = checkpoint.samples.checked_mul(2).filter(|n| *n <= limit);
+                }
+            }
+        }
+        let spool = self.files.path.join("decoded.wav");
+        if !self
+            .pcm_bytes
+            .is_some_and(|n| fs::metadata(&spool).is_ok_and(|m| m.len() == HEADER_BYTES + n))
+        {
+            self.pcm_bytes = None;
+            match fs::remove_file(&spool) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(MediaError::Storage),
+            }
+            let result = self.decode(&spool, cancel).await;
+            if result.is_err() && spool.exists() {
+                fs::remove_file(&spool).map_err(|_| MediaError::Cleanup)?;
+            }
+            self.pcm_bytes = Some(result?);
+        }
+        let total = self.pcm_bytes.ok_or(MediaError::Storage)?;
+        let offset = start_ms
+            .checked_mul(PCM_BYTES_PER_MS)
+            .ok_or(MediaError::InvalidMedia)?;
+        if offset >= total {
+            return if start_ms == 0 {
+                Err(MediaError::EmptyAudio)
+            } else {
+                Ok(None)
+            };
+        }
+        let bytes =
+            (total - offset).min(self.files.executor.0.config.chunk_bytes()? - HEADER_BYTES);
+        let output = self.files.path.join(format!("{}.wav", Uuid::new_v4()));
+        self.chunk_path = Some(output.clone());
+        let mut source = File::open(spool).map_err(|_| MediaError::Storage)?;
+        source
+            .seek(SeekFrom::Start(HEADER_BYTES + offset))
+            .map_err(|_| MediaError::Storage)?;
+        let mut dest = create_private(&output)?;
+        dest.write_all(&wav_header(bytes as u32))
+            .map_err(|_| MediaError::Storage)?;
+        let mut remaining = bytes;
+        let mut buffer = [0; IO_BUFFER];
+        while remaining > 0 {
+            check_cancel(cancel)?;
+            let count = remaining.min(IO_BUFFER as u64) as usize;
+            source
+                .read_exact(&mut buffer[..count])
+                .map_err(|_| MediaError::Storage)?;
+            dest.write_all(&buffer[..count])
+                .map_err(|_| MediaError::Storage)?;
+            remaining -= count as u64;
+            tokio::task::yield_now().await;
+        }
+        let access = Arc::new(Mutex::new(ChunkAccess {
+            closed: false,
+            readers: 0,
+        }));
+        self.chunk_access = Some(access.clone());
+        Ok(Some(PreparedChunk {
+            path: output,
+            files: Arc::downgrade(&self.files),
+            access,
+            start_ms,
+            samples: bytes / 2,
+        }))
+    }
+
+    async fn decoder_version(&self, cancel: &CancellationToken) -> Result<Vec<u8>, MediaError> {
+        #[cfg(test)]
+        if self.files.executor.0.test_child.is_some() {
+            return Ok(Vec::from("synthetic-decoder"));
+        }
+        let mut version = self.command(false);
+        version.arg("-version");
+        self.run(
+            version,
+            Duration::from_secs(self.files.executor.0.config.probe_timeout_seconds),
+            Output::Probe,
+            cancel,
+        )
+        .await
+    }
+
+    pub fn checkpoint(&self) -> Option<DecodeCheckpoint> {
+        Some(DecodeCheckpoint {
+            recipe: self.recipe?,
+            samples: self.pcm_bytes? / 2,
+        })
+    }
+
+    async fn decode(&self, path: &Path, cancel: &CancellationToken) -> Result<u64, MediaError> {
         let mut command = self.command(false);
-        command.args(["-ss", &seconds(start_ms), "-i"]);
+        command.arg("-i");
         command.arg(self.files.path.join("input"));
         if self.audio_streams.unwrap_or(0) > 1 {
             command.args([
@@ -479,8 +684,6 @@ impl MediaJob {
             "-vn",
             "-sn",
             "-dn",
-            "-t",
-            &seconds(chunk_ms),
             "-ac",
             "1",
             "-ar",
@@ -495,46 +698,10 @@ impl MediaJob {
             "s16le",
             "pipe:1",
         ]);
-        // A delayed blob consumer can never reopen the next slice via an old
-        // PreparedChunk. Filenames are unique even when retrying the same offset.
-        let output = self.files.path.join(format!("{}.wav", Uuid::new_v4()));
-        self.chunk_path = Some(output.clone());
         let timeout = Duration::from_secs(self.files.executor.0.config.chunk_timeout_seconds);
-        let result = self
-            .run(command, timeout, Output::Pcm(&output), cancel)
-            .await;
-        if let Err(error) = result {
-            self.remove_chunk()?;
-            return Err(error);
-        }
-        check_cancel(cancel).inspect_err(|_| {
-            let _ = self.remove_chunk();
-        })?;
-        let bytes = fs::metadata(&output)
-            .map_err(|_| MediaError::Storage)?
-            .len();
-        // Empty stdout is EOF only after run confirmed successful exit. A
-        // decoder failure at a later offset must not silently truncate a job.
-        if bytes == HEADER_BYTES {
-            self.remove_chunk()?;
-            return if start_ms > 0 {
-                Ok(None)
-            } else {
-                Err(MediaError::EmptyAudio)
-            };
-        }
-        let access = Arc::new(Mutex::new(ChunkAccess {
-            closed: false,
-            readers: 0,
-        }));
-        self.chunk_access = Some(access.clone());
-        Ok(Some(PreparedChunk {
-            path: output,
-            files: Arc::downgrade(&self.files),
-            access,
-            start_ms,
-            samples: (bytes - HEADER_BYTES) / 2,
-        }))
+        self.run(command, timeout, Output::Pcm(path), cancel)
+            .await?;
+        Ok(fs::metadata(path).map_err(|_| MediaError::Storage)?.len() - HEADER_BYTES)
     }
 
     pub fn remove_chunk(&mut self) -> Result<(), MediaError> {
@@ -675,11 +842,7 @@ impl MediaJob {
             .stdout
             .take()
             .ok_or(MediaError::Execution)?;
-        let read = consume(
-            stdout,
-            output,
-            self.files.executor.0.config.chunk_bytes()? - HEADER_BYTES,
-        );
+        let read = consume(stdout, output, self.files.executor.0.config.pcm_limit()?);
         let result = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(MediaError::Cancelled),
@@ -959,10 +1122,6 @@ fn check_webm_doctype(reader: &mut (impl Read + Seek), input_bytes: u64) -> Resu
     } else {
         Err(MediaError::UnsupportedMedia)
     }
-}
-
-fn seconds(ms: u64) -> String {
-    format!("{}.{:03}", ms / 1000, ms % 1000)
 }
 
 fn check_cancel(cancel: &CancellationToken) -> Result<(), MediaError> {

@@ -58,6 +58,7 @@ fn pool(dir: &Temp, mode: &str) -> MediaExecutor {
         ffprobe: fixture().to_path_buf(),
         max_upload_bytes: 1024,
         max_spool_bytes: 1024 * 1024,
+        max_decoded_seconds: 1,
         chunk_ms: 20,
         ..MediaConfig::default()
     };
@@ -125,11 +126,11 @@ async fn shared_spool_budget_and_lock_are_enforced_and_released() {
     ));
     let mut job = ingest(&executor).await;
     let chunk = job
-        .chunk(90_000_000, &CancellationToken::new())
+        .chunk(0, &CancellationToken::new())
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(chunk.start_ms, 90_000_000);
+    assert_eq!(chunk.start_ms, 0);
     assert_eq!(chunk.samples, 160);
     assert_eq!(chunk.open().unwrap().seek(SeekFrom::End(0)).unwrap(), 364);
     job.cleanup().unwrap();
@@ -140,7 +141,7 @@ async fn shared_spool_budget_and_lock_are_enforced_and_released() {
         ffmpeg: fixture().to_path_buf(),
         ffprobe: fixture().to_path_buf(),
         max_upload_bytes: 1024,
-        max_spool_bytes: 1708,
+        max_spool_bytes: 3752,
         chunk_ms: 20,
         ..MediaConfig::default()
     })
@@ -347,6 +348,10 @@ fn input_command_is_seekable_fixed_format_and_does_not_inherit_environment() {
         chunk_path: None,
         chunk_access: None,
         audio_streams: None,
+        pcm_bytes: None,
+        input_digest: [0; 32],
+        checkpoint: None,
+        recipe: None,
     };
     for probe in [false, true] {
         let command = job.command(probe);
@@ -525,7 +530,7 @@ async fn stale_chunk_reference_cannot_read_the_next_generation_or_survive_cleanu
         .unwrap()
         .unwrap();
     let next = job
-        .chunk(20, &CancellationToken::new())
+        .chunk(0, &CancellationToken::new())
         .await
         .unwrap()
         .unwrap();
@@ -540,7 +545,7 @@ async fn open_chunk_reader_holds_disk_capacity_and_blocks_replacement_until_clos
     let dir = Temp::new();
     let mut executor = pool(&dir, "pcm");
     let config = &mut Arc::get_mut(&mut executor.0).unwrap().config;
-    let one = config.max_upload_bytes + config.chunk_bytes().unwrap();
+    let one = config.reservation().unwrap();
     config.max_spool_bytes = one;
     let mut job = ingest(&executor).await;
     let path = job.files.path.clone();
@@ -605,7 +610,7 @@ async fn abort_retains_process_and_disk_capacity_until_the_same_child_is_reaped(
     let mut executor = pool(&dir, "partial_sleep");
     let gate = Arc::new(Semaphore::new(0));
     let inner = Arc::get_mut(&mut executor.0).unwrap();
-    let one = inner.config.max_upload_bytes + inner.config.chunk_bytes().unwrap();
+    let one = inner.config.reservation().unwrap();
     inner.config.max_spool_bytes = 2 * one;
     inner.reap_gate = Some(gate.clone());
     let mut job = ingest(&executor).await;
@@ -730,7 +735,7 @@ async fn real_ffmpeg_decodes_all_six_containers_and_seeks_tail_moov_without_reus
     ] {
         let encoded = dir.0.join(format!("encoded.{extension}"));
         encode_fixture(&source, &encoded, codec);
-        let bytes = fs::read(encoded).unwrap();
+        let bytes = fs::read(&encoded).unwrap();
         if media_type == MediaType::Mp4 {
             let moov = bytes.windows(4).position(|w| w == b"moov").unwrap();
             let mdat = bytes.windows(4).position(|w| w == b"mdat").unwrap();
@@ -768,6 +773,43 @@ async fn real_ffmpeg_decodes_all_six_containers_and_seeks_tail_moov_without_reus
         assert!(
             header[22..24] == 1_u16.to_le_bytes() && header[24..28] == 16000_u32.to_le_bytes(),
             "output must be mono 16 kHz"
+        );
+        let reference = std::process::Command::new(installed_program("ffmpeg"))
+            .args(["-nostdin", "-loglevel", "error", "-i"])
+            .arg(&encoded)
+            .args([
+                "-map",
+                "0:a:0",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-c:a",
+                "pcm_s16le",
+                "-f",
+                "s16le",
+                "pipe:1",
+            ])
+            .output()
+            .unwrap();
+        assert!(reference.status.success());
+        let mut concatenated = Vec::new();
+        let mut offset = 0;
+        while let Some(chunk) = job.chunk(offset, &CancellationToken::new()).await.unwrap() {
+            let mut reader = chunk.open().unwrap();
+            reader.seek(SeekFrom::Start(HEADER_BYTES)).unwrap();
+            let count = reader.read_to_end(&mut concatenated).unwrap();
+            assert_eq!(count as u64, chunk.samples * 2);
+            offset += 1000;
+        }
+        assert_eq!(
+            concatenated.len(),
+            reference.stdout.len(),
+            "{extension} sample count"
+        );
+        assert!(
+            concatenated == reference.stdout,
+            "{extension} PCM bytes differ"
         );
         let second = job
             .chunk(1000, &CancellationToken::new())
@@ -1031,4 +1073,90 @@ async fn normal_exit_reaps_parent_and_terminates_leftover_descendants_without_pi
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("media descendant survived normal parent exit");
+}
+
+#[tokio::test]
+async fn restored_spool_is_rebuilt_if_missing_truncated_or_recipe_changed() {
+    for damage in ["missing", "truncated", "recipe", "intact"] {
+        let dir = Temp::new();
+        let executor = pool(&dir, "pcm");
+        let config = executor.0.config.clone();
+        let mut job = ingest(&executor).await;
+        let cancel = CancellationToken::new();
+        job.chunk(0, &cancel).await.unwrap().unwrap();
+        let checkpoint = job.checkpoint().unwrap();
+        let id = Uuid::new_v4();
+        let path = config.root.join(id.to_string());
+        fs::create_dir(&path).unwrap();
+        fs::copy(job.files.path.join("input"), path.join("input")).unwrap();
+        if damage != "missing" {
+            fs::copy(job.files.path.join("decoded.wav"), path.join("decoded.wav")).unwrap();
+        }
+        if damage == "truncated" {
+            fs::write(path.join("decoded.wav"), [0; 44]).unwrap();
+        }
+        if damage == "recipe" {
+            let mut input = tiny_wav();
+            input[44] = 1;
+            fs::write(path.join("input"), input).unwrap();
+            fs::write(path.join("decoded.wav"), [1; 364]).unwrap();
+        }
+        job.cleanup().unwrap();
+        drop(executor);
+        let mut restarted = MediaExecutor::open(config).unwrap();
+        Arc::get_mut(&mut restarted.0).unwrap().test_child = Some(
+            if damage == "intact" {
+                "empty_failure"
+            } else {
+                "pcm"
+            }
+            .into(),
+        );
+        let mut job = restarted
+            .restore(id, MediaType::Wav, Some(checkpoint))
+            .unwrap();
+        let chunk = job.chunk(0, &cancel).await.unwrap().unwrap();
+        assert_eq!(chunk.samples, 160);
+        let mut bytes = Vec::new();
+        chunk.open().unwrap().read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, tiny_wav());
+        job.cleanup().unwrap();
+        assert_eq!(*restarted.0.reserved.lock().unwrap(), 0);
+    }
+}
+#[tokio::test]
+async fn compressed_expansion_respects_both_limits() {
+    let dir = Temp::new();
+    let source = dir.0.join("silence.wav");
+    let mut silence = wav_header(64000).to_vec();
+    silence.resize(64044, 0);
+    fs::write(&source, silence).unwrap();
+    let encoded = dir.0.join("silence.webm");
+    encode_fixture(&source, &encoded, "libopus");
+    let compressed = fs::read(encoded).unwrap();
+    assert!(compressed.len() < 4096);
+    for duration_limited in [true, false] {
+        let mut executor = real_pool(&dir);
+        let config = &mut Arc::get_mut(&mut executor.0).unwrap().config;
+        if duration_limited {
+            config.max_decoded_seconds = 1;
+        } else {
+            config.max_spool_bytes =
+                config.max_upload_bytes + config.chunk_bytes().unwrap() + HEADER_BYTES + 8000;
+        }
+        let cancel = CancellationToken::new();
+        let mut job = executor
+            .ingest(Uuid::new_v4(), MediaType::Webm, &compressed[..], &cancel)
+            .await
+            .unwrap();
+        assert!(matches!(
+            job.chunk(0, &cancel).await,
+            Err(MediaError::OutputLimit)
+        ));
+        assert!(!job.files.path.join("decoded.wav").exists());
+        assert_eq!(executor.0.processes.available_permits(), 1);
+        assert_child_gone(&executor).await;
+        job.cleanup().unwrap();
+        assert_eq!(*executor.0.reserved.lock().unwrap(), 0);
+    }
 }
