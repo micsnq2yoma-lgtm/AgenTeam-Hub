@@ -567,6 +567,31 @@ async fn stale_chunk_reference_cannot_read_the_next_generation_or_survive_cleanu
 }
 
 #[tokio::test]
+async fn blob_response_streams_wav_and_releases_reader_on_cancel() {
+    use crate::speech::blob::chunk_response;
+    use axum::body::to_bytes;
+
+    let dir = Temp::new();
+    let executor = pool(&dir, "pcm");
+    let mut job = ingest(&executor).await;
+    let cancel = CancellationToken::new();
+    let chunk = job.chunk(0, &cancel).await.unwrap().unwrap();
+    let mut expected = Vec::new();
+    chunk.open().unwrap().read_to_end(&mut expected).unwrap();
+    let response = chunk_response(chunk.open().unwrap(), cancel.clone());
+    assert_eq!(response.headers()["content-type"], "audio/wav");
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
+    assert_eq!(bytes.as_ref(), expected.as_slice());
+
+    let response = chunk_response(chunk.open().unwrap(), cancel.clone());
+    cancel.cancel();
+    assert!(to_bytes(response.into_body(), 1024).await.is_err());
+    assert!(chunk.open().is_ok());
+    job.cleanup().unwrap();
+}
+
+#[tokio::test]
 async fn open_chunk_reader_holds_disk_capacity_and_blocks_replacement_until_closed() {
     let dir = Temp::new();
     let mut executor = pool(&dir, "pcm");

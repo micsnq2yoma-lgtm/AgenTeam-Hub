@@ -46,9 +46,12 @@ impl Inner {
     }
 }
 
+type BlobGrants = HashMap<Vec<u8>, (super::blobs::BlobBinding, DateTime<Utc>)>;
+
 #[derive(Default)]
 pub struct MemoryStore {
     inner: Mutex<Inner>,
+    pub(super) blob_grants: Mutex<BlobGrants>,
 }
 
 impl MemoryStore {
