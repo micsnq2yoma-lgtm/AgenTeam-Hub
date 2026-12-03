@@ -4,7 +4,8 @@
 //!   CORS headers browsers refuse cross-origin reads of every response.
 //! * Bodies are limited to 16 KiB (16 MiB only for CI Skill publishing); oversize
 //!   requests get `payload_too_large`.
-//! * Request tracing logs method, path and status only — never headers or bodies.
+//! * Request tracing logs a standard method, registered route template, status and
+//!   latency — never raw URIs, dynamic path values, headers or bodies.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -12,7 +13,7 @@ use std::time::Duration;
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{
-    ConnectInfo, DefaultBodyLimit, FromRequest, FromRequestParts, Path, Request, State,
+    ConnectInfo, DefaultBodyLimit, FromRequest, FromRequestParts, MatchedPath, Path, Request, State,
 };
 use axum::http::request::Parts;
 use axum::http::{header, HeaderValue, StatusCode};
@@ -21,7 +22,7 @@ use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::de::DeserializeOwned;
 use tower_http::timeout::TimeoutLayer;
-use tower_http::trace::{DefaultMakeSpan, TraceLayer};
+use tower_http::trace::{DefaultOnResponse, TraceLayer};
 use uuid::Uuid;
 
 use crate::api::{
@@ -85,9 +86,35 @@ pub fn router(state: AppState) -> Router {
         ))
         .layer(
             TraceLayer::new_for_http()
-                .make_span_with(DefaultMakeSpan::new().include_headers(false)),
+                .make_span_with(request_span)
+                .on_response(DefaultOnResponse::new().include_headers(false)),
         )
         .with_state(state)
+}
+
+fn request_span(request: &Request) -> tracing::Span {
+    // Axum supplies this from the registered router, never from path parameters.
+    // In particular, do not fall back to the raw URI for an unmatched route:
+    // URLs may carry bearer credentials (including future speech blob tokens).
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(MatchedPath::as_str)
+        .unwrap_or("unknown");
+    // Extension methods are arbitrary client input too. Emit only fixed labels.
+    let method = match request.method().as_str() {
+        "GET" => "GET",
+        "HEAD" => "HEAD",
+        "POST" => "POST",
+        "PUT" => "PUT",
+        "DELETE" => "DELETE",
+        "CONNECT" => "CONNECT",
+        "OPTIONS" => "OPTIONS",
+        "TRACE" => "TRACE",
+        "PATCH" => "PATCH",
+        _ => "OTHER",
+    };
+    tracing::debug_span!("request", method, route)
 }
 
 // ------------------------------------------------------------------ extractors
