@@ -288,7 +288,12 @@ pub(crate) async fn delete_job(
             }
         }
         if let Some(owner) = &st.speech {
-            owner.stop(job).await;
+            if tokio::time::timeout(std::time::Duration::from_secs(10), owner.stop(job))
+                .await
+                .is_err()
+            {
+                return busy();
+            }
         }
         if store.revoke_blobs(job).await.is_err() {
             return internal();

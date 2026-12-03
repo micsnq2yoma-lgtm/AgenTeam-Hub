@@ -5,8 +5,8 @@
 - **账号服务**：仅限受邀成员的手机短信 / 邮箱验证码登录、会话与设备管理；
 - **Skills 中心**：团队 Skill 目录、CI 签名的 Skill 包、安装策略（必装 / 推荐 / 可选）、版本下架与安装统计。
 
-- API 契约以 [AgenTeam-Protocol](https://github.com/micsnq2yoma-lgtm/AgenTeam-Protocol) 的 `hub-api/auth.openapi.yaml`、`hub-api/skills.openapi.yaml` 为唯一权威；改接口先改契约。
-- Hub 除转写音频外不经手模型流量；只持有团队自有的识别密钥，音频转写完即删。转写服务正在开发：本分支目前只有受限媒体执行组件，尚未开放 speech HTTP 接口或调用厂商。
+- 账号、Skills 与转写使用 Protocol 仓库的 `hub-api/{auth,skills,speech}.openapi.yaml`。[AgenTeam-Protocol](https://github.com/micsnq2yoma-lgtm/AgenTeam-Protocol)
+- **云转写**使用团队自有的识别密钥处理成员上传的音频。音频在任务结束时删除，其余模型流量由客户端处理。
 - 技术栈：Rust 1.92（`rust-toolchain.toml`）、axum、tokio、PostgreSQL（sqlx）、Docker Compose + Caddy。
 
 ## 接口一览
@@ -64,9 +64,19 @@ HUB_TEST_DATABASE_URL=postgres://user@127.0.0.1/hub_test cargo test --test store
 
 本地运行服务：设置 `HUB_DATABASE_URL`、`HUB_CODE_PEPPER`（≥32 字符），可选 `HUB_CONFIG=config/hub.toml`；不配置配置文件时短信和邮件均为 `disabled`。
 
-### 转写媒体阶段（尚未启用）
+### 云转写
 
-`speech::media` 是由既定 S2 job/Store owner 调用的执行组件，不创建队列、转写存储或独立 daemon。资源上限、清理恢复接口和后续接入门槛见 [媒体执行边界](docs/speech-media.md)；阶段验收见 [S2 交付记录](docs/delivery/S2.md)。Dockerfile 已准备 FFmpeg 工具，现有 Compose 不会因此开启转写或创建媒体卷；实际部署仍需另行授权。
+| 方法 | 路径 | 功能 |
+|---|---|---|
+| POST | `/v1/speech/jobs` | 成员上传单个音频文件，携带 UUID 格式的 Idempotency-Key；202 返回任务 ID |
+| GET / DELETE | `/v1/speech/jobs/{id}` | 创建者查询结果，或取消任务、删除音频与结果 |
+| GET | `/v1/speech/blobs/{token}` | 厂商使用的单次音频分块下载，链接有效期十分钟 |
+| GET | `/v1/speech/usage` | 本人的 UTC 日、月用量和上限 |
+| GET | `/v1/admin/speech/usage/{member}` | 管理员查询指定成员的用量 |
+
+默认额度为零。启用前在 `[speech]` 设置每日、每月额度，在 `[speech.provider]` 设置厂商 API、结果文件与 Hub 的 HTTPS 源站、凭据环境变量名和全局并发数。Compose 把 `HUB_SPEECH_PROVIDER_KEY` 传给 Hub，文件只写环境变量名。生产厂商为异步文件识别 Paraformer-v2。客户端无需厂商账号或密钥。
+
+音频保存在 Hub 用户独占的 `speech_spool` 卷，FFmpeg 一次解码到单声道 16 kHz PCM WAV，按样本读取分块。Hub 私有结果在完成后保留 24 小时。备份排除任务正文和下载授权，访问日志只记录路由模板。预占用于判断新任务能否受理，展示用量在厂商成功且 Hub 结算后更新。资源上限和验收证据见[媒体执行边界](docs/speech-media.md)与[S2 交付记录](docs/delivery/S2.md)。
 
 ## 部署（香港 2C4G 服务器）
 

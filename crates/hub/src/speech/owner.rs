@@ -19,6 +19,7 @@ use url::Url;
 use uuid::Uuid;
 
 struct Active {
+    user: Uuid,
     attempt: Uuid,
     cancel: CancellationToken,
     done: CancellationToken,
@@ -76,6 +77,15 @@ impl Owner {
             .claim_blob(token, self.clock.now())
             .await
             .ok()??;
+        let user = self.active.lock().ok()?.get(&binding.job)?.user;
+        let row = self.store.job_checkpoint(user, binding.job).await.ok()??;
+        let saved: SavedJob = serde_json::from_slice(&row.payload).ok()?;
+        if saved.public.state != State::Running
+            || saved.attempt != binding.attempt
+            || i64::try_from(saved.offset_ms).ok()? != binding.start_ms
+        {
+            return None;
+        }
         let active = self.active.lock().ok()?;
         let running = active.get(&binding.job)?;
         let chunk = running.chunk.as_ref()?;
@@ -115,6 +125,7 @@ impl Owner {
         self.active.lock().expect("speech owner lock").insert(
             job,
             Active {
+                user,
                 attempt: saved.attempt,
                 cancel: cancel.clone(),
                 done: done.clone(),
@@ -198,7 +209,12 @@ impl Owner {
         s.decode = None;
         s.public.updated_at = self.clock.now();
         s.public.expires_at = Some(s.public.updated_at + chrono::Duration::hours(24));
-        let _ = self.save(user, &mut rev, &s, Some(event)).await;
+        loop {
+            match self.save(user, &mut rev, &s, Some(event)).await {
+                Ok(()) | Err(Failure::Stale) => break,
+                Err(_) => tokio::time::sleep(Duration::from_secs(5)).await,
+            }
+        }
     }
 
     async fn process(

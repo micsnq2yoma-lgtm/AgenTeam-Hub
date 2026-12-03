@@ -2,11 +2,11 @@
 
 The approved L2 design replaces per-chunk seeks. One bounded FFmpeg pass writes a canonical private WAV. Chunk extraction reads exact PCM byte ranges from that file.
 
-This is the approved FFmpeg/ffprobe execution phase of S2, not a running speech
-service. `MediaExecutor` owns resource reservations and process handles. The
-defined S2 service and Store remain responsible for durable jobs, generation
-CAS, retries, provider task IDs, quota settlement, terminal state and recovery.
-No independent queue, daemon, timer, provider request or transcript DB is added.
+`MediaExecutor` owns resource reservations and process handles. The Hub speech
+job owner uses it for admission, decoding, chunk delivery and restart recovery.
+The existing Hub Store commits checkpoints and quota transitions together.
+See the [S2 delivery report](delivery/S2.md) for test evidence and outstanding
+deployment checks.
 
 ## Inputs and outputs
 

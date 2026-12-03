@@ -137,6 +137,38 @@ async fn http_trace_uses_safe_route_templates_on_success_and_rejection() {
 
         let cases = [
             (
+                "POST",
+                "/v1/speech/jobs?language=query-canary",
+                "audio-canary",
+                StatusCode::UNAUTHORIZED,
+                "/v1/speech/jobs",
+                "POST",
+            ),
+            (
+                "GET",
+                "/v1/speech/jobs/path-canary",
+                "transcript-canary",
+                StatusCode::UNAUTHORIZED,
+                "/v1/speech/jobs/{id}",
+                "GET",
+            ),
+            (
+                "GET",
+                "/v1/speech/blobs/blob-token-canary",
+                "body-canary",
+                StatusCode::NOT_FOUND,
+                "/v1/speech/blobs/{token}",
+                "GET",
+            ),
+            (
+                "HEAD",
+                "/v1/speech/blobs/blob-token-canary",
+                "body-canary",
+                StatusCode::METHOD_NOT_ALLOWED,
+                "/v1/speech/blobs/{token}",
+                "HEAD",
+            ),
+            (
                 "GET",
                 "/unknown/path-canary",
                 "body-canary",
@@ -231,6 +263,7 @@ async fn http_trace_uses_safe_route_templates_on_success_and_rejection() {
                 .method(method)
                 .uri(uri)
                 .header("authorization", "Bearer header-token-canary")
+                .header("x-provider", "provider-key-canary")
                 .header("x-private", "header-canary")
                 .header("content-type", "application/json")
                 .body(Body::from(body.to_owned()))
@@ -249,6 +282,10 @@ async fn http_trace_uses_safe_route_templates_on_success_and_rejection() {
                 "body-canary",
                 "header-canary",
                 "header-token-canary",
+                "blob-token-canary",
+                "audio-canary",
+                "transcript-canary",
+                "provider-key-canary",
                 "METHOD-CANARY",
             ] {
                 assert!(

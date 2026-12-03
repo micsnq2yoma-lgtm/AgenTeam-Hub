@@ -811,7 +811,14 @@ impl MediaJob {
         while Arc::strong_count(&self.files) > 1 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        self.cleanup()
+        let mut files = Arc::try_unwrap(self.files).map_err(|_| MediaError::Cleanup)?;
+        loop {
+            if files.clean().is_ok() {
+                return Ok(());
+            }
+            tracing::warn!(reason = "cleanup_deferred", "speech cleanup retry pending");
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
     }
 
     pub fn cleanup(self) -> Result<(), MediaError> {
