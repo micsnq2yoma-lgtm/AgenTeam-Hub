@@ -42,6 +42,21 @@ impl PgStore {
         Self { pool }
     }
 
+    /// A logical restore preserves usage and idempotency keys but omits private
+    /// checkpoints. A job admitted in normal operation creates both rows in one
+    /// transaction. Without its checkpoint an uncollected job cannot complete.
+    pub async fn release_missing_speech_jobs(&self) -> StoreResult<u64> {
+        let result = sqlx::query(
+            "UPDATE speech_usage AS u SET state='released', duration_ms=0
+             WHERE state IN ('reserved','confirmed')
+               AND NOT EXISTS (SELECT 1 FROM speech_jobs AS j
+                               WHERE j.user_id=u.user_id AND j.job_id=u.job_id)",
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
     pub async fn migrate(&self) -> anyhow::Result<()> {
         MIGRATOR.run(&self.pool).await.context("running migrations")
     }

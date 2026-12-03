@@ -568,6 +568,7 @@ async fn postgres_store_conforms() {
                 .expect("connect scoped");
             store.migrate().await.expect("migrate");
             if run == 0 {
+                restore_usage_without_private_checkpoints(&store).await;
                 let store = Arc::new(store);
                 blob_conformance(store.clone()).await;
                 conformance(store.clone()).await;
@@ -584,6 +585,53 @@ async fn postgres_store_conforms() {
         .await
         .unwrap();
     outcome.unwrap();
+}
+
+async fn restore_usage_without_private_checkpoints(store: &PgStore) {
+    let user = Uuid::new_v4();
+    sqlx::query("INSERT INTO users(id,created_at) VALUES ($1,now())")
+        .bind(user)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let mut expected = Vec::new();
+    for (state, checkpoint, after, duration) in [
+        ("reserved", false, "released", 0),
+        ("confirmed", false, "released", 0),
+        ("collected", false, "collected", 3000),
+        ("reserved", true, "reserved", 3000),
+        ("confirmed", true, "confirmed", 3000),
+    ] {
+        let id = Uuid::new_v4();
+        let key = Uuid::new_v4();
+        sqlx::query("INSERT INTO speech_usage(user_id,intent,job_id,fingerprint,admitted_day,state,duration_ms)
+                     VALUES ($1,$2,$3,$4,CURRENT_DATE,$5,3000)")
+            .bind(user).bind(key).bind(id).bind([0u8;32].as_slice()).bind(state)
+            .execute(store.pool()).await.unwrap();
+        if checkpoint {
+            sqlx::query("INSERT INTO speech_jobs(user_id,job_id,payload) VALUES ($1,$2,$3)")
+                .bind(user)
+                .bind(id)
+                .bind([0u8].as_slice())
+                .execute(store.pool())
+                .await
+                .unwrap();
+        }
+        expected.push((id, key, after, duration));
+    }
+    assert_eq!(store.release_missing_speech_jobs().await.unwrap(), 2);
+    assert_eq!(store.release_missing_speech_jobs().await.unwrap(), 0);
+    for (job, key, state, duration) in expected {
+        let actual: (Uuid, String, i64) = sqlx::query_as(
+            "SELECT intent,state,duration_ms FROM speech_usage WHERE user_id=$1 AND job_id=$2",
+        )
+        .bind(user)
+        .bind(job)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(actual, (key, state.to_owned(), duration));
+    }
 }
 
 async fn blob_conformance(store: Arc<dyn hub::store::blobs::BlobStore>) {
