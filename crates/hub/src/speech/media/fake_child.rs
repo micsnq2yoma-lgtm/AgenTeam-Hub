@@ -7,6 +7,8 @@ fn main() {
     match mode.as_str() {
         "probe" => print!("{{\"streams\":[{{\"codec_type\":\"audio\",\"codec_name\":\"pcm_s16le\"}}],\"format\":{{\"duration\":\"90000.001\"}}}}"),
         "pcm" => std::io::stdout().write_all(&[0; 320]).unwrap(),
+        "empty" => {},
+        "empty_failure" => std::process::exit(4),
         "flood" => {
             for _ in 0..1000 { if std::io::stdout().write_all(&[0; 16384]).is_err() { break; } }
         }

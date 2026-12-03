@@ -220,6 +220,27 @@ async fn output_limit_and_timeout_kill_children_and_remove_partial_chunks() {
 }
 
 #[tokio::test]
+async fn empty_audio_is_eof_only_after_successful_decoder_exit() {
+    for mode in ["empty", "empty_failure"] {
+        let dir = Temp::new();
+        let executor = pool(&dir, mode);
+        let mut job = ingest(&executor).await;
+        for offset in [0, 1000] {
+            let result = job.chunk(offset, &CancellationToken::new()).await;
+            if mode == "empty_failure" {
+                assert!(matches!(result, Err(MediaError::Execution)));
+            } else if offset == 0 {
+                assert!(matches!(result, Err(MediaError::EmptyAudio)));
+            } else {
+                assert!(matches!(result, Ok(None)));
+            }
+            assert!(job.chunk_path.is_none());
+        }
+        job.cleanup().unwrap();
+    }
+}
+
+#[tokio::test]
 async fn cancellation_abort_and_late_output_cannot_survive_job_cleanup() {
     for abort in [false, true] {
         let dir = Temp::new();

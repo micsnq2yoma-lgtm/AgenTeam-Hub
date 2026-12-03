@@ -501,9 +501,6 @@ impl MediaJob {
             .await;
         if let Err(error) = result {
             self.remove_chunk()?;
-            if error == MediaError::EmptyAudio && start_ms > 0 {
-                return Ok(None);
-            }
             return Err(error);
         }
         check_cancel(cancel).inspect_err(|_| {
@@ -512,6 +509,16 @@ impl MediaJob {
         let bytes = fs::metadata(&output)
             .map_err(|_| MediaError::Storage)?
             .len();
+        // Empty stdout is EOF only after run confirmed successful exit. A
+        // decoder failure at a later offset must not silently truncate a job.
+        if bytes == HEADER_BYTES {
+            self.remove_chunk()?;
+            return if start_ms > 0 {
+                Ok(None)
+            } else {
+                Err(MediaError::EmptyAudio)
+            };
+        }
         let access = Arc::new(Mutex::new(ChunkAccess {
             closed: false,
             readers: 0,
@@ -635,8 +642,10 @@ impl MediaJob {
         #[cfg(test)]
         if let Some(mode) = &self.files.executor.0.test_child {
             let mode = if matches!(output, Output::Probe)
-                && matches!(mode.as_str(), "pcm" | "flood" | "partial_sleep")
-            {
+                && matches!(
+                    mode.as_str(),
+                    "pcm" | "flood" | "partial_sleep" | "empty" | "empty_failure"
+                ) {
                 "probe"
             } else {
                 mode
@@ -801,9 +810,6 @@ async fn consume(
         }
     }
     if let Some(mut file) = file {
-        if total == 0 {
-            return Err(MediaError::EmptyAudio);
-        }
         if !total.is_multiple_of(2) {
             return Err(MediaError::InvalidMedia);
         }
