@@ -86,7 +86,7 @@ Hub 完成任务后保留私有结果 24 小时。备份排除任务正文和下
 
 | 项目 | 说明 |
 |---|---|
-| 服务器 | 香港 2 核 4 GB、80–100 GB SSD、优化线路，Ubuntu 24.04；开放 80 / 443（TCP）和 443（UDP） |
+| 服务器 | 香港 2 核 4 GB、80–100 GB SSD、优化线路，Ubuntu 22.04 / 24.04；开放 80 / 443（TCP）和 443（UDP） |
 | 域名 | 一个子域名（如 `hub.example.com`）的 A 记录指向服务器 IP；Caddy 自动申请 Let's Encrypt 证书 |
 | 阿里云号码认证服务 | 已实名的阿里云账号开通"号码认证服务 → 短信认证"；记下控制台提供的**预置签名名称**和**模板 CODE**（以及模板变量）；建一个 **RAM 子用户**，只授予号码认证服务（Dypnsapi）短信认证相关权限，生成 AccessKey |
 | 发信 | 一个 SMTP 发信账号（阿里云邮件推送 / SES / Resend / Postmark 等）和发件域名（如 `mail.example.com`） |
@@ -132,7 +132,46 @@ docker compose exec hub hub-admin skill yank invoice-reimbursement 20261202-a1b2
 crontab -e   # 17 3 * * * cd /opt/agenteam-hub && ./deploy/backup.sh >> backups/backup.log 2>&1
 ```
 
-升级：`git pull && docker compose up -d --build`（数据库迁移在启动时自动执行）。
+升级：`git pull && docker compose up -d --build`（数据库迁移在启动时自动执行）。从 Windows 打包源码上传时必须用 `git -c core.autocrlf=false archive`，否则 CRLF 会改变已执行迁移的校验和，Hub 以 `migration N was previously applied but has been modified` 拒绝启动。升级前先给当前镜像打标签以便回滚，并可用最新 `backups/` 转储在临时 PostgreSQL 容器上执行 `hub-admin migrate` 预演（挂载 `config/hub.toml`）。修正源码后若构建仍很快结束，BuildKit/cargo 缓存可能复用了旧二进制，需 `touch` 源码后 `docker compose build --no-cache hub`。
+
+### 启用云转写
+
+1. **厂商与地域**：Hub 固定使用 Paraformer-v2，截至 2026-12 只在百炼华北2（北京）提供（新加坡仅 fun-asr / qwen 系列）。音频从香港 Hub 经一次性链接交给北京地域处理，任务结束即删除；隐私政策须写明处理地域。
+2. **密钥**：在百炼北京地域创建 API Key，由运维自己写入 `.env`，不要经过聊天或工单：
+
+   ```sh
+   read -rs K && printf 'HUB_SPEECH_PROVIDER_KEY=%s
+' "$K" >> .env && unset K
+   ```
+
+   未设置该变量而配置了 `[speech.provider]` 时 Hub 拒绝启动。
+3. **配置**（`config/hub.toml`）：
+
+   ```toml
+   [speech]
+   daily_minutes = 300        # 每成员每 UTC 日；默认 0 表示关闭
+   monthly_minutes = 3000     # 每成员每 UTC 月
+
+   [speech.provider]
+   api_origin = "https://dashscope.aliyuncs.com"
+   result_origin = "https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com"
+   public_origin = "https://api.example.com"   # 本 Hub 的 HTTPS 地址，厂商据此下载一次性音频
+   key_env = "HUB_SPEECH_PROVIDER_KEY"
+   concurrency = 1
+   ```
+
+4. **卷与入口**：Compose 已为 Hub 挂载用户独占的 `speech_spool` 卷（`/var/lib/hub/speech-media`），镜像内含 FFmpeg（Debian Bookworm 5.1）。Caddyfile 只对 `POST /v1/speech/jobs` 放宽到 200 MiB，其余路由仍为 64 KB；Caddy 默认不设读超时，Hub 的上传期限为 3,680 秒。厂商的一次性下载 `GET /v1/speech/blobs/{token}` 必须从公网可达，不能加 Basic Auth 或 IP 白名单。
+5. **备份**：`deploy/backup.sh` 排除 `speech_jobs` 与 `speech_blob_grants` 的数据（保留表结构），转写正文与下载授权不进入备份；`speech_spool` 卷也不得纳入备份或快照。
+6. 修改后 `docker compose up -d --force-recreate hub`，日志出现 `hub listening` 且 `/v1/speech/usage` 未登录返回 401 即可。
+
+### 静态下载站（可选）
+
+同一主机可用自带的 Caddy 发布签名组件（如 `download.example.com`）：
+
+1. DNS 加 A 记录指向本机；`.env` 设置 `DOWNLOAD_DOMAIN` 与 `DOWNLOAD_SITE_ROOT`（如 `/data/download-site`，root 所有、0755）。
+2. `cp deploy/sites/download.caddy.example deploy/sites/download.caddy`，然后 `docker compose up -d --force-recreate caddy`（新增卷和环境变量需要重建容器，会短暂中断 HTTPS 入口）。
+3. Caddy 只读挂载该目录，Hub 容器看不到它；站点只允许 GET/HEAD，不列目录，`*.json` / `*.sig` 返回 `Cache-Control: no-cache`，不写访问日志。
+4. 文件由发布者经 SSH 写入（AgenTeam 仓库 `scripts/download-site-publish.mjs`：同目录临时名后原子改名，不可变文件不允许换内容，清单最后发布）。
 
 ### 首次上线自检
 

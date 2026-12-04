@@ -67,9 +67,11 @@ subject = "AgenTeam 登录验证码"
 daily_minutes = 0
 monthly_minutes = 0
 # Enable only after choosing a region, limits and a provider result origin.
+# Paraformer-v2 is offered in Bailian cn-beijing only (checked 2026-12); the key
+# itself lives in .env as HUB_SPEECH_PROVIDER_KEY. See README "启用云转写".
 # [speech.provider]
-# api_origin = "https://provider-api.example.com"
-# result_origin = "https://provider-results.example.com"
+# api_origin = "https://dashscope.aliyuncs.com"
+# result_origin = "https://dashscope-result-bj.oss-cn-beijing.aliyuncs.com"
 # public_origin = "https://hub.example.com"
 # key_env = "HUB_SPEECH_PROVIDER_KEY"
 # concurrency = 1
