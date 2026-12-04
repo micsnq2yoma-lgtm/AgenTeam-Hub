@@ -91,11 +91,17 @@ async fn conformance(store: Arc<dyn Store>) {
 
     // Devices and sessions.
     let d1 = store
-        .create_device(user.id, "Mac", Platform::Macos, now)
+        .create_device(user.id, "Mac", Platform::Macos, None, now)
         .await
         .unwrap();
     let d2 = store
-        .create_device(user.id, "PC", Platform::Windows, now + Duration::seconds(1))
+        .create_device(
+            user.id,
+            "PC",
+            Platform::Windows,
+            None,
+            now + Duration::seconds(1),
+        )
         .await
         .unwrap();
     let list = store.list_devices(user.id).await.unwrap();
@@ -103,6 +109,8 @@ async fn conformance(store: Arc<dyn Store>) {
         list.iter().map(|d| d.id).collect::<Vec<_>>(),
         vec![d2.id, d1.id]
     );
+    profile_conformance(store.clone(), user.id, now).await;
+    client_id_conformance(store.clone(), user.id, now).await;
     store
         .touch_device(d1.id, now + Duration::hours(1))
         .await
@@ -407,11 +415,11 @@ async fn skills_conformance(store: Arc<dyn HubStore>) {
 
     // Install reports: unknown names dropped, revoked devices not counted.
     let d1 = store
-        .create_device(user.id, "One", Platform::Macos, now)
+        .create_device(user.id, "One", Platform::Macos, None, now)
         .await
         .unwrap();
     let d2 = store
-        .create_device(user.id, "Two", Platform::Linux, now)
+        .create_device(user.id, "Two", Platform::Linux, None, now)
         .await
         .unwrap();
     store
@@ -863,4 +871,103 @@ async fn quota_conformance(store: Arc<dyn Store>, user: Uuid, day: chrono::Naive
         store.reserve(&r, limits).await.unwrap(),
         Admission::Exceeded
     );
+}
+
+async fn profile_conformance(store: Arc<dyn Store>, user: Uuid, now: DateTime<Utc>) {
+    use hub::store::{NewAvatar, Profile};
+    assert_eq!(store.get_profile(user).await.unwrap(), Profile::default());
+    store.set_display_name(user, Some("爱丽丝")).await.unwrap();
+    assert_eq!(
+        store
+            .get_profile(user)
+            .await
+            .unwrap()
+            .display_name
+            .as_deref(),
+        Some("爱丽丝")
+    );
+    let avatar = NewAvatar {
+        mime: "image/webp",
+        bytes: b"RIFF    WEBP".to_vec(),
+        sha256: vec![7; 32],
+    };
+    store.put_avatar(user, &avatar, now).await.unwrap();
+    let meta = store.get_profile(user).await.unwrap().avatar.unwrap();
+    assert_eq!((meta.sha256, meta.updated_at), (vec![7; 32], now));
+    assert_eq!(
+        store.get_avatar(user).await.unwrap(),
+        Some(("image/webp".to_string(), avatar.bytes.clone()))
+    );
+    let replaced = NewAvatar {
+        mime: "image/png",
+        bytes: vec![0x89, b'P', b'N', b'G'],
+        sha256: vec![8; 32],
+    };
+    store
+        .put_avatar(user, &replaced, now + Duration::seconds(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_avatar(user).await.unwrap().unwrap().0,
+        "image/png"
+    );
+    store.delete_avatar(user).await.unwrap();
+    store.delete_avatar(user).await.unwrap();
+    store.set_display_name(user, None).await.unwrap();
+    assert_eq!(store.get_profile(user).await.unwrap(), Profile::default());
+    assert!(store.get_avatar(user).await.unwrap().is_none());
+}
+
+async fn client_id_conformance(store: Arc<dyn Store>, user: Uuid, now: DateTime<Utc>) {
+    let client = Uuid::new_v4();
+    let a = store
+        .create_device(user, "A", Platform::Windows, Some(client), now)
+        .await
+        .unwrap();
+    assert_eq!(a.client_id, Some(client));
+    store
+        .insert_session(user, a.id, tokens("client-a", now))
+        .await
+        .unwrap();
+    let other = store
+        .create_device(user, "B", Platform::Linux, Some(Uuid::new_v4()), now)
+        .await
+        .unwrap();
+    let later = now + Duration::seconds(5);
+    let a2 = store
+        .create_device(user, "A", Platform::Windows, Some(client), later)
+        .await
+        .unwrap();
+    assert_ne!(a.id, a2.id);
+    assert_eq!(
+        store.get_device(a.id).await.unwrap().unwrap().revoked_at,
+        Some(later)
+    );
+    let session = store
+        .find_session_by_access(b"a-client-a")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        session.revoked_at,
+        Some(later),
+        "superseded sessions are revoked"
+    );
+    assert!(store
+        .get_device(a2.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .revoked_at
+        .is_none());
+    assert!(store
+        .get_device(other.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .revoked_at
+        .is_none());
+    for id in [a2.id, other.id] {
+        store.revoke_device(id, later).await.unwrap();
+    }
 }

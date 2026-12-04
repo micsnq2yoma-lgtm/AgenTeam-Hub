@@ -67,6 +67,28 @@ pub struct User {
     pub created_at: DateTime<Utc>,
 }
 
+/// Stored avatar metadata (the bytes are fetched separately).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AvatarMeta {
+    pub sha256: Vec<u8>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// User-editable profile. Both fields are optional.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Profile {
+    pub display_name: Option<String>,
+    pub avatar: Option<AvatarMeta>,
+}
+
+/// A validated avatar ready to store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewAvatar {
+    pub mime: &'static str,
+    pub bytes: Vec<u8>,
+    pub sha256: Vec<u8>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IdentityRecord {
     pub user_id: Uuid,
@@ -97,6 +119,8 @@ pub struct Device {
     pub user_id: Uuid,
     pub name: String,
     pub platform: Platform,
+    /// Stable id of the client installation that registered this device.
+    pub client_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
     pub last_seen_at: DateTime<Utc>,
     pub revoked_at: Option<DateTime<Utc>>,
@@ -189,12 +213,33 @@ pub trait Store: quota::QuotaStore + blobs::BlobStore + Send + Sync {
     async fn list_identities(&self, user_id: Uuid) -> StoreResult<Vec<IdentityRecord>>;
     async fn find_identity(&self, id: &Identifier) -> StoreResult<Option<IdentityRecord>>;
 
+    // --- profile ---
+    /// Profile of an existing user (empty when nothing was set).
+    async fn get_profile(&self, user_id: Uuid) -> StoreResult<Profile>;
+    /// Set or clear (`None`) the display name. The caller validated it.
+    async fn set_display_name(&self, user_id: Uuid, name: Option<&str>) -> StoreResult<()>;
+    /// Insert or replace the user's avatar.
+    async fn put_avatar(
+        &self,
+        user_id: Uuid,
+        avatar: &NewAvatar,
+        now: DateTime<Utc>,
+    ) -> StoreResult<()>;
+    /// `(mime, bytes)` of the user's avatar.
+    async fn get_avatar(&self, user_id: Uuid) -> StoreResult<Option<(String, Vec<u8>)>>;
+    /// Remove the avatar (idempotent).
+    async fn delete_avatar(&self, user_id: Uuid) -> StoreResult<()>;
+
     // --- devices ---
+    /// Register a device. With `client_id`, atomically revoke the user's active
+    /// devices carrying the same `client_id` (and their sessions) first, so one
+    /// installation is one active device. Device ids are never reused.
     async fn create_device(
         &self,
         user_id: Uuid,
         name: &str,
         platform: Platform,
+        client_id: Option<Uuid>,
         now: DateTime<Utc>,
     ) -> StoreResult<Device>;
     async fn get_device(&self, device_id: Uuid) -> StoreResult<Option<Device>>;

@@ -9,8 +9,8 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use super::{
-    Device, EmailCode, IdentityRecord, Invite, LoginOutcome, NewTokens, Platform, RotateOutcome,
-    SessionRecord, Store, StoreResult, User,
+    AvatarMeta, Device, EmailCode, IdentityRecord, Invite, LoginOutcome, NewAvatar, NewTokens,
+    Platform, Profile, RotateOutcome, SessionRecord, Store, StoreResult, User,
 };
 use crate::identity::Identifier;
 use crate::skills::{
@@ -26,6 +26,9 @@ struct Inner {
     identities: HashMap<Identifier, IdentityRecord>,
     invites: HashMap<Identifier, Invite>,
     devices: HashMap<Uuid, Device>,
+    display_names: HashMap<Uuid, String>,
+    /// user -> (mime, bytes, meta)
+    avatars: HashMap<Uuid, (String, Vec<u8>, AvatarMeta)>,
     sessions: HashMap<Uuid, SessionRecord>,
     email_codes: HashMap<String, EmailCode>,
     // Skills center
@@ -187,23 +190,95 @@ impl Store for MemoryStore {
         Ok(self.lock().identities.get(id).cloned())
     }
 
+    async fn get_profile(&self, user_id: Uuid) -> StoreResult<Profile> {
+        let g = self.lock();
+        Ok(Profile {
+            display_name: g.display_names.get(&user_id).cloned(),
+            avatar: g.avatars.get(&user_id).map(|(_, _, meta)| meta.clone()),
+        })
+    }
+
+    async fn set_display_name(&self, user_id: Uuid, name: Option<&str>) -> StoreResult<()> {
+        let mut g = self.lock();
+        anyhow::ensure!(g.users.contains_key(&user_id), "unknown user");
+        match name {
+            Some(n) => g.display_names.insert(user_id, n.to_string()),
+            None => g.display_names.remove(&user_id),
+        };
+        Ok(())
+    }
+
+    async fn put_avatar(
+        &self,
+        user_id: Uuid,
+        avatar: &NewAvatar,
+        now: DateTime<Utc>,
+    ) -> StoreResult<()> {
+        let mut g = self.lock();
+        anyhow::ensure!(g.users.contains_key(&user_id), "unknown user");
+        g.avatars.insert(
+            user_id,
+            (
+                avatar.mime.to_string(),
+                avatar.bytes.clone(),
+                AvatarMeta {
+                    sha256: avatar.sha256.clone(),
+                    updated_at: now,
+                },
+            ),
+        );
+        Ok(())
+    }
+
+    async fn get_avatar(&self, user_id: Uuid) -> StoreResult<Option<(String, Vec<u8>)>> {
+        Ok(self
+            .lock()
+            .avatars
+            .get(&user_id)
+            .map(|(mime, bytes, _)| (mime.clone(), bytes.clone())))
+    }
+
+    async fn delete_avatar(&self, user_id: Uuid) -> StoreResult<()> {
+        self.lock().avatars.remove(&user_id);
+        Ok(())
+    }
+
     async fn create_device(
         &self,
         user_id: Uuid,
         name: &str,
         platform: Platform,
+        client_id: Option<Uuid>,
         now: DateTime<Utc>,
     ) -> StoreResult<Device> {
+        let mut g = self.lock();
+        if let Some(client) = client_id {
+            let superseded: Vec<Uuid> = g
+                .devices
+                .values()
+                .filter(|d| {
+                    d.user_id == user_id && d.client_id == Some(client) && d.revoked_at.is_none()
+                })
+                .map(|d| d.id)
+                .collect();
+            for id in superseded {
+                if let Some(d) = g.devices.get_mut(&id) {
+                    d.revoked_at = Some(now);
+                }
+                g.revoke_device_sessions(id, now);
+            }
+        }
         let d = Device {
             id: Uuid::new_v4(),
             user_id,
             name: name.to_string(),
             platform,
+            client_id,
             created_at: now,
             last_seen_at: now,
             revoked_at: None,
         };
-        self.lock().devices.insert(d.id, d.clone());
+        g.devices.insert(d.id, d.clone());
         Ok(d)
     }
 

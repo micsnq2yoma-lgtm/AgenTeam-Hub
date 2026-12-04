@@ -14,12 +14,14 @@
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | POST | `/v1/auth/sms/send` | `{phone}`，仅中国大陆手机号；验证码由阿里云号码认证服务生成并校验，Hub 不保存 |
-| POST | `/v1/auth/sms/verify` | `{phone, code, device}` → 登录，返回 token 与新设备 |
+| POST | `/v1/auth/sms/verify` | `{phone, code, device}` → 登录，返回 token 与新设备。`device.client_id`（可选）为客户端安装 id：同一 id 再次登录会先吊销该用户带同一 id 的旧设备 |
 | POST | `/v1/auth/email/send` | `{email}`，Hub 生成 6 位码，只存加盐哈希，10 分钟，最多 5 次尝试 |
 | POST | `/v1/auth/email/verify` | `{email, code, device}` → 登录 |
 | POST | `/v1/auth/refresh` | 轮换 refresh token；重复使用旧 token 会吊销该设备所有会话 |
 | POST | `/v1/auth/logout` | 注销当前设备 |
-| GET | `/v1/me` | 当前用户、登录方式、当前设备 id |
+| GET | `/v1/me` | 当前用户（含昵称、头像摘要）、登录方式、当前设备 id |
+| PATCH | `/v1/me` | `{display_name}`：1–32 字符；`null` 或空白清除 |
+| GET / PUT / DELETE | `/v1/me/avatar` | 头像：PUT 原始图片（webp / png / jpeg，≤ 256 KiB，校验魔数，不转码） |
 | GET | `/v1/devices` | 设备列表（含已吊销） |
 | DELETE | `/v1/devices/{id}` | 吊销设备及其所有会话 |
 
@@ -48,7 +50,7 @@ Skills 中心（成员需登录；`/v1/admin/*` 需管理员角色；`/v1/publis
 - **Token**：access 15 分钟、refresh 30 天，均为 256 位随机串，库里只存 SHA-256；邮箱验证码存 `HMAC(pepper, salt‖email‖code)`，比较用常量时间。
 - **日志**：手机号 / 邮箱只以脱敏形式出现（`+86 138****5678`、`a***@example.com`），从不记录验证码、token、请求体或请求头；有测试守护。
 - **Skill 包签名**：AgenTeam-Skills 的 CI 用只存在于 CI 密钥里的 Ed25519 私钥签名每个包，Hub 在发布时按 `[skills] trusted_keys` 校验，客户端安装前再用内置公钥校验一次。Hub 不持有私钥、不需要 GitHub 凭据，被攻破也只能扣住或回退 Skill，无法伪造或篡改。同一版本号不能换内容；内容与当前版本相同的发布不产生新版本。
-- **其他**：请求体上限 16 KiB（仅 CI 发布接口放宽到 16 MiB，Skill 包本身最大 10 MiB）；不发送 CORS 头（客户端走 Rust reqwest，不是浏览器）；限流计数在进程内存中（单实例部署，重启会清零）。
+- **其他**：请求体上限 16 KiB（头像上传 256 KiB，CI 发布接口 16 MiB，Skill 包本身最大 10 MiB）；不发送 CORS 头（客户端走 Rust reqwest，不是浏览器）；限流计数在进程内存中（单实例部署，重启会清零）。
 
 ## 开发
 

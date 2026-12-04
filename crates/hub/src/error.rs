@@ -21,6 +21,8 @@ pub enum ErrorCode {
     RefreshTokenReused,
     NotFound,
     JobNotFound,
+    InvalidProfile,
+    InvalidAvatar,
     PayloadTooLarge,
     RateLimited,
     TooManyAttempts,
@@ -43,6 +45,8 @@ impl ErrorCode {
             | InvalidEmail
             | InvalidDevice
             | InvalidCode
+            | InvalidProfile
+            | InvalidAvatar
             | InvalidBundle
             | InvalidSignature => StatusCode::BAD_REQUEST,
             NotInvited | Forbidden => StatusCode::FORBIDDEN,
@@ -71,6 +75,8 @@ impl ErrorCode {
             RefreshTokenReused => "refresh token was already used; this device has been signed out",
             NotFound => "not found",
             JobNotFound => "job not found",
+            InvalidProfile => "display name must be 1-32 characters without control characters",
+            InvalidAvatar => "avatar must be a WebP, PNG or JPEG image matching its content type",
             PayloadTooLarge => "request body too large",
             RateLimited => "too many requests; try again later",
             TooManyAttempts => "too many failed attempts; try again later",
