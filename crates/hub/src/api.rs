@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::identity::IdentityKind;
-use crate::store::{Device, Platform, User};
+use crate::store::{AvatarMeta, Device, Platform, Profile, User};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,6 +42,27 @@ pub struct DeviceInput {
     /// Kept as a string so an unknown value maps to `invalid_device`, not a
     /// generic deserialization error.
     pub platform: String,
+    /// Stable client installation id (uuid). Kept as a string so a malformed
+    /// value maps to `invalid_device`.
+    #[serde(default)]
+    pub client_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileUpdate {
+    /// The key is required (outer `None` = missing); inner `null` or a blank
+    /// string clears the name.
+    #[serde(default, deserialize_with = "present")]
+    pub display_name: Option<Option<String>>,
+}
+
+/// Distinguish a missing key (`None`) from an explicit `null` (`Some(None)`).
+fn present<'de, D>(d: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(d).map(Some)
 }
 
 #[derive(Debug, Deserialize)]
@@ -66,16 +87,36 @@ pub struct TokenPair {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AvatarView {
+    /// Lowercase hex SHA-256 of the stored bytes.
+    pub sha256: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl From<&AvatarMeta> for AvatarView {
+    fn from(a: &AvatarMeta) -> Self {
+        AvatarView {
+            sha256: hex::encode(&a.sha256),
+            updated_at: a.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserView {
     pub id: Uuid,
     pub created_at: DateTime<Utc>,
+    pub display_name: Option<String>,
+    pub avatar: Option<AvatarView>,
 }
 
-impl From<&User> for UserView {
-    fn from(u: &User) -> Self {
+impl UserView {
+    pub fn new(u: &User, profile: &Profile) -> Self {
         UserView {
             id: u.id,
             created_at: u.created_at,
+            display_name: profile.display_name.clone(),
+            avatar: profile.avatar.as_ref().map(AvatarView::from),
         }
     }
 }

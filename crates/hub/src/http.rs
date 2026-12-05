@@ -2,8 +2,8 @@
 //!
 //! * No CORS layer: Hub's clients are desktop apps calling from Rust, and without
 //!   CORS headers browsers refuse cross-origin reads of every response.
-//! * Bodies are limited to 16 KiB (16 MiB only for CI Skill publishing); oversize
-//!   requests get `payload_too_large`.
+//! * Bodies are limited to 16 KiB (256 KiB for avatar uploads, 16 MiB for CI Skill
+//!   publishing); oversize requests get `payload_too_large`.
 //! * Request tracing logs a standard method, registered route template, status and
 //!   latency — never raw URIs, dynamic path values, headers or bodies.
 
@@ -11,12 +11,13 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::rejection::JsonRejection;
+use axum::body::Bytes;
+use axum::extract::rejection::{BytesRejection, JsonRejection};
 use axum::extract::{
     ConnectInfo, DefaultBodyLimit, FromRequest, FromRequestParts, MatchedPath, Path, Request, State,
 };
 use axum::http::request::Parts;
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
@@ -26,11 +27,11 @@ use tower_http::trace::{DefaultOnResponse, TraceLayer};
 use uuid::Uuid;
 
 use crate::api::{
-    DeviceList, EmailSendRequest, EmailVerifyRequest, RefreshRequest, SmsSendRequest,
-    SmsVerifyRequest,
+    DeviceList, EmailSendRequest, EmailVerifyRequest, ProfileUpdate, RefreshRequest,
+    SmsSendRequest, SmsVerifyRequest,
 };
 use crate::error::{ApiError, ErrorCode};
-use crate::service::{AuthContext, AuthService};
+use crate::service::{AuthContext, AuthService, MAX_AVATAR_BYTES};
 use crate::skills::{
     InstalledReport, PolicyRequest, PublishRequest, SkillsService, YankRequest,
     MAX_PUBLISH_BODY_BYTES,
@@ -63,7 +64,14 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/auth/email/verify", post(email_verify))
         .route("/v1/auth/refresh", post(refresh))
         .route("/v1/auth/logout", post(logout))
-        .route("/v1/me", get(me))
+        .route("/v1/me", get(me).patch(update_profile))
+        .route(
+            "/v1/me/avatar",
+            get(get_avatar)
+                .put(set_avatar)
+                .delete(clear_avatar)
+                .layer(DefaultBodyLimit::max(MAX_AVATAR_BYTES)),
+        )
         .route("/v1/devices", get(list_devices))
         .route("/v1/devices/{id}", delete(revoke_device))
         .route("/v1/devices/current/skills", put(report_installed))
@@ -364,6 +372,55 @@ async fn logout(State(st): State<AppState>, Authed(ctx): Authed) -> Result<Statu
 
 async fn me(State(st): State<AppState>, Authed(ctx): Authed) -> Result<Response, ApiError> {
     Ok(Json(st.svc.me(&ctx).await?).into_response())
+}
+
+async fn update_profile(
+    State(st): State<AppState>,
+    Authed(ctx): Authed,
+    ApiJson(req): ApiJson<ProfileUpdate>,
+) -> Result<Response, ApiError> {
+    let Some(display_name) = req.display_name else {
+        return Err(ApiError::new(ErrorCode::InvalidRequest));
+    };
+    Ok(Json(st.svc.update_profile(&ctx, display_name.as_deref()).await?).into_response())
+}
+
+async fn get_avatar(State(st): State<AppState>, Authed(ctx): Authed) -> Result<Response, ApiError> {
+    let (mime, bytes) = st.svc.avatar(&ctx).await?;
+    let mut resp = bytes.into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(&mime).map_err(ApiError::internal)?,
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
+}
+
+async fn set_avatar(
+    State(st): State<AppState>,
+    Authed(ctx): Authed,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Response, ApiError> {
+    let body = body.map_err(|rej| {
+        if rej.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            ApiError::new(ErrorCode::PayloadTooLarge)
+        } else {
+            ApiError::new(ErrorCode::InvalidRequest)
+        }
+    })?;
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok());
+    Ok(Json(st.svc.set_avatar(&ctx, content_type, &body).await?).into_response())
+}
+
+async fn clear_avatar(
+    State(st): State<AppState>,
+    Authed(ctx): Authed,
+) -> Result<Response, ApiError> {
+    Ok(Json(st.svc.clear_avatar(&ctx).await?).into_response())
 }
 
 async fn list_devices(

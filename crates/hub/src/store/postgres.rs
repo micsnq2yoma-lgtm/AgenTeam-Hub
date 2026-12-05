@@ -10,8 +10,8 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use super::{
-    Device, EmailCode, IdentityRecord, Invite, LoginOutcome, NewTokens, Platform, RotateOutcome,
-    SessionRecord, Store, StoreResult, User,
+    AvatarMeta, Device, EmailCode, IdentityRecord, Invite, LoginOutcome, NewAvatar, NewTokens,
+    Platform, Profile, RotateOutcome, SessionRecord, Store, StoreResult, User,
 };
 use crate::identity::{Identifier, IdentityKind};
 use crate::skills::{
@@ -89,6 +89,7 @@ fn device_from(row: &PgRow) -> StoreResult<Device> {
         user_id: row.try_get("user_id")?,
         name: row.try_get("name")?,
         platform: Platform::parse(&p).unwrap_or(Platform::Other),
+        client_id: row.try_get("client_id")?,
         created_at: row.try_get("created_at")?,
         last_seen_at: row.try_get("last_seen_at")?,
         revoked_at: row.try_get("revoked_at")?,
@@ -123,7 +124,8 @@ fn email_code_from(row: &PgRow) -> StoreResult<EmailCode> {
 
 const SESSION_COLS: &str = "id, user_id, device_id, access_hash, access_expires_at, refresh_hash, \
      refresh_expires_at, created_at, rotated_at, revoked_at";
-const DEVICE_COLS: &str = "id, user_id, name, platform, created_at, last_seen_at, revoked_at";
+const DEVICE_COLS: &str =
+    "id, user_id, name, platform, client_id, created_at, last_seen_at, revoked_at";
 
 #[async_trait]
 impl Store for PgStore {
@@ -306,24 +308,126 @@ impl Store for PgStore {
         .transpose()
     }
 
+    async fn get_profile(&self, user_id: Uuid) -> StoreResult<Profile> {
+        let row = sqlx::query(
+            "SELECT u.display_name, a.sha256, a.updated_at
+             FROM users u LEFT JOIN user_avatars a ON a.user_id = u.id
+             WHERE u.id = $1",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("unknown user"))?;
+        let sha256: Option<Vec<u8>> = row.try_get("sha256")?;
+        let updated_at: Option<DateTime<Utc>> = row.try_get("updated_at")?;
+        Ok(Profile {
+            display_name: row.try_get("display_name")?,
+            avatar: sha256
+                .zip(updated_at)
+                .map(|(sha256, updated_at)| AvatarMeta { sha256, updated_at }),
+        })
+    }
+
+    async fn set_display_name(&self, user_id: Uuid, name: Option<&str>) -> StoreResult<()> {
+        let r = sqlx::query("UPDATE users SET display_name = $2 WHERE id = $1")
+            .bind(user_id)
+            .bind(name)
+            .execute(&self.pool)
+            .await?;
+        anyhow::ensure!(r.rows_affected() == 1, "unknown user");
+        Ok(())
+    }
+
+    async fn put_avatar(
+        &self,
+        user_id: Uuid,
+        avatar: &NewAvatar,
+        now: DateTime<Utc>,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "INSERT INTO user_avatars (user_id, mime, bytes, sha256, updated_at)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (user_id) DO UPDATE SET
+               mime = EXCLUDED.mime, bytes = EXCLUDED.bytes,
+               sha256 = EXCLUDED.sha256, updated_at = EXCLUDED.updated_at",
+        )
+        .bind(user_id)
+        .bind(avatar.mime)
+        .bind(&avatar.bytes)
+        .bind(&avatar.sha256)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn get_avatar(&self, user_id: Uuid) -> StoreResult<Option<(String, Vec<u8>)>> {
+        sqlx::query("SELECT mime, bytes FROM user_avatars WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .map(|r| Ok((r.try_get("mime")?, r.try_get("bytes")?)))
+            .transpose()
+    }
+
+    async fn delete_avatar(&self, user_id: Uuid) -> StoreResult<()> {
+        sqlx::query("DELETE FROM user_avatars WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     async fn create_device(
         &self,
         user_id: Uuid,
         name: &str,
         platform: Platform,
+        client_id: Option<Uuid>,
         now: DateTime<Utc>,
     ) -> StoreResult<Device> {
+        let mut tx = self.pool.begin().await?;
+        if let Some(client) = client_id {
+            // Serialize concurrent logins of the same user so two racing logins
+            // from one installation cannot both stay active.
+            sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+                .bind(user_id)
+                .execute(&mut *tx)
+                .await?;
+            let superseded: Vec<Uuid> = sqlx::query_scalar(
+                "UPDATE devices SET revoked_at = $3
+                 WHERE user_id = $1 AND client_id = $2 AND revoked_at IS NULL
+                 RETURNING id",
+            )
+            .bind(user_id)
+            .bind(client)
+            .bind(now)
+            .fetch_all(&mut *tx)
+            .await?;
+            if !superseded.is_empty() {
+                sqlx::query(
+                    "UPDATE sessions SET revoked_at = $2
+                     WHERE device_id = ANY($1) AND revoked_at IS NULL",
+                )
+                .bind(&superseded)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
         let row = sqlx::query(&format!(
-            "INSERT INTO devices (id, user_id, name, platform, created_at, last_seen_at)
-             VALUES ($1, $2, $3, $4, $5, $5) RETURNING {DEVICE_COLS}"
+            "INSERT INTO devices (id, user_id, name, platform, client_id, created_at, last_seen_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $6) RETURNING {DEVICE_COLS}"
         ))
         .bind(Uuid::new_v4())
         .bind(user_id)
         .bind(name)
         .bind(platform.as_str())
+        .bind(client_id)
         .bind(now)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
         device_from(&row)
     }
 

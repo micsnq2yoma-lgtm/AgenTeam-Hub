@@ -23,7 +23,16 @@ use crate::identity::Identifier;
 use crate::mail::MailSender;
 use crate::ratelimit::{Limit, RateLimiter};
 use crate::sms::{SmsCheck, SmsVerifier};
-use crate::store::{EmailCode, LoginOutcome, NewTokens, Platform, RotateOutcome, Store, User};
+use crate::store::{
+    EmailCode, LoginOutcome, NewAvatar, NewTokens, Platform, RotateOutcome, Store, User,
+};
+
+/// Largest avatar Hub stores (bytes). Mirrors `PUT /v1/me/avatar` in the protocol.
+pub const MAX_AVATAR_BYTES: usize = 256 * 1024;
+const MAX_DISPLAY_NAME_CHARS: usize = 32;
+
+/// Validated device registration input.
+type DeviceSpec = (String, Platform, Option<Uuid>);
 
 /// Tunables. Defaults follow the account plan (§10.2) and the Hub slice spec.
 #[derive(Debug, Clone, Deserialize)]
@@ -286,14 +295,19 @@ impl AuthService {
         tracing::info!(identifier = %id, "verify failed: wrong code");
     }
 
-    fn validate_device(input: &DeviceInput) -> Result<(String, Platform), ApiError> {
+    fn validate_device(input: &DeviceInput) -> Result<DeviceSpec, ApiError> {
+        let invalid = || ApiError::new(ErrorCode::InvalidDevice);
         let name = input.name.trim();
         let platform = Platform::parse(&input.platform);
         let name_ok =
             !name.is_empty() && name.chars().count() <= 64 && !name.chars().any(char::is_control);
+        let client_id = match input.client_id.as_deref() {
+            None => None,
+            Some(raw) => Some(Uuid::parse_str(raw).map_err(|_| invalid())?),
+        };
         match (name_ok, platform) {
-            (true, Some(p)) => Ok((name.to_string(), p)),
-            _ => Err(ApiError::new(ErrorCode::InvalidDevice)),
+            (true, Some(p)) => Ok((name.to_string(), p, client_id)),
+            _ => Err(invalid()),
         }
     }
 
@@ -378,7 +392,7 @@ impl AuthService {
     async fn complete_login(
         &self,
         id: &Identifier,
-        (name, platform): (String, Platform),
+        (name, platform, client_id): DeviceSpec,
         now: DateTime<Utc>,
     ) -> Result<SessionGrant, ApiError> {
         let (user, new_account): (User, bool) = match self.store.login_identity(id, now).await? {
@@ -394,16 +408,17 @@ impl AuthService {
         };
         let device = self
             .store
-            .create_device(user.id, &name, platform, now)
+            .create_device(user.id, &name, platform, client_id, now)
             .await?;
         let (tokens, pair) = self.mint_tokens(now);
         self.store
             .insert_session(user.id, device.id, tokens)
             .await?;
         tracing::info!(identifier = %id, user_id = %user.id, device_id = %device.id, "login succeeded");
+        let profile = self.store.get_profile(user.id).await?;
         Ok(SessionGrant {
             tokens: pair,
-            user: UserView::from(&user),
+            user: UserView::new(&user, &profile),
             device: DeviceView::from_device(&device, device.id),
             new_account,
         })
@@ -513,11 +528,96 @@ impl AuthService {
                 verified: r.verified,
             })
             .collect();
+        let profile = self.store.get_profile(ctx.user_id).await?;
         Ok(Me {
-            user: UserView::from(&user),
+            user: UserView::new(&user, &profile),
             identities,
             device_id: ctx.device_id,
         })
+    }
+
+    // --------------------------------------------------------------- profile
+
+    /// Trim; blank clears. Otherwise 1–32 characters, no control characters.
+    fn normalize_display_name(raw: Option<&str>) -> Result<Option<String>, ApiError> {
+        let Some(name) = raw.map(str::trim).filter(|n| !n.is_empty()) else {
+            return Ok(None);
+        };
+        if name.chars().count() > MAX_DISPLAY_NAME_CHARS || name.chars().any(char::is_control) {
+            return Err(ApiError::new(ErrorCode::InvalidProfile));
+        }
+        Ok(Some(name.to_string()))
+    }
+
+    pub async fn update_profile(
+        &self,
+        ctx: &AuthContext,
+        display_name: Option<&str>,
+    ) -> Result<Me, ApiError> {
+        let name = Self::normalize_display_name(display_name)?;
+        self.store
+            .set_display_name(ctx.user_id, name.as_deref())
+            .await?;
+        tracing::info!(user_id = %ctx.user_id, "profile updated");
+        self.me(ctx).await
+    }
+
+    /// Accept only the three supported types, and only when the bytes match the
+    /// declared type. Hub never decodes or transcodes the image.
+    fn validate_avatar(content_type: Option<&str>, bytes: &[u8]) -> Result<NewAvatar, ApiError> {
+        use sha2::{Digest, Sha256};
+        if bytes.len() > MAX_AVATAR_BYTES {
+            return Err(ApiError::new(ErrorCode::PayloadTooLarge));
+        }
+        let declared = content_type
+            .and_then(|v| v.split(';').next())
+            .map(|v| v.trim().to_ascii_lowercase());
+        let mime: &'static str = match declared.as_deref() {
+            Some("image/webp")
+                if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" =>
+            {
+                "image/webp"
+            }
+            Some("image/png")
+                if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) =>
+            {
+                "image/png"
+            }
+            Some("image/jpeg") if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) => "image/jpeg",
+            _ => return Err(ApiError::new(ErrorCode::InvalidAvatar)),
+        };
+        Ok(NewAvatar {
+            mime,
+            bytes: bytes.to_vec(),
+            sha256: Sha256::digest(bytes).to_vec(),
+        })
+    }
+
+    pub async fn set_avatar(
+        &self,
+        ctx: &AuthContext,
+        content_type: Option<&str>,
+        bytes: &[u8],
+    ) -> Result<Me, ApiError> {
+        let avatar = Self::validate_avatar(content_type, bytes)?;
+        self.store
+            .put_avatar(ctx.user_id, &avatar, self.clock.now())
+            .await?;
+        tracing::info!(user_id = %ctx.user_id, bytes = avatar.bytes.len(), "avatar updated");
+        self.me(ctx).await
+    }
+
+    pub async fn avatar(&self, ctx: &AuthContext) -> Result<(String, Vec<u8>), ApiError> {
+        self.store
+            .get_avatar(ctx.user_id)
+            .await?
+            .ok_or_else(|| ApiError::new(ErrorCode::NotFound))
+    }
+
+    pub async fn clear_avatar(&self, ctx: &AuthContext) -> Result<Me, ApiError> {
+        self.store.delete_avatar(ctx.user_id).await?;
+        tracing::info!(user_id = %ctx.user_id, "avatar removed");
+        self.me(ctx).await
     }
 
     pub async fn devices(&self, ctx: &AuthContext) -> Result<Vec<DeviceView>, ApiError> {
