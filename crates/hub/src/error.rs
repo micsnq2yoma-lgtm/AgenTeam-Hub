@@ -1,5 +1,5 @@
 //! Structured API errors matching `ErrorCode` in AgenTeam-Protocol
-//! `hub-api/auth.openapi.yaml` and `hub-api/skills.openapi.yaml`.
+//! `hub-api/{auth,skills,speech}.openapi.yaml`.
 
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -14,12 +14,18 @@ pub enum ErrorCode {
     InvalidPhone,
     UnsupportedPhoneRegion,
     InvalidEmail,
+    UnsupportedEmailDomain,
     InvalidDevice,
     InvalidCode,
+    ChallengeRequired,
+    InvalidChallenge,
+    UpgradeRequired,
     NotInvited,
+    AccountDisabled,
     InvalidToken,
     RefreshTokenReused,
     NotFound,
+    SkillNotFound,
     JobNotFound,
     InvalidProfile,
     InvalidAvatar,
@@ -29,6 +35,10 @@ pub enum ErrorCode {
     UpstreamUnavailable,
     Internal,
     Forbidden,
+    InvalidTeamCode,
+    AlreadyTeamMember,
+    SoleTeamOwner,
+    SpeechNotEnabled,
     VersionYanked,
     InvalidBundle,
     InvalidSignature,
@@ -43,17 +53,23 @@ impl ErrorCode {
             | InvalidPhone
             | UnsupportedPhoneRegion
             | InvalidEmail
+            | UnsupportedEmailDomain
             | InvalidDevice
             | InvalidCode
+            | ChallengeRequired
+            | InvalidChallenge
             | InvalidProfile
             | InvalidAvatar
             | InvalidBundle
             | InvalidSignature => StatusCode::BAD_REQUEST,
-            NotInvited | Forbidden => StatusCode::FORBIDDEN,
+            UpgradeRequired => StatusCode::UPGRADE_REQUIRED,
+            NotInvited | AccountDisabled | Forbidden | InvalidTeamCode | SpeechNotEnabled => {
+                StatusCode::FORBIDDEN
+            }
             VersionYanked => StatusCode::GONE,
-            VersionExists => StatusCode::CONFLICT,
+            VersionExists | AlreadyTeamMember | SoleTeamOwner => StatusCode::CONFLICT,
             InvalidToken | RefreshTokenReused => StatusCode::UNAUTHORIZED,
-            JobNotFound | NotFound => StatusCode::NOT_FOUND,
+            JobNotFound | SkillNotFound | NotFound => StatusCode::NOT_FOUND,
             PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             RateLimited | TooManyAttempts => StatusCode::TOO_MANY_REQUESTS,
             UpstreamUnavailable => StatusCode::BAD_GATEWAY,
@@ -68,12 +84,18 @@ impl ErrorCode {
             InvalidPhone => "not a valid mobile number",
             UnsupportedPhoneRegion => "only mainland China (+86) mobile numbers are supported",
             InvalidEmail => "not a valid email address",
+            UnsupportedEmailDomain => "this email domain is not supported",
             InvalidDevice => "invalid device name or platform",
             InvalidCode => "the code is wrong or has expired",
+            ChallengeRequired => "an auth challenge is required before sending a code",
+            InvalidChallenge => "the auth challenge is invalid, expired, or already used",
+            UpgradeRequired => "请更新至最新版 AgenTeam 后注册",
             NotInvited => "this phone number or email has not been invited",
+            AccountDisabled => "this account has been disabled",
             InvalidToken => "token is invalid, expired or revoked",
             RefreshTokenReused => "refresh token was already used; this device has been signed out",
             NotFound => "not found",
+            SkillNotFound => "skill not found",
             JobNotFound => "job not found",
             InvalidProfile => "display name must be 1-32 characters without control characters",
             InvalidAvatar => "avatar must be a WebP, PNG or JPEG image matching its content type",
@@ -82,7 +104,11 @@ impl ErrorCode {
             TooManyAttempts => "too many failed attempts; try again later",
             UpstreamUnavailable => "message provider unavailable; try again later",
             Internal => "internal error",
-            Forbidden => "this action requires the admin role",
+            Forbidden => "this action is forbidden",
+            InvalidTeamCode => "team code is invalid, expired, or revoked",
+            AlreadyTeamMember => "already a member of this team",
+            SoleTeamOwner => "transfer or disband owned teams with other members first",
+            SpeechNotEnabled => "cloud transcription is not enabled for this account",
             VersionYanked => "this version has been withdrawn",
             InvalidBundle => "bundle is not valid base64, too large, or does not match sha256",
             InvalidSignature => "unknown signing key or the signature does not verify",

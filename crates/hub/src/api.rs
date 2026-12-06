@@ -4,19 +4,105 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::challenge::{ChallengeKind, ChallengePurpose};
 use crate::identity::IdentityKind;
 use crate::store::{AvatarMeta, Device, Platform, Profile, User};
+use crate::teams::TeamMembershipSummary;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChallengeRequest {
+    pub purpose: ChallengePurpose,
+    pub kind: ChallengeKind,
+    /// Lowercase hex SHA-256 of the normalized identifier.
+    pub target_sha256: String,
+    #[serde(default)]
+    pub device_pubkey: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChallengeResponse {
+    pub challenge_id: Uuid,
+    pub difficulty: u8,
+    pub expires_in_seconds: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ChallengeProof {
+    pub challenge_id: Uuid,
+    pub counter: u64,
+    pub device_pubkey: String,
+    pub device_sig: String,
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SmsSendRequest {
     pub phone: String,
+    #[serde(default)]
+    pub challenge_id: Option<Uuid>,
+    #[serde(default)]
+    pub counter: Option<u64>,
+    #[serde(default)]
+    pub device_pubkey: Option<String>,
+    #[serde(default)]
+    pub device_sig: Option<String>,
+}
+
+impl SmsSendRequest {
+    pub fn challenge_proof(&self) -> Result<Option<ChallengeProof>, ()> {
+        extract_proof(
+            self.challenge_id,
+            self.counter,
+            self.device_pubkey.as_deref(),
+            self.device_sig.as_deref(),
+        )
+    }
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EmailSendRequest {
     pub email: String,
+    #[serde(default)]
+    pub challenge_id: Option<Uuid>,
+    #[serde(default)]
+    pub counter: Option<u64>,
+    #[serde(default)]
+    pub device_pubkey: Option<String>,
+    #[serde(default)]
+    pub device_sig: Option<String>,
+}
+
+impl EmailSendRequest {
+    pub fn challenge_proof(&self) -> Result<Option<ChallengeProof>, ()> {
+        extract_proof(
+            self.challenge_id,
+            self.counter,
+            self.device_pubkey.as_deref(),
+            self.device_sig.as_deref(),
+        )
+    }
+}
+
+fn extract_proof(
+    challenge_id: Option<Uuid>,
+    counter: Option<u64>,
+    device_pubkey: Option<&str>,
+    device_sig: Option<&str>,
+) -> Result<Option<ChallengeProof>, ()> {
+    match (challenge_id, counter, device_pubkey, device_sig) {
+        (None, None, None, None) => Ok(None),
+        (Some(challenge_id), Some(counter), Some(device_pubkey), Some(device_sig)) => {
+            Ok(Some(ChallengeProof {
+                challenge_id,
+                counter,
+                device_pubkey: device_pubkey.to_string(),
+                device_sig: device_sig.to_string(),
+            }))
+        }
+        _ => Err(()),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -46,6 +132,24 @@ pub struct DeviceInput {
     /// value maps to `invalid_device`.
     #[serde(default)]
     pub client_id: Option<String>,
+    /// Optional base64-encoded 32-byte Ed25519 public key for Device PoP.
+    #[serde(default)]
+    pub device_pubkey: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteCodeRequest {
+    #[serde(default)]
+    pub channel: Option<IdentityKind>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteAccountRequest {
+    pub code: String,
+    #[serde(default)]
+    pub channel: Option<IdentityKind>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -162,11 +266,20 @@ pub struct IdentityView {
     pub verified: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SpeechQuotaView {
+    pub enabled: bool,
+    pub daily_minutes: i64,
+    pub monthly_minutes: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Me {
     pub user: UserView,
     pub identities: Vec<IdentityView>,
     pub device_id: Uuid,
+    pub teams: Vec<TeamMembershipSummary>,
+    pub speech_quota: SpeechQuotaView,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

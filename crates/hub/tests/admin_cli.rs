@@ -85,11 +85,21 @@ async fn run_any(store: &MemoryStore, args: &[&str]) -> anyhow::Result<String> {
     let now = chrono::Utc::now();
     match &cli.command {
         Command::Invite { action } => run_invite(action, store, now, &mut out).await?,
-        Command::User { action } => hub::admin::run_user(action, store, &mut out).await?,
+        Command::User { action } => hub::admin::run_user(action, store, now, &mut out).await?,
         Command::PublisherToken { action } => {
             hub::admin::run_publisher_token(action, store, now, &mut out).await?
         }
         Command::Skill { action } => hub::admin::run_skill(action, store, now, &mut out).await?,
+        Command::Team { action } => {
+            hub::admin::run_team(
+                action,
+                store,
+                b"test-pepper-test-pepper-test-pepper!",
+                now,
+                &mut out,
+            )
+            .await?
+        }
         Command::Migrate => {}
     }
     Ok(String::from_utf8(out)?)
@@ -168,7 +178,7 @@ async fn publisher_token_is_shown_once_and_stored_as_digest() {
 
 #[tokio::test]
 async fn skill_policy_and_yank_commands() {
-    use hub::skills::{NewVersion, SkillStore, VersionRecord};
+    use hub::skills::{NewVersion, SkillStore, VersionRecord, Visibility};
     let store = MemoryStore::new();
     let now = chrono::Utc::now();
     store
@@ -176,6 +186,8 @@ async fn skill_policy_and_yank_commands() {
             NewVersion {
                 name: "invoice".into(),
                 description: "d".into(),
+                visibility: Visibility::Team,
+                team_id: Some(hub::teams::FOUNDERS_TEAM_ID),
                 version: VersionRecord {
                     version: "1".into(),
                     sha256: hub::skills::sha256_hex(b"x"),
@@ -226,4 +238,71 @@ async fn skill_policy_and_yank_commands() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn team_cli_lifecycle_and_user_disable() {
+    let store = MemoryStore::new();
+    let out = run_any(
+        &store,
+        &[
+            "team",
+            "create",
+            "acme",
+            "--name",
+            "Acme Corp",
+            "--speech-daily-minutes",
+            "30",
+            "--speech-monthly-minutes",
+            "300",
+        ],
+    )
+    .await
+    .unwrap();
+    assert!(out.contains("created team acme"), "{out}");
+
+    let list = run_any(&store, &["team", "list"]).await.unwrap();
+    assert!(list.contains("founders") && list.contains("acme"), "{list}");
+
+    let created = run_any(
+        &store,
+        &["team", "code-create", "acme", "--max-uses", "5", "--note", "onboarding"],
+    )
+    .await
+    .unwrap();
+    let code_line = created.lines().nth(1).unwrap().trim();
+    assert_eq!(code_line.len(), 14, "{created}");
+
+    let rotated = run_any(&store, &["team", "code-rotate", "acme"])
+        .await
+        .unwrap();
+    assert!(rotated.contains("rotated 1 old code(s)"), "{rotated}");
+
+    let id = Identifier::email("alice@example.com").unwrap();
+    let hub::store::LoginOutcome::Created(user) = store
+        .login_identity_with_mode(&id, hub::store::RegistrationMode::Open, None, chrono::Utc::now())
+        .await
+        .unwrap()
+    else {
+        panic!("expected user");
+    };
+    run_any(
+        &store,
+        &["team", "member-add", "acme", "alice@example.com", "--role", "admin"],
+    )
+    .await
+    .unwrap();
+    let members = run_any(&store, &["team", "member-list", "acme"])
+        .await
+        .unwrap();
+    assert!(members.contains(&user.id.to_string()) && members.contains("admin"), "{members}");
+
+    run_any(&store, &["user", "disable", "alice@example.com"])
+        .await
+        .unwrap();
+    assert!(store.get_user(user.id).await.unwrap().unwrap().disabled_at.is_some());
+    run_any(&store, &["user", "enable", "alice@example.com"])
+        .await
+        .unwrap();
+    assert!(store.get_user(user.id).await.unwrap().unwrap().disabled_at.is_none());
 }

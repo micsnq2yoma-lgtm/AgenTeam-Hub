@@ -14,19 +14,28 @@ url_env = "HUB_DATABASE_URL"
 max_connections = 10
 
 [auth]
+# Registration gate: "invite_only" (safe default) | "email_only" | "open".
+# Can be overridden at runtime via HUB_REGISTRATION_MODE without editing this file.
+registration_mode = "invite_only"
+# How /v1/auth/{sms,email}/send handles requests without PoW+PoP challenge:
+# "existing_or_invited" (default transition) | "deny" (strict).
+legacy_unchallenged_send_policy = "existing_or_invited"
 access_ttl_seconds = 900            # 15 min
 refresh_ttl_seconds = 2592000       # 30 days
 email_code_ttl_seconds = 600        # 10 min
 email_code_max_attempts = 5
 send_cooldown_seconds = 60          # same phone/email
-send_daily_cap = 10                 # same phone/email per 24 h
+send_daily_cap = 10                 # same email per 24 h
+sms_send_daily_cap = 5              # same phone per 24 h
+sms_virtual_carrier_daily_cap = 3   # 165/170/171 virtual numbers per 24 h
 ip_send_hourly_cap = 30
 ip_verify_hourly_cap = 60
 verify_fail_limit = 5               # failed verifies per identifier ...
 verify_fail_window_seconds = 900    # ... per 15 min, then locked
-sms_global_daily_cap = 300          # cost circuit breaker for the whole server
-sms_require_eligible_before_send = true     # no SMS to numbers neither registered nor invited
-email_require_eligible_before_send = true   # same for email: protects sender-domain reputation
+sms_global_soft_cap = 300           # alert watermark: elevates PoW & throttles strangers while preserving known devices
+sms_global_daily_cap = 1000         # hard cost circuit breaker for the whole server
+sms_require_eligible_before_send = true     # applies in invite_only mode
+email_require_eligible_before_send = true   # applies in invite_only mode
 
 [sms]
 # Aliyun 号码认证服务 (PNVS) → 短信认证. "disabled" makes SMS endpoints return 502.
@@ -64,8 +73,13 @@ subject = "AgenTeam 登录验证码"
 
 
 [speech]
+# Per-user override ceiling (0 = defer to team speech quotas; public accounts default to 0).
 daily_minutes = 0
 monthly_minutes = 0
+# Server-wide hard circuit breakers across all accounts.
+global_daily_minutes = 600
+global_monthly_minutes = 12000
+per_user_max_active_jobs = 2
 # Enable only after choosing a region, limits and a provider result origin.
 # [speech.provider]
 # api_origin = "https://provider-api.example.com"

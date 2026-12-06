@@ -17,7 +17,7 @@ pub struct Reservation {
     pub estimated_ms: i64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Limits {
     pub daily_ms: i64,
     pub monthly_ms: i64,
@@ -29,6 +29,10 @@ pub enum Admission {
     Existing(Uuid),
     Conflict,
     Exceeded,
+    /// Global daily/monthly circuit breaker exceeded.
+    GlobalExceeded,
+    /// User already has the maximum number of concurrent active jobs.
+    TooManyActiveJobs,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +68,19 @@ pub trait QuotaStore: Send + Sync {
         request: &Reservation,
         limits: Limits,
         payload: Option<&[u8]>,
+    ) -> StoreResult<Admission> {
+        self.admit_job_guarded(request, limits, None, None, payload)
+            .await
+    }
+    /// Atomically admit a job while enforcing per-user limits, optional global
+    /// circuit-breaker limits, and optional per-user max active jobs cap.
+    async fn admit_job_guarded(
+        &self,
+        request: &Reservation,
+        limits: Limits,
+        global_limits: Option<Limits>,
+        max_active_jobs: Option<u32>,
+        payload: Option<&[u8]>,
     ) -> StoreResult<Admission>;
     async fn has_upload_intent(&self, user: Uuid, key: Uuid) -> StoreResult<bool>;
     async fn job_checkpoint(&self, user: Uuid, job: Uuid) -> StoreResult<Option<Checkpoint>>;
@@ -87,6 +104,8 @@ pub trait QuotaStore: Send + Sync {
     async fn quota_event(&self, user: Uuid, job: Uuid, event: QuotaEvent) -> StoreResult<()>;
     async fn admission_usage(&self, user: Uuid, day: NaiveDate) -> StoreResult<Usage>;
     async fn confirmed_usage(&self, user: Uuid, day: NaiveDate) -> StoreResult<Usage>;
+    async fn global_admission_usage(&self, day: NaiveDate) -> StoreResult<Usage>;
+    async fn active_job_count(&self, user: Uuid) -> StoreResult<u32>;
 }
 
 pub(super) fn month(day: NaiveDate) -> NaiveDate {
@@ -94,6 +113,10 @@ pub(super) fn month(day: NaiveDate) -> NaiveDate {
 }
 
 impl Limits {
+    pub fn is_zero(self) -> bool {
+        self.daily_ms <= 0 || self.monthly_ms <= 0
+    }
+
     pub(super) fn permits(self, usage: Usage, estimate: i64) -> StoreResult<bool> {
         anyhow::ensure!(
             estimate > 0 && self.daily_ms >= 0 && self.monthly_ms >= 0,

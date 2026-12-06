@@ -13,6 +13,7 @@ use serde::Deserialize;
 
 use crate::mail::SmtpTls;
 use crate::service::AuthPolicy;
+use crate::store::RegistrationMode;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -49,14 +50,35 @@ impl Default for Config {
 }
 
 /// Speech admission budgets in minutes. Operators explicitly enable spending.
-#[derive(Debug, Default, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SpeechConfig {
+    /// Optional per-user ceiling in minutes (0 = defer entirely to team/override quotas).
     pub daily_minutes: u32,
     pub monthly_minutes: u32,
+    /// Hard global circuit-breaker budgets across all users (minutes).
+    pub global_daily_minutes: u32,
+    pub global_monthly_minutes: u32,
+    /// Maximum concurrent active (queued/running) speech jobs per user.
+    pub per_user_max_active_jobs: u32,
     pub provider: Option<SpeechProviderConfig>,
     pub media: crate::speech::media::MediaConfig,
 }
+
+impl Default for SpeechConfig {
+    fn default() -> Self {
+        SpeechConfig {
+            daily_minutes: 0,
+            monthly_minutes: 0,
+            global_daily_minutes: 600,
+            global_monthly_minutes: 12_000,
+            per_user_max_active_jobs: 2,
+            provider: None,
+            media: crate::speech::media::MediaConfig::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpeechProviderConfig {
@@ -72,6 +94,17 @@ impl SpeechConfig {
         crate::store::quota::Limits {
             daily_ms: i64::from(self.daily_minutes) * 60_000,
             monthly_ms: i64::from(self.monthly_minutes) * 60_000,
+        }
+    }
+
+    pub fn global_limits(&self) -> Option<crate::store::quota::Limits> {
+        if self.global_daily_minutes == 0 || self.global_monthly_minutes == 0 {
+            None
+        } else {
+            Some(crate::store::quota::Limits {
+                daily_ms: i64::from(self.global_daily_minutes) * 60_000,
+                monthly_ms: i64::from(self.global_monthly_minutes) * 60_000,
+            })
         }
     }
 }
@@ -180,7 +213,7 @@ impl Default for MailConfig {
 }
 
 impl Config {
-    /// Load from `HUB_CONFIG` (if set) and apply `HUB_LISTEN` override.
+    /// Load from `HUB_CONFIG` (if set) and apply `HUB_LISTEN` / `HUB_REGISTRATION_MODE` overrides.
     pub fn load() -> anyhow::Result<Self> {
         let mut cfg = match std::env::var_os("HUB_CONFIG") {
             Some(p) => Self::from_file(Path::new(&p))?,
@@ -188,6 +221,10 @@ impl Config {
         };
         if let Ok(listen) = std::env::var("HUB_LISTEN") {
             cfg.listen = listen.parse().context("HUB_LISTEN")?;
+        }
+        if let Ok(mode) = std::env::var("HUB_REGISTRATION_MODE") {
+            cfg.auth.registration_mode = RegistrationMode::parse(&mode)
+                .ok_or_else(|| anyhow::anyhow!("HUB_REGISTRATION_MODE must be invite_only, email_only, or open"))?;
         }
         cfg.validate()?;
         Ok(cfg)
@@ -216,6 +253,11 @@ impl Config {
             || a.verify_fail_limit == 0
             || a.verify_fail_window_seconds <= 0
             || a.sms_global_daily_cap == 0
+            || a.challenge_ttl_seconds <= 0
+            || a.pow_base_difficulty == 0
+            || a.pow_elevated_difficulty < a.pow_base_difficulty
+            || a.pow_max_difficulty < a.pow_elevated_difficulty
+            || a.pow_max_difficulty > 28
         {
             bail!("[auth] values must be positive and refresh_ttl > access_ttl");
         }
@@ -256,11 +298,17 @@ mod tests {
         cfg.validate().unwrap();
         assert_eq!(cfg.sms.provider, SmsProvider::Aliyun);
         assert_eq!(cfg.auth.send_cooldown_seconds, 60);
+        assert_eq!(cfg.auth.registration_mode, RegistrationMode::InviteOnly);
     }
 
     #[test]
     fn defaults_validate_and_unknown_keys_fail() {
-        Config::default().validate().unwrap();
+        let def = Config::default();
+        def.validate().unwrap();
+        assert_eq!(def.auth.registration_mode, RegistrationMode::InviteOnly);
+        assert_eq!(def.speech.global_daily_minutes, 600);
+        assert_eq!(def.speech.global_monthly_minutes, 12_000);
+        assert_eq!(def.speech.per_user_max_active_jobs, 2);
         assert!(Config::from_toml("listen = \"127.0.0.1:1\"\nbogus = 1").is_err());
         assert!(Config::from_toml("[sms]\naccess_key_secret = \"x\"").is_err());
     }

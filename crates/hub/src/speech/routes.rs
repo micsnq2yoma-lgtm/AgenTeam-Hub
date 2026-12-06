@@ -6,7 +6,7 @@ use super::{
 use crate::{
     error::{ApiError, ErrorCode},
     http::{AppState, Authed},
-    store::quota::{Admission, QuotaEvent, Reservation},
+    store::quota::{Admission, Limits, QuotaEvent, Reservation},
 };
 use axum::{
     body::Body,
@@ -77,6 +77,31 @@ fn media_error(e: MediaError) -> Response {
         ),
     }
 }
+
+/// Resolve a user's effective per-user speech limits: team/override quota
+/// capped by the server-level per-user ceiling if non-zero. Public accounts
+/// without any team speech quota resolve to `(0, 0)` (not enabled).
+pub(crate) async fn effective_user_limits(
+    st: &AppState,
+    user_id: Uuid,
+) -> Result<Limits, ApiError> {
+    let team = st.svc.store().effective_speech_limits(user_id).await?;
+    if team.is_zero() {
+        return Ok(Limits {
+            daily_ms: 0,
+            monthly_ms: 0,
+        });
+    }
+    if st.speech_limits.is_zero() {
+        Ok(team)
+    } else {
+        Ok(Limits {
+            daily_ms: team.daily_ms.min(st.speech_limits.daily_ms),
+            monthly_ms: team.monthly_ms.min(st.speech_limits.monthly_ms),
+        })
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Params {
@@ -84,6 +109,7 @@ pub(crate) struct Params {
     diarization: Option<bool>,
     speaker_count_hint: Option<u8>,
 }
+
 pub(crate) async fn upload(
     State(st): State<AppState>,
     Authed(ctx): Authed,
@@ -91,6 +117,13 @@ pub(crate) async fn upload(
     params: Result<Query<Params>, axum::extract::rejection::QueryRejection>,
     body: Body,
 ) -> Response {
+    let user_limits = match effective_user_limits(&st, ctx.user_id).await {
+        Ok(l) => l,
+        Err(e) => return e.into_response(),
+    };
+    if user_limits.is_zero() {
+        return ApiError::new(ErrorCode::SpeechNotEnabled).into_response();
+    }
     let Some(owner) = st.speech else {
         return busy();
     };
@@ -131,20 +164,30 @@ pub(crate) async fn upload(
         return media_error(MediaError::InputLimit);
     }
     let now = owner.clock.now();
-    let usage = match owner
-        .store
-        .admission_usage(ctx.user_id, now.date_naive())
-        .await
-    {
+    let day = now.date_naive();
+    let usage = match owner.store.admission_usage(ctx.user_id, day).await {
         Ok(u) => u,
         Err(_) => return internal(),
     };
-    let monthly_full = usage.monthly_ms >= st.speech_limits.monthly_ms;
-    if monthly_full || usage.daily_ms >= st.speech_limits.daily_ms {
-        // Existing intents still need the exact input fingerprint to return the
-        // original job or a conflict, even at a full window.
+    let monthly_full = usage.monthly_ms >= user_limits.monthly_ms;
+    let global_full = match st.speech_global_limits {
+        Some(gl) => match owner.store.global_admission_usage(day).await {
+            Ok(gu) => {
+                if gu.monthly_ms >= gl.monthly_ms {
+                    Some(true)
+                } else if gu.daily_ms >= gl.daily_ms {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            Err(_) => return internal(),
+        },
+        None => None,
+    };
+    if monthly_full || usage.daily_ms >= user_limits.daily_ms || global_full.is_some() {
         match owner.store.has_upload_intent(ctx.user_id, key).await {
-            Ok(false) => return quota_exceeded(now, monthly_full),
+            Ok(false) => return quota_exceeded(now, monthly_full || global_full == Some(true)),
             Ok(true) => {}
             Err(_) => return internal(),
         }
@@ -216,7 +259,13 @@ pub(crate) async fn upload(
     };
     let id = match owner
         .store
-        .admit_job(&request, st.speech_limits, Some(&payload))
+        .admit_job_guarded(
+            &request,
+            user_limits,
+            st.speech_global_limits,
+            st.speech_max_active_jobs,
+            Some(&payload),
+        )
         .await
     {
         Ok(Admission::Created(id)) => {
@@ -232,6 +281,9 @@ pub(crate) async fn upload(
                 None,
             )
         }
+        Ok(Admission::TooManyActiveJobs) => {
+            return ApiError::retry_after(ErrorCode::RateLimited, 10).into_response();
+        }
         Ok(Admission::Exceeded) => {
             let day = now.date_naive();
             let used = match owner.store.admission_usage(ctx.user_id, day).await {
@@ -240,8 +292,19 @@ pub(crate) async fn upload(
             };
             return quota_exceeded(
                 now,
-                used.monthly_ms.saturating_add(estimated_ms) > st.speech_limits.monthly_ms,
+                used.monthly_ms.saturating_add(estimated_ms) > user_limits.monthly_ms,
             );
+        }
+        Ok(Admission::GlobalExceeded) => {
+            let day = now.date_naive();
+            let monthly = match (
+                st.speech_global_limits,
+                owner.store.global_admission_usage(day).await,
+            ) {
+                (Some(gl), Ok(gu)) => gu.monthly_ms.saturating_add(estimated_ms) > gl.monthly_ms,
+                _ => false,
+            };
+            return quota_exceeded(now, monthly);
         }
         Err(_) => return internal(),
     };
@@ -256,6 +319,7 @@ pub(crate) async fn blob(State(st): State<AppState>, Path(token): Path<String>) 
     }
     ApiError::new(ErrorCode::JobNotFound).into_response()
 }
+
 pub(crate) async fn delete_job(
     State(st): State<AppState>,
     Authed(ctx): Authed,

@@ -1,5 +1,4 @@
-//! `hub-admin`: invites, roles, publisher tokens and Skill policy (no web admin UI
-//! in this slice).
+//! `hub-admin`: invites, roles, teams, publisher tokens and Skill policy.
 //!
 //! Output goes to the operator's terminal, not to logs, so identifiers are printed
 //! in full there; the operator needs to see exactly what is on the list.
@@ -7,12 +6,16 @@
 use std::io::Write;
 
 use anyhow::Context as _;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use clap::{Parser, Subcommand};
 
 use crate::identity::Identifier;
 use crate::skills::{Policy, Role, SkillStore, PUBLISHER_TOKEN_PREFIX};
 use crate::store::Store;
+use crate::teams::{
+    generate_team_code, hash_team_code, normalize_team_code, team_code_prefix, valid_team_name,
+    valid_team_slug, TeamRole,
+};
 
 #[derive(Debug, Parser)]
 #[command(name = "hub-admin", about = "AgenTeam Hub administration")]
@@ -28,7 +31,7 @@ pub enum Command {
         #[command(subcommand)]
         action: InviteAction,
     },
-    /// Set an account's role (admins manage Skill policy and yanks).
+    /// Manage user roles and account status.
     User {
         #[command(subcommand)]
         action: UserAction,
@@ -43,6 +46,11 @@ pub enum Command {
         #[command(subcommand)]
         action: SkillAction,
     },
+    /// Manage multi-tenant teams, team join codes and memberships.
+    Team {
+        #[command(subcommand)]
+        action: TeamAction,
+    },
     /// Apply database migrations and exit.
     Migrate,
 }
@@ -56,6 +64,10 @@ pub enum UserAction {
         /// `member` or `admin`.
         role: String,
     },
+    /// Disable an existing account immediately (blocks auth and login).
+    Disable { identifier: String },
+    /// Re-enable a disabled account.
+    Enable { identifier: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -64,6 +76,12 @@ pub enum PublisherTokenAction {
     Create {
         #[arg(long)]
         note: String,
+        /// Restrict publishing to a single team slug.
+        #[arg(long)]
+        team: Option<String>,
+        /// Allow publishing `public` skills (defaults to true when `--team` is omitted).
+        #[arg(long)]
+        allow_public: bool,
     },
     List,
     Revoke {
@@ -97,11 +115,71 @@ pub enum InviteAction {
         /// Free-form note, e.g. the person's name.
         #[arg(long)]
         note: Option<String>,
+        /// Optional team slug to join automatically upon first login (default: founders).
+        #[arg(long)]
+        team: Option<String>,
     },
     /// List all invites.
     List,
     /// Revoke an unused invite (existing accounts are not affected).
     Revoke { identifier: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TeamAction {
+    /// Create a new team with optional cloud speech quotas (in minutes).
+    Create {
+        slug: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value_t = 0)]
+        speech_daily_minutes: i32,
+        #[arg(long, default_value_t = 0)]
+        speech_monthly_minutes: i32,
+    },
+    /// List all teams.
+    List,
+    /// Issue a new team join code (printed once).
+    CodeCreate {
+        team_slug: String,
+        #[arg(long)]
+        max_uses: Option<i32>,
+        #[arg(long)]
+        expires_in_hours: Option<i64>,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// List join codes for a team.
+    CodeList { team_slug: String },
+    /// Revoke one team join code by UUID.
+    CodeRevoke {
+        team_slug: String,
+        code_id: uuid::Uuid,
+    },
+    /// Revoke all active join codes for a team and issue a fresh one.
+    CodeRotate {
+        team_slug: String,
+        #[arg(long)]
+        max_uses: Option<i32>,
+        #[arg(long)]
+        expires_in_hours: Option<i64>,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// List members of a team.
+    MemberList { team_slug: String },
+    /// Add an existing account to a team (or update its team role).
+    MemberAdd {
+        team_slug: String,
+        identifier: String,
+        #[arg(long, default_value = "member")]
+        role: String,
+    },
+    /// Remove an account from a team.
+    MemberRemove {
+        team_slug: String,
+        identifier: String,
+    },
 }
 
 pub async fn run_invite(
@@ -111,9 +189,25 @@ pub async fn run_invite(
     out: &mut dyn Write,
 ) -> anyhow::Result<()> {
     match action {
-        InviteAction::Add { identifier, note } => {
+        InviteAction::Add {
+            identifier,
+            note,
+            team,
+        } => {
             let id = Identifier::parse_any(identifier).context("invalid identifier")?;
-            let inv = store.add_invite(&id, note.as_deref(), now).await?;
+            let team_id = match team.as_deref() {
+                Some(slug) => Some(
+                    store
+                        .get_team_by_slug(slug)
+                        .await?
+                        .with_context(|| format!("unknown team `{slug}`"))?
+                        .id,
+                ),
+                None => None,
+            };
+            let inv = store
+                .add_invite_for_team(&id, note.as_deref(), team_id, now)
+                .await?;
             let registered = store.find_identity(&id).await?.is_some();
             let state = if registered {
                 "already registered (invite not needed)"
@@ -170,7 +264,8 @@ pub async fn run_invite(
 
 pub async fn run_user(
     action: &UserAction,
-    store: &dyn SkillStore,
+    store: &dyn crate::store::HubStore,
+    now: DateTime<Utc>,
     out: &mut dyn Write,
 ) -> anyhow::Result<()> {
     match action {
@@ -192,6 +287,24 @@ pub async fn run_user(
                 role.as_str()
             )?;
         }
+        UserAction::Disable { identifier } => {
+            let id = Identifier::parse_any(identifier).context("invalid identifier")?;
+            let rec = store
+                .find_identity(&id)
+                .await?
+                .with_context(|| format!("no account for {} {}", id.kind().as_str(), id.value()))?;
+            store.set_user_disabled(rec.user_id, Some(now)).await?;
+            writeln!(out, "disabled {} {}", id.kind().as_str(), id.value())?;
+        }
+        UserAction::Enable { identifier } => {
+            let id = Identifier::parse_any(identifier).context("invalid identifier")?;
+            let rec = store
+                .find_identity(&id)
+                .await?
+                .with_context(|| format!("no account for {} {}", id.kind().as_str(), id.value()))?;
+            store.set_user_disabled(rec.user_id, None).await?;
+            writeln!(out, "enabled {} {}", id.kind().as_str(), id.value())?;
+        }
     }
     Ok(())
 }
@@ -203,10 +316,30 @@ pub async fn run_publisher_token(
     out: &mut dyn Write,
 ) -> anyhow::Result<()> {
     match action {
-        PublisherTokenAction::Create { note } => {
+        PublisherTokenAction::Create {
+            note,
+            team,
+            allow_public,
+        } => {
+            let allowed_team_id = match team.as_deref() {
+                Some(slug) => Some(
+                    store
+                        .resolve_team_id_by_slug(slug)
+                        .await?
+                        .with_context(|| format!("unknown team `{slug}`"))?,
+                ),
+                None => None,
+            };
+            let effective_allow_public = *allow_public || allowed_team_id.is_none();
             let token = crate::crypto::random_token(PUBLISHER_TOKEN_PREFIX);
             let t = store
-                .create_publisher_token(&crate::crypto::token_digest(&token), note, now)
+                .create_publisher_token_scoped(
+                    &crate::crypto::token_digest(&token),
+                    note,
+                    allowed_team_id,
+                    effective_allow_public,
+                    now,
+                )
                 .await?;
             writeln!(out, "publisher token {} ({})", t.id, t.note)?;
             writeln!(out, "{token}")?;
@@ -273,9 +406,10 @@ pub async fn run_skill(
                     .sum();
                 writeln!(
                     out,
-                    "{:<32} {:<12} current {:<24} {} versions, {} devices",
+                    "{:<32} {:<12} {:<8} current {:<24} {} versions, {} devices",
                     s.name,
                     s.policy.as_str(),
+                    s.visibility.as_str(),
                     current,
                     versions.len(),
                     installs
@@ -309,6 +443,236 @@ pub async fn run_skill(
                 anyhow::bail!("no version {version} of {name}");
             }
             writeln!(out, "restored {name} {version}")?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn run_team(
+    action: &TeamAction,
+    store: &dyn Store,
+    pepper: &[u8],
+    now: DateTime<Utc>,
+    out: &mut dyn Write,
+) -> anyhow::Result<()> {
+    match action {
+        TeamAction::Create {
+            slug,
+            name,
+            speech_daily_minutes,
+            speech_monthly_minutes,
+        } => {
+            let slug = slug.trim().to_ascii_lowercase();
+            anyhow::ensure!(valid_team_slug(&slug), "invalid team slug `{slug}`");
+            anyhow::ensure!(valid_team_name(name), "invalid team name");
+            anyhow::ensure!(
+                *speech_daily_minutes >= 0 && *speech_monthly_minutes >= 0,
+                "speech quotas must be non-negative"
+            );
+            let team = store
+                .create_team(
+                    &slug,
+                    name.trim(),
+                    *speech_daily_minutes,
+                    *speech_monthly_minutes,
+                    now,
+                )
+                .await?
+                .with_context(|| format!("team `{slug}` already exists"))?;
+            writeln!(
+                out,
+                "created team {} ({}) — {} (speech: {}/{} min)",
+                team.slug,
+                team.id,
+                team.name,
+                team.speech_daily_minutes,
+                team.speech_monthly_minutes
+            )?;
+        }
+        TeamAction::List => {
+            let teams = store.list_teams().await?;
+            if teams.is_empty() {
+                writeln!(out, "no teams")?;
+            }
+            for t in teams {
+                writeln!(
+                    out,
+                    "{}  {:<24} {:<24} speech={}/{}m",
+                    t.id, t.slug, t.name, t.speech_daily_minutes, t.speech_monthly_minutes
+                )?;
+            }
+        }
+        TeamAction::CodeCreate {
+            team_slug,
+            max_uses,
+            expires_in_hours,
+            note,
+        } => {
+            let team = store
+                .get_team_by_slug(team_slug)
+                .await?
+                .with_context(|| format!("unknown team `{team_slug}`"))?;
+            let code = generate_team_code();
+            let normalized = normalize_team_code(&code).expect("generated code valid");
+            let prefix = team_code_prefix(&normalized);
+            let hash = hash_team_code(pepper, &normalized);
+            let expires_at = expires_in_hours.map(|h| now + Duration::hours(h));
+            let rec = store
+                .create_team_join_code(
+                    team.id,
+                    &prefix,
+                    &hash,
+                    *max_uses,
+                    note.as_deref(),
+                    expires_at,
+                    now,
+                )
+                .await?;
+            writeln!(out, "team join code {} for {}", rec.id, team.slug)?;
+            writeln!(out, "{code}")?;
+        }
+        TeamAction::CodeList { team_slug } => {
+            let team = store
+                .get_team_by_slug(team_slug)
+                .await?
+                .with_context(|| format!("unknown team `{team_slug}`"))?;
+            let codes = store.list_team_join_codes(team.id).await?;
+            if codes.is_empty() {
+                writeln!(out, "no join codes for {}", team.slug)?;
+            }
+            for c in codes {
+                let state = if c.revoked_at.is_some() {
+                    "revoked"
+                } else if c.is_active(now) {
+                    "active"
+                } else {
+                    "inactive"
+                };
+                writeln!(
+                    out,
+                    "{}  {}****  {:<8} uses={}/{}  {}",
+                    c.id,
+                    c.code_prefix,
+                    state,
+                    c.uses_count,
+                    c.max_uses
+                        .map(|m| m.to_string())
+                        .unwrap_or_else(|| "∞".into()),
+                    c.note.unwrap_or_default()
+                )?;
+            }
+        }
+        TeamAction::CodeRevoke { team_slug, code_id } => {
+            let team = store
+                .get_team_by_slug(team_slug)
+                .await?
+                .with_context(|| format!("unknown team `{team_slug}`"))?;
+            if !store.revoke_team_join_code(team.id, *code_id, now).await? {
+                anyhow::bail!("no active join code {code_id} in team {}", team.slug);
+            }
+            writeln!(out, "revoked join code {code_id} for {}", team.slug)?;
+        }
+        TeamAction::CodeRotate {
+            team_slug,
+            max_uses,
+            expires_in_hours,
+            note,
+        } => {
+            let team = store
+                .get_team_by_slug(team_slug)
+                .await?
+                .with_context(|| format!("unknown team `{team_slug}`"))?;
+            let revoked = store.revoke_all_team_join_codes(team.id, now).await?;
+            let code = generate_team_code();
+            let normalized = normalize_team_code(&code).expect("generated code valid");
+            let prefix = team_code_prefix(&normalized);
+            let hash = hash_team_code(pepper, &normalized);
+            let expires_at = expires_in_hours.map(|h| now + Duration::hours(h));
+            let rec = store
+                .create_team_join_code(
+                    team.id,
+                    &prefix,
+                    &hash,
+                    *max_uses,
+                    note.as_deref(),
+                    expires_at,
+                    now,
+                )
+                .await?;
+            writeln!(
+                out,
+                "rotated {} old code(s); new join code {} for {}",
+                revoked, rec.id, team.slug
+            )?;
+            writeln!(out, "{code}")?;
+        }
+        TeamAction::MemberList { team_slug } => {
+            let team = store
+                .get_team_by_slug(team_slug)
+                .await?
+                .with_context(|| format!("unknown team `{team_slug}`"))?;
+            let members = store.list_team_members(team.id).await?;
+            if members.is_empty() {
+                writeln!(out, "no members in {}", team.slug)?;
+            }
+            for m in members {
+                writeln!(
+                    out,
+                    "{}  {:<8} {}",
+                    m.user_id,
+                    m.role.as_str(),
+                    m.joined_at.format("%Y-%m-%d %H:%M")
+                )?;
+            }
+        }
+        TeamAction::MemberAdd {
+            team_slug,
+            identifier,
+            role,
+        } => {
+            let team = store
+                .get_team_by_slug(team_slug)
+                .await?
+                .with_context(|| format!("unknown team `{team_slug}`"))?;
+            let id = Identifier::parse_any(identifier).context("invalid identifier")?;
+            let role = TeamRole::parse(role).context("role must be `owner`, `admin` or `member`")?;
+            let rec = store
+                .find_identity(&id)
+                .await?
+                .with_context(|| format!("no account for {} {}", id.kind().as_str(), id.value()))?;
+            store.add_team_member(team.id, rec.user_id, role, now).await?;
+            writeln!(
+                out,
+                "added {} {} to {} as {}",
+                id.kind().as_str(),
+                id.value(),
+                team.slug,
+                role.as_str()
+            )?;
+        }
+        TeamAction::MemberRemove {
+            team_slug,
+            identifier,
+        } => {
+            let team = store
+                .get_team_by_slug(team_slug)
+                .await?
+                .with_context(|| format!("unknown team `{team_slug}`"))?;
+            let id = Identifier::parse_any(identifier).context("invalid identifier")?;
+            let rec = store
+                .find_identity(&id)
+                .await?
+                .with_context(|| format!("no account for {} {}", id.kind().as_str(), id.value()))?;
+            if !store.remove_team_member(team.id, rec.user_id).await? {
+                anyhow::bail!("user is not a member of {}", team.slug);
+            }
+            writeln!(
+                out,
+                "removed {} {} from {}",
+                id.kind().as_str(),
+                id.value(),
+                team.slug
+            )?;
         }
     }
     Ok(())

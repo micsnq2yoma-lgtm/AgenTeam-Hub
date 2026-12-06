@@ -1,4 +1,4 @@
-//! axum router for the auth and Skills APIs.
+//! axum router for the auth, teams, speech and Skills APIs.
 //!
 //! * No CORS layer: Hub's clients are desktop apps calling from Rust, and without
 //!   CORS headers browsers refuse cross-origin reads of every response.
@@ -27,15 +27,17 @@ use tower_http::trace::{DefaultOnResponse, TraceLayer};
 use uuid::Uuid;
 
 use crate::api::{
-    DeviceList, EmailSendRequest, EmailVerifyRequest, ProfileUpdate, RefreshRequest,
-    SmsSendRequest, SmsVerifyRequest,
+    ChallengeRequest, DeleteAccountRequest, DeleteCodeRequest, DeviceList, EmailSendRequest,
+    EmailVerifyRequest, ProfileUpdate, RefreshRequest, SmsSendRequest, SmsVerifyRequest,
 };
 use crate::error::{ApiError, ErrorCode};
 use crate::service::{AuthContext, AuthService, MAX_AVATAR_BYTES};
 use crate::skills::{
-    InstalledReport, PolicyRequest, PublishRequest, SkillsService, YankRequest,
+    InstalledReport, PolicyRequest, PublishRequest, PublisherToken, SkillsService, YankRequest,
     MAX_PUBLISH_BODY_BYTES,
 };
+use crate::store::quota::Limits;
+use crate::teams::{CreateTeamCodeRequest, CreateTeamRequest, JoinTeamRequest, TeamService};
 
 pub const MAX_BODY_BYTES: usize = 16 * 1024;
 
@@ -43,8 +45,11 @@ pub const MAX_BODY_BYTES: usize = 16 * 1024;
 pub struct AppState {
     pub svc: Arc<AuthService>,
     pub skills: Arc<SkillsService>,
+    pub teams: Arc<TeamService>,
     pub speech: Option<Arc<crate::speech::owner::Owner>>,
-    pub speech_limits: crate::store::quota::Limits,
+    pub speech_limits: Limits,
+    pub speech_global_limits: Option<Limits>,
+    pub speech_max_active_jobs: Option<u32>,
     /// Use `X-Forwarded-For` (rightmost entry) as the client IP. Enable only behind a
     /// reverse proxy that overwrites/appends it (the bundled Caddy does).
     pub trust_proxy_headers: bool,
@@ -58,13 +63,17 @@ pub fn router(state: AppState) -> Router {
             owner.media.upload_timeout()
         });
     Router::new()
+        .route("/v1/auth/challenge", post(issue_challenge))
         .route("/v1/auth/sms/send", post(sms_send))
         .route("/v1/auth/sms/verify", post(sms_verify))
         .route("/v1/auth/email/send", post(email_send))
         .route("/v1/auth/email/verify", post(email_verify))
         .route("/v1/auth/refresh", post(refresh))
         .route("/v1/auth/logout", post(logout))
-        .route("/v1/me", get(me).patch(update_profile))
+        .route("/v1/me", get(me).patch(update_profile).delete(delete_me))
+        .route("/v1/me/delete-code", post(send_delete_code))
+        .route("/v1/me/teams/{team_id}", delete(leave_team))
+        .route("/v1/teams/join", post(join_team))
         .route(
             "/v1/me/avatar",
             get(get_avatar)
@@ -86,6 +95,30 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/admin/skills/{name}/versions/{version}/yank",
             post(admin_yank).delete(admin_unyank),
+        )
+        .route(
+            "/v1/admin/teams",
+            post(admin_create_team).get(admin_list_teams),
+        )
+        .route(
+            "/v1/admin/teams/{team_id}/codes",
+            post(admin_create_team_code).get(admin_list_team_codes),
+        )
+        .route(
+            "/v1/admin/teams/{team_id}/codes/rotate",
+            post(admin_rotate_team_codes),
+        )
+        .route(
+            "/v1/admin/teams/{team_id}/codes/{code_id}",
+            delete(admin_revoke_team_code),
+        )
+        .route(
+            "/v1/admin/teams/{team_id}/members",
+            get(admin_list_team_members),
+        )
+        .route(
+            "/v1/admin/teams/{team_id}/members/{user_id}",
+            delete(admin_remove_team_member),
         )
         // The only large body: CI publishes a base64 bundle. The route-level limit
         // overrides the 16 KiB default below.
@@ -128,15 +161,11 @@ pub fn router(state: AppState) -> Router {
 }
 
 fn request_span(request: &Request) -> tracing::Span {
-    // Axum supplies this from the registered router, never from path parameters.
-    // In particular, do not fall back to the raw URI for an unmatched route:
-    // URLs may carry bearer credentials (including future speech blob tokens).
     let route = request
         .extensions()
         .get::<MatchedPath>()
         .map(MatchedPath::as_str)
         .unwrap_or("unknown");
-    // Extension methods are arbitrary client input too. Emit only fixed labels.
     let method = match request.method().as_str() {
         "GET" => "GET",
         "HEAD" => "HEAD",
@@ -176,7 +205,6 @@ fn map_json_rejection(rej: JsonRejection) -> ApiError {
     if rej.status() == StatusCode::PAYLOAD_TOO_LARGE {
         ApiError::new(ErrorCode::PayloadTooLarge)
     } else {
-        // serde messages can quote input values; keep them out of the response.
         ApiError::new(ErrorCode::InvalidRequest)
     }
 }
@@ -247,14 +275,17 @@ impl FromRequestParts<AppState> for Admin {
 }
 
 /// AgenTeam-Skills CI, authenticated by a publisher token (not a user token).
-pub struct Publisher;
+pub struct Publisher(pub PublisherToken);
 
 impl FromRequestParts<AppState> for Publisher {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
-        state.skills.authenticate_publisher(bearer(parts)?).await?;
-        Ok(Publisher)
+        state
+            .skills
+            .authenticate_publisher(bearer(parts)?)
+            .await
+            .map(Publisher)
     }
 }
 
@@ -295,6 +326,7 @@ async fn usage(st: &AppState, member: Uuid) -> Result<Response, ApiError> {
         .confirmed_usage(member, day)
         .await
         .map_err(|_| ApiError::new(ErrorCode::Internal))?;
+    let limits = crate::speech::routes::effective_user_limits(st, member).await?;
     let next_day = day.succ_opt();
     let next_month = day
         .with_day(1)
@@ -308,20 +340,35 @@ async fn usage(st: &AppState, member: Uuid) -> Result<Response, ApiError> {
         )
     };
     Ok(Json(json!({
-        "day": window(used.daily_ms,st.speech_limits.daily_ms,next_day)?,
-        "month": window(used.monthly_ms,st.speech_limits.monthly_ms,next_month)?
+        "day": window(used.daily_ms, limits.daily_ms, next_day)?,
+        "month": window(used.monthly_ms, limits.monthly_ms, next_month)?
     }))
     .into_response())
 }
 
 // -------------------------------------------------------------------- handlers
 
+async fn issue_challenge(
+    State(st): State<AppState>,
+    ClientIp(ip): ClientIp,
+    ApiJson(req): ApiJson<ChallengeRequest>,
+) -> Result<Response, ApiError> {
+    let r = st.svc.issue_challenge(&req, ip).await?;
+    Ok(Json(r).into_response())
+}
+
 async fn sms_send(
     State(st): State<AppState>,
     ClientIp(ip): ClientIp,
     ApiJson(req): ApiJson<SmsSendRequest>,
 ) -> Result<Response, ApiError> {
-    let r = st.svc.sms_send(&req.phone, ip).await?;
+    let proof = req
+        .challenge_proof()
+        .map_err(|()| ApiError::new(ErrorCode::InvalidRequest))?;
+    let r = st
+        .svc
+        .sms_send_with_proof(&req.phone, proof.as_ref(), ip)
+        .await?;
     Ok((StatusCode::ACCEPTED, Json(r)).into_response())
 }
 
@@ -342,7 +389,13 @@ async fn email_send(
     ClientIp(ip): ClientIp,
     ApiJson(req): ApiJson<EmailSendRequest>,
 ) -> Result<Response, ApiError> {
-    let r = st.svc.email_send(&req.email, ip).await?;
+    let proof = req
+        .challenge_proof()
+        .map_err(|()| ApiError::new(ErrorCode::InvalidRequest))?;
+    let r = st
+        .svc
+        .email_send_with_proof(&req.email, proof.as_ref(), ip)
+        .await?;
     Ok((StatusCode::ACCEPTED, Json(r)).into_response())
 }
 
@@ -372,6 +425,30 @@ async fn logout(State(st): State<AppState>, Authed(ctx): Authed) -> Result<Statu
 
 async fn me(State(st): State<AppState>, Authed(ctx): Authed) -> Result<Response, ApiError> {
     Ok(Json(st.svc.me(&ctx).await?).into_response())
+}
+
+async fn send_delete_code(
+    State(st): State<AppState>,
+    ClientIp(ip): ClientIp,
+    Authed(ctx): Authed,
+    body: Option<ApiJson<DeleteCodeRequest>>,
+) -> Result<Response, ApiError> {
+    let channel = body.and_then(|ApiJson(r)| r.channel);
+    let r = st.svc.send_delete_code(&ctx, channel, ip).await?;
+    Ok((StatusCode::ACCEPTED, Json(r)).into_response())
+}
+
+async fn delete_me(
+    State(st): State<AppState>,
+    ClientIp(ip): ClientIp,
+    Authed(ctx): Authed,
+    ApiJson(req): ApiJson<DeleteAccountRequest>,
+) -> Result<StatusCode, ApiError> {
+    let job_ids = st.svc.delete_me(&ctx, &req.code, req.channel, ip).await?;
+    if let Some(owner) = &st.speech {
+        owner.stop_user_jobs(ctx.user_id, &job_ids).await;
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn update_profile(
@@ -441,26 +518,145 @@ async fn revoke_device(
     Ok(StatusCode::NO_CONTENT)
 }
 
+// -------------------------------------------------------------------- teams
+
+async fn join_team(
+    State(st): State<AppState>,
+    ClientIp(ip): ClientIp,
+    Authed(ctx): Authed,
+    ApiJson(req): ApiJson<JoinTeamRequest>,
+) -> Result<Response, ApiError> {
+    let r = st.teams.join_team(&ctx, ip, &req.code).await?;
+    Ok(Json(r).into_response())
+}
+
+async fn leave_team(
+    State(st): State<AppState>,
+    Authed(ctx): Authed,
+    Path(team_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let team_id = Uuid::parse_str(&team_id).map_err(|_| ApiError::new(ErrorCode::NotFound))?;
+    st.teams.leave_team(&ctx, team_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn admin_create_team(
+    State(st): State<AppState>,
+    Admin(_): Admin,
+    ApiJson(req): ApiJson<CreateTeamRequest>,
+) -> Result<Response, ApiError> {
+    let team = st.teams.create_team(req).await?;
+    Ok((StatusCode::CREATED, Json(team)).into_response())
+}
+
+async fn admin_list_teams(
+    State(st): State<AppState>,
+    Admin(_): Admin,
+) -> Result<Response, ApiError> {
+    let teams = st.teams.list_teams().await?;
+    Ok(Json(serde_json::json!({ "teams": teams })).into_response())
+}
+
+async fn admin_create_team_code(
+    State(st): State<AppState>,
+    Admin(_): Admin,
+    Path(team_id): Path<String>,
+    body: Option<ApiJson<CreateTeamCodeRequest>>,
+) -> Result<Response, ApiError> {
+    let team_id = Uuid::parse_str(&team_id).map_err(|_| ApiError::new(ErrorCode::NotFound))?;
+    let req = body.map(|ApiJson(r)| r).unwrap_or(CreateTeamCodeRequest {
+        max_uses: None,
+        expires_in_hours: None,
+        note: None,
+    });
+    let r = st.teams.create_code(team_id, req).await?;
+    Ok((StatusCode::CREATED, Json(r)).into_response())
+}
+
+async fn admin_list_team_codes(
+    State(st): State<AppState>,
+    Admin(_): Admin,
+    Path(team_id): Path<String>,
+) -> Result<Response, ApiError> {
+    let team_id = Uuid::parse_str(&team_id).map_err(|_| ApiError::new(ErrorCode::NotFound))?;
+    let codes = st.teams.list_codes(team_id).await?;
+    Ok(Json(serde_json::json!({ "codes": codes })).into_response())
+}
+
+async fn admin_revoke_team_code(
+    State(st): State<AppState>,
+    Admin(_): Admin,
+    Path((team_id, code_id)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    let team_id = Uuid::parse_str(&team_id).map_err(|_| ApiError::new(ErrorCode::NotFound))?;
+    let code_id = Uuid::parse_str(&code_id).map_err(|_| ApiError::new(ErrorCode::NotFound))?;
+    st.teams.revoke_code(team_id, code_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn admin_rotate_team_codes(
+    State(st): State<AppState>,
+    Admin(_): Admin,
+    Path(team_id): Path<String>,
+    body: Option<ApiJson<CreateTeamCodeRequest>>,
+) -> Result<Response, ApiError> {
+    let team_id = Uuid::parse_str(&team_id).map_err(|_| ApiError::new(ErrorCode::NotFound))?;
+    let req = body.map(|ApiJson(r)| r).unwrap_or(CreateTeamCodeRequest {
+        max_uses: None,
+        expires_in_hours: None,
+        note: None,
+    });
+    let r = st.teams.rotate_codes(team_id, req).await?;
+    Ok((StatusCode::CREATED, Json(r)).into_response())
+}
+
+async fn admin_list_team_members(
+    State(st): State<AppState>,
+    Admin(_): Admin,
+    Path(team_id): Path<String>,
+) -> Result<Response, ApiError> {
+    let team_id = Uuid::parse_str(&team_id).map_err(|_| ApiError::new(ErrorCode::NotFound))?;
+    let members = st.teams.list_members(team_id).await?;
+    Ok(Json(serde_json::json!({ "members": members })).into_response())
+}
+
+async fn admin_remove_team_member(
+    State(st): State<AppState>,
+    Admin(_): Admin,
+    Path((team_id, user_id)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    let team_id = Uuid::parse_str(&team_id).map_err(|_| ApiError::new(ErrorCode::NotFound))?;
+    let user_id = Uuid::parse_str(&user_id).map_err(|_| ApiError::new(ErrorCode::NotFound))?;
+    st.teams.remove_member(team_id, user_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 // ------------------------------------------------------------------- skills
 
-async fn list_skills(State(st): State<AppState>, Authed(_): Authed) -> Result<Response, ApiError> {
-    Ok(Json(st.skills.catalog().await?).into_response())
+async fn list_skills(
+    State(st): State<AppState>,
+    Authed(ctx): Authed,
+) -> Result<Response, ApiError> {
+    Ok(Json(st.skills.catalog_for_user(ctx.user_id).await?).into_response())
 }
 
 async fn list_versions(
     State(st): State<AppState>,
-    Authed(_): Authed,
+    Authed(ctx): Authed,
     Path(name): Path<String>,
 ) -> Result<Response, ApiError> {
-    Ok(Json(st.skills.versions(&name).await?).into_response())
+    Ok(Json(st.skills.versions_for_user(ctx.user_id, &name).await?).into_response())
 }
 
 async fn download_bundle(
     State(st): State<AppState>,
-    Authed(_): Authed,
+    Authed(ctx): Authed,
     Path((name, version)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
-    let (sha256, bytes) = st.skills.bundle(&name, &version).await?;
+    let (sha256, bytes) = st
+        .skills
+        .bundle_for_user(ctx.user_id, &name, &version)
+        .await?;
     let mut resp = bytes.into_response();
     let h = resp.headers_mut();
     h.insert(
@@ -522,10 +718,10 @@ async fn admin_unyank(
 
 async fn publish_skill(
     State(st): State<AppState>,
-    _: Publisher,
+    Publisher(token): Publisher,
     ApiJson(req): ApiJson<PublishRequest>,
 ) -> Result<Response, ApiError> {
-    let r = st.skills.publish(req).await?;
+    let r = st.skills.publish(&token, req).await?;
     let status = if r.created {
         StatusCode::CREATED
     } else {
