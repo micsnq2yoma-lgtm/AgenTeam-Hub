@@ -25,7 +25,8 @@ use crate::skills::{
     VersionRecord, Visibility,
 };
 use crate::teams::{
-    Team, TeamJoinCode, TeamMemberRecord, TeamMembershipSummary, TeamRole, FOUNDERS_TEAM_ID,
+    Team, TeamJoinCode, TeamMemberRecord, TeamMembershipSummary, TeamRef, TeamRole,
+    FOUNDERS_TEAM_ID,
 };
 
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
@@ -1843,6 +1844,21 @@ impl SkillStore for PgStore {
                 .fetch_optional(&self.pool)
                 .await?,
         )
+    }
+
+    async fn resolve_team_ref(&self, team_id: Uuid) -> StoreResult<Option<TeamRef>> {
+        let row = sqlx::query("SELECT id, slug, name FROM teams WHERE id = $1")
+            .bind(team_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        row.map(|r| {
+            Ok(TeamRef {
+                id: r.try_get("id")?,
+                slug: r.try_get("slug")?,
+                name: r.try_get("name")?,
+            })
+        })
+        .transpose()
     }
 
     async fn list_versions(&self, name: &str) -> StoreResult<Vec<VersionRecord>> {

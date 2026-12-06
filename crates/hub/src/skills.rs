@@ -30,7 +30,7 @@ use crate::error::{ApiError, ErrorCode};
 use crate::identity::Identifier;
 use crate::service::AuthContext;
 use crate::store::StoreResult;
-use crate::teams::FOUNDERS_TEAM_ID;
+use crate::teams::{TeamRef, FOUNDERS_TEAM_ID};
 
 /// Compressed bundle cap. The client additionally enforces its own uncompressed
 /// package limits when extracting.
@@ -243,6 +243,8 @@ pub trait SkillStore: Send + Sync {
     ) -> StoreResult<Option<SkillRecord>>;
     /// Resolve a team slug to its UUID (for publisher requests).
     async fn resolve_team_id_by_slug(&self, slug: &str) -> StoreResult<Option<Uuid>>;
+    /// Resolve a team UUID to its lightweight public reference (`id`, `slug`, `name`).
+    async fn resolve_team_ref(&self, team_id: Uuid) -> StoreResult<Option<TeamRef>>;
     /// Newest first, yanked included.
     async fn list_versions(&self, name: &str) -> StoreResult<Vec<VersionRecord>>;
     async fn get_bundle(
@@ -402,8 +404,7 @@ pub struct CatalogEntry {
     pub description: String,
     pub policy: Policy,
     pub visibility: Visibility,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub team_id: Option<Uuid>,
+    pub team: Option<TeamRef>,
     pub current: SkillVersionView,
 }
 
@@ -436,8 +437,7 @@ pub struct AdminSkill {
     pub description: String,
     pub policy: Policy,
     pub visibility: Visibility,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub team_id: Option<Uuid>,
+    pub team: Option<TeamRef>,
     pub versions: Vec<AdminSkillVersion>,
     pub installs: Vec<InstallCount>,
 }
@@ -540,12 +540,16 @@ impl SkillsService {
         for s in self.store.list_skills_for_user(user_id).await? {
             let versions = self.store.list_versions(&s.name).await?;
             if let Some(cur) = current(&versions) {
+                let team = match s.team_id {
+                    Some(tid) => self.store.resolve_team_ref(tid).await?,
+                    None => None,
+                };
                 skills.push(CatalogEntry {
                     name: s.name,
                     description: s.description,
                     policy: s.policy,
                     visibility: s.visibility,
-                    team_id: s.team_id,
+                    team,
                     current: cur.into(),
                 });
             }
@@ -746,12 +750,16 @@ impl SkillsService {
         for s in self.store.list_skills().await? {
             let versions = self.store.list_versions(&s.name).await?;
             let installs = self.store.install_counts(&s.name).await?;
+            let team = match s.team_id {
+                Some(tid) => self.store.resolve_team_ref(tid).await?,
+                None => None,
+            };
             skills.push(AdminSkill {
                 name: s.name,
                 description: s.description,
                 policy: s.policy,
                 visibility: s.visibility,
-                team_id: s.team_id,
+                team,
                 versions: versions
                     .iter()
                     .map(|v| AdminSkillVersion {

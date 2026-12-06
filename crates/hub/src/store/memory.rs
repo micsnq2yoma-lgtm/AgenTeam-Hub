@@ -24,7 +24,7 @@ use crate::skills::{
     VersionRecord, Visibility,
 };
 use crate::teams::{
-    Team, TeamJoinCode, TeamMemberRecord, TeamMembershipSummary, TeamRole,
+    Team, TeamJoinCode, TeamMemberRecord, TeamMembershipSummary, TeamRef, TeamRole,
     FOUNDERS_SPEECH_DAILY_MINUTES, FOUNDERS_SPEECH_MONTHLY_MINUTES, FOUNDERS_TEAM_ID,
     FOUNDERS_TEAM_NAME, FOUNDERS_TEAM_SLUG,
 };
@@ -1411,6 +1411,10 @@ impl SkillStore for MemoryStore {
             .values()
             .find(|t| t.slug == slug && t.archived_at.is_none())
             .map(|t| t.id))
+    }
+
+    async fn resolve_team_ref(&self, team_id: Uuid) -> StoreResult<Option<TeamRef>> {
+        Ok(self.lock().teams.get(&team_id).map(TeamRef::from))
     }
 
     async fn list_versions(&self, name: &str) -> StoreResult<Vec<VersionRecord>> {

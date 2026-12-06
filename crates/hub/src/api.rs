@@ -24,8 +24,9 @@ pub struct ChallengeRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChallengeResponse {
     pub challenge_id: Uuid,
+    pub nonce: String,
     pub difficulty: u8,
-    pub expires_in_seconds: u64,
+    pub expires_in: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -142,7 +143,25 @@ pub struct DeviceInput {
 #[serde(deny_unknown_fields)]
 pub struct DeleteCodeRequest {
     #[serde(default)]
+    pub kind: Option<ChallengeKind>,
+    #[serde(default)]
     pub channel: Option<IdentityKind>,
+    #[serde(default)]
+    pub challenge_id: Option<Uuid>,
+    #[serde(default)]
+    pub counter: Option<u64>,
+    #[serde(default)]
+    pub device_pubkey: Option<String>,
+    #[serde(default)]
+    pub device_sig: Option<String>,
+}
+
+impl DeleteCodeRequest {
+    pub fn identity_kind(&self) -> Option<IdentityKind> {
+        self.kind
+            .map(ChallengeKind::identity_kind)
+            .or(self.channel)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -150,7 +169,17 @@ pub struct DeleteCodeRequest {
 pub struct DeleteAccountRequest {
     pub code: String,
     #[serde(default)]
+    pub kind: Option<ChallengeKind>,
+    #[serde(default)]
     pub channel: Option<IdentityKind>,
+}
+
+impl DeleteAccountRequest {
+    pub fn identity_kind(&self) -> Option<IdentityKind> {
+        self.kind
+            .map(ChallengeKind::identity_kind)
+            .or(self.channel)
+    }
 }
 
 #[derive(Debug, Deserialize)]

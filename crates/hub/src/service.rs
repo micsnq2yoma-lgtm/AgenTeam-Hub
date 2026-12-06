@@ -301,8 +301,9 @@ impl AuthService {
 
         Ok(ChallengeResponse {
             challenge_id: id,
+            nonce: id.simple().to_string(),
             difficulty,
-            expires_in_seconds: ttl as u64,
+            expires_in: ttl as u64,
         })
     }
 

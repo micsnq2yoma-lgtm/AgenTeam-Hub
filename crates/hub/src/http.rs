@@ -456,7 +456,7 @@ async fn send_delete_code(
     Authed(ctx): Authed,
     OptionalApiJson(body): OptionalApiJson<DeleteCodeRequest>,
 ) -> Result<Response, ApiError> {
-    let channel = body.and_then(|r| r.channel);
+    let channel = body.and_then(|r| r.identity_kind());
     let r = st.svc.send_delete_code(&ctx, channel, ip).await?;
     Ok((StatusCode::ACCEPTED, Json(r)).into_response())
 }
@@ -467,7 +467,10 @@ async fn delete_me(
     Authed(ctx): Authed,
     ApiJson(req): ApiJson<DeleteAccountRequest>,
 ) -> Result<StatusCode, ApiError> {
-    let job_ids = st.svc.delete_me(&ctx, &req.code, req.channel, ip).await?;
+    let job_ids = st
+        .svc
+        .delete_me(&ctx, &req.code, req.identity_kind(), ip)
+        .await?;
     if let Some(owner) = &st.speech {
         owner.stop_user_jobs(ctx.user_id, &job_ids).await;
     }

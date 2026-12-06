@@ -859,6 +859,9 @@ async fn t06_team_code_isolation_skills_scoping_and_rotation() {
         .await;
     assert_eq!(joined.status, StatusCode::OK, "{:?}", joined.body);
     assert_eq!(joined.body["team"]["slug"], "acme");
+    assert_eq!(joined.body["teams"].as_array().unwrap().len(), 1);
+    assert_eq!(joined.body["speech_quota"]["enabled"], true);
+    assert_eq!(joined.body["speech_quota"]["daily_minutes"], 30);
 
     // Joining again returns 409 already_team_member.
     let again = h
@@ -884,6 +887,8 @@ async fn t06_team_code_isolation_skills_scoping_and_rotation() {
         .map(|s| s["name"].as_str().unwrap())
         .collect();
     assert_eq!(names2, vec!["acme-secret", "public-skill"]);
+    assert_eq!(cat2.body["skills"][0]["team"]["slug"], "acme");
+    assert!(cat2.body["skills"][1]["team"].is_null());
     let dl = h
         .get("/v1/skills/acme-secret/versions/1.0.0/bundle", &pub_token)
         .await;
@@ -1107,7 +1112,7 @@ async fn t08_self_delete_sole_owner_guard_and_monthly_tombstone_inheritance() {
         .call(
             Method::POST,
             "/v1/me/delete-code",
-            Some(json!({})),
+            Some(json!({ "kind": "email" })),
             Some(&token),
             IP,
         )
@@ -1118,7 +1123,7 @@ async fn t08_self_delete_sole_owner_guard_and_monthly_tombstone_inheritance() {
         .call(
             Method::DELETE,
             "/v1/me",
-            Some(json!({ "code": del_code })),
+            Some(json!({ "kind": "email", "code": del_code })),
             Some(&token),
             IP,
         )

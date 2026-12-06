@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use uuid::Uuid;
 
+use crate::api::SpeechQuotaView;
 use crate::clock::Clock;
 use crate::error::{ApiError, ErrorCode};
 use crate::service::AuthContext;
@@ -199,6 +200,8 @@ pub struct JoinTeamRequest {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct JoinTeamResponse {
     pub team: TeamMembershipSummary,
+    pub teams: Vec<TeamMembershipSummary>,
+    pub speech_quota: SpeechQuotaView,
 }
 
 #[derive(Debug, Deserialize)]
@@ -276,13 +279,24 @@ impl TeamService {
             .await?
         {
             JoinTeamOutcome::Joined(summary) => {
+                let teams = self.store.list_user_teams(ctx.user_id).await?;
+                let limits = self.store.effective_speech_limits(ctx.user_id).await?;
+                let speech_quota = SpeechQuotaView {
+                    enabled: !limits.is_zero(),
+                    daily_minutes: limits.daily_ms / 60_000,
+                    monthly_minutes: limits.monthly_ms / 60_000,
+                };
                 tracing::info!(
                     user_id = %ctx.user_id,
                     team_id = %summary.id,
                     team_slug = %summary.slug,
                     "user joined team via join code"
                 );
-                Ok(JoinTeamResponse { team: summary })
+                Ok(JoinTeamResponse {
+                    team: summary,
+                    teams,
+                    speech_quota,
+                })
             }
             JoinTeamOutcome::AlreadyMember => Err(ApiError::new(ErrorCode::AlreadyTeamMember)),
             JoinTeamOutcome::InvalidCode => {
