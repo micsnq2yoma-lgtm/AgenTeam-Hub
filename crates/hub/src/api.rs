@@ -158,9 +158,7 @@ pub struct DeleteCodeRequest {
 
 impl DeleteCodeRequest {
     pub fn identity_kind(&self) -> Option<IdentityKind> {
-        self.kind
-            .map(ChallengeKind::identity_kind)
-            .or(self.channel)
+        self.kind.map(ChallengeKind::identity_kind).or(self.channel)
     }
 }
 
@@ -176,9 +174,7 @@ pub struct DeleteAccountRequest {
 
 impl DeleteAccountRequest {
     pub fn identity_kind(&self) -> Option<IdentityKind> {
-        self.kind
-            .map(ChallengeKind::identity_kind)
-            .or(self.channel)
+        self.kind.map(ChallengeKind::identity_kind).or(self.channel)
     }
 }
 
