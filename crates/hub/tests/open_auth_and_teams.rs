@@ -31,6 +31,7 @@ use base64::Engine as _;
 use common::{device, Harness, IP};
 use ed25519_dalek::{Signer, SigningKey};
 use hub::challenge::{target_sha256_hex, ChallengeKind};
+use hub::clock::Clock;
 use hub::identity::Identifier;
 use hub::service::AuthPolicy;
 use hub::skills::{sha256_hex, signed_message, Role, TrustedKeys};
@@ -113,12 +114,12 @@ async fn t01_unchallenged_legacy_stranger_gets_426_while_existing_works() {
         (r.status, r.code()),
         (StatusCode::UPGRADE_REQUIRED, "upgrade_required")
     );
-    assert_eq!(h.sms.sent_count(), 0);
+    assert_eq!(h.sms.sent().len(), 0);
 
     // Invited (existing/legacy) user without challenge -> 202 Accepted.
     let r = h.sms_send("13800001111").await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{:?}", r.body);
-    assert_eq!(h.sms.sent_count(), 1);
+    assert_eq!(h.sms.sent().len(), 1);
 
     // Strict mode: even existing/invited user without challenge gets 400 challenge_required.
     let mut strict = fast_open_policy();
@@ -130,7 +131,7 @@ async fn t01_unchallenged_legacy_stranger_gets_426_while_existing_works() {
         (r.status, r.code()),
         (StatusCode::BAD_REQUEST, "challenge_required")
     );
-    assert_eq!(hs.sms.sent_count(), 0);
+    assert_eq!(hs.sms.sent().len(), 0);
 }
 
 /// T-02: 50 concurrent requests replaying one solved PoW+PoP challenge result
@@ -172,7 +173,7 @@ async fn t02_fifty_way_challenge_replay_allows_exactly_one_send() {
         invalid, 49,
         "all other replays must fail as invalid_challenge"
     );
-    assert_eq!(h.sms.sent_count(), 1);
+    assert_eq!(h.sms.sent().len(), 1);
 }
 
 /// T-03: 20 proxy IPs within one `/24` subnet trigger dynamic PoW difficulty
@@ -228,7 +229,7 @@ async fn t03_subnet_proxy_pool_elevates_pow_limits_and_auto_bans_ip() {
     );
     assert_eq!(accepted, 6, "subnet cap stops /24 proxy pool at 6 sends");
     assert_eq!(rate_limited, 14);
-    assert_eq!(h.sms.sent_count(), 6);
+    assert_eq!(h.sms.sent().len(), 6);
 
     // 10 invalid challenges from one IP -> auto-banned for 24h.
     let bad_ip = "203.0.113.99";
@@ -312,7 +313,7 @@ async fn t04_global_alert_watermark_protects_known_devices_without_splitting_poo
         )
         .await;
     assert_eq!(r.status, StatusCode::ACCEPTED);
-    let code = h.sms.last_code(known_phone.value()).unwrap();
+    let code = h.sms.code_for(&known_phone).unwrap();
     let login = h
         .post(
             "/v1/auth/sms/verify",
@@ -353,7 +354,7 @@ async fn t04_global_alert_watermark_protects_known_devices_without_splitting_poo
         )
         .await;
     assert_eq!(r.status, StatusCode::ACCEPTED);
-    assert_eq!(h.sms.sent_count(), 2);
+    assert_eq!(h.sms.sent().len(), 2);
 
     // 3. Now global_sms == 2 (alert state). A new stranger gets elevated PoW (12)
     //    and hits the 1/hour stranger alert cap on the second stranger attempt.
@@ -457,7 +458,7 @@ async fn t05_twenty_way_concurrent_open_registration_is_atomic() {
         )
         .await;
     assert_eq!(r.status, StatusCode::ACCEPTED);
-    let code = h.sms.last_code(phone.value()).unwrap();
+    let code = h.sms.code_for(&phone).unwrap();
 
     let resps = futures_util::future::join_all((0..20).map(|i| {
         let h = h.clone();
@@ -1204,7 +1205,7 @@ async fn disposable_domains_virtual_carriers_disabled_accounts_and_email_only_mo
     // Uninvited SMS is silently skipped (not sent).
     let sms_r = heo.sms_send("13911112222").await;
     assert_eq!(sms_r.status, StatusCode::ACCEPTED);
-    assert_eq!(heo.sms.sent_count(), 0);
+    assert_eq!(heo.sms.sent().len(), 0);
     // Uninvited Email without challenge gets 426 upgrade_required; with challenge succeeds.
     let em_no_ch = heo.email_send("new-email-only@example.com").await;
     assert_eq!(
