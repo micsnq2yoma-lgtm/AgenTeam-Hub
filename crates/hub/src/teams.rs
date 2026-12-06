@@ -173,10 +173,7 @@ pub fn normalize_team_code(raw: &str) -> Option<String> {
     if cleaned.len() != TEAM_CODE_CHARS {
         return None;
     }
-    if !cleaned
-        .bytes()
-        .all(|b| TEAM_CODE_ALPHABET.contains(&b))
-    {
+    if !cleaned.bytes().all(|b| TEAM_CODE_ALPHABET.contains(&b)) {
         return None;
     }
     Some(cleaned)

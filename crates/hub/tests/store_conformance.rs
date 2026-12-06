@@ -980,9 +980,7 @@ async fn open_auth_teams_and_tombstones_conformance(store: Arc<dyn HubStore>) {
     use hub::challenge::{AuthChallenge, ChallengeKind, ChallengePurpose};
     use hub::skills::Visibility;
     use hub::store::quota::{Admission, Limits, Reservation};
-    use hub::store::{
-        DeleteAccountOutcome, JoinTeamOutcome, LeaveTeamOutcome, RegistrationMode,
-    };
+    use hub::store::{DeleteAccountOutcome, JoinTeamOutcome, LeaveTeamOutcome, RegistrationMode};
     use hub::teams::{hash_team_code, TeamRole, FOUNDERS_TEAM_ID};
     use std::net::IpAddr;
 
@@ -1014,12 +1012,20 @@ async fn open_auth_teams_and_tombstones_conformance(store: Arc<dyn HubStore>) {
             _ => None,
         })
         .collect();
-    assert_eq!(created.len(), 1, "exactly one concurrent open registration wins");
+    assert_eq!(
+        created.len(),
+        1,
+        "exactly one concurrent open registration wins"
+    );
     assert_eq!(existing.len(), 11);
     assert!(existing.iter().all(|&id| id == created[0]));
     let public_user_id = created[0];
     // Open-registered users start with no teams and 0 speech quota.
-    assert!(store.list_user_teams(public_user_id).await.unwrap().is_empty());
+    assert!(store
+        .list_user_teams(public_user_id)
+        .await
+        .unwrap()
+        .is_empty());
     assert!(store
         .effective_speech_limits(public_user_id)
         .await

@@ -215,7 +215,10 @@ pub trait SkillStore: Send + Sync {
     ) -> StoreResult<Option<PublisherToken>>;
 
     async fn publisher_token_active(&self, token_hash: &[u8]) -> StoreResult<bool> {
-        Ok(self.find_active_publisher_token(token_hash).await?.is_some())
+        Ok(self
+            .find_active_publisher_token(token_hash)
+            .await?
+            .is_some())
     }
     async fn list_publisher_tokens(&self) -> StoreResult<Vec<PublisherToken>>;
     async fn revoke_publisher_token(&self, id: Uuid, now: DateTime<Utc>) -> StoreResult<bool>;

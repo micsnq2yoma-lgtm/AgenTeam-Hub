@@ -1709,12 +1709,11 @@ impl SkillStore for PgStore {
         .bind(now)
         .execute(&mut *tx)
         .await?;
-        let skill_row = sqlx::query(
-            "SELECT visibility, team_id FROM skills WHERE name = $1 FOR UPDATE",
-        )
-        .bind(&v.name)
-        .fetch_one(&mut *tx)
-        .await?;
+        let skill_row =
+            sqlx::query("SELECT visibility, team_id FROM skills WHERE name = $1 FOR UPDATE")
+                .bind(&v.name)
+                .fetch_one(&mut *tx)
+                .await?;
         let existing_vis: String = skill_row.try_get("visibility")?;
         let existing_team: Option<Uuid> = skill_row.try_get("team_id")?;
         if existing_vis != v.visibility.as_str() || existing_team != v.team_id {
@@ -1838,12 +1837,12 @@ impl SkillStore for PgStore {
     }
 
     async fn resolve_team_id_by_slug(&self, slug: &str) -> StoreResult<Option<Uuid>> {
-        Ok(sqlx::query_scalar(
-            "SELECT id FROM teams WHERE slug = $1 AND archived_at IS NULL",
+        Ok(
+            sqlx::query_scalar("SELECT id FROM teams WHERE slug = $1 AND archived_at IS NULL")
+                .bind(slug)
+                .fetch_optional(&self.pool)
+                .await?,
         )
-        .bind(slug)
-        .fetch_optional(&self.pool)
-        .await?)
     }
 
     async fn list_versions(&self, name: &str) -> StoreResult<Vec<VersionRecord>> {

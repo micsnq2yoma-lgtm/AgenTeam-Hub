@@ -251,7 +251,10 @@ impl AuthService {
             .store
             .rate_bucket_record(&subnet_ch_key, secs(3600), now)
             .await?;
-        let send_count = self.store.rate_bucket_current(&subnet_send_key, now).await?;
+        let send_count = self
+            .store
+            .rate_bucket_current(&subnet_send_key, now)
+            .await?;
         let global_sms = self
             .store
             .rate_bucket_current("send:sms:global:d", now)
@@ -311,7 +314,11 @@ impl AuthService {
         Ok(())
     }
 
-    async fn record_invalid_challenge(&self, ip: IpAddr, now: DateTime<Utc>) -> Result<(), ApiError> {
+    async fn record_invalid_challenge(
+        &self,
+        ip: IpAddr,
+        now: DateTime<Utc>,
+    ) -> Result<(), ApiError> {
         let p = &self.policy;
         let key = format!("challenge:invalid:ip:{ip}");
         let hits = self
@@ -673,7 +680,12 @@ impl AuthService {
         let p = &self.policy;
         if let Err(retry) = self
             .store
-            .rate_bucket_hit("send:email:global:h", p.email_global_hourly_cap, secs(3600), now)
+            .rate_bucket_hit(
+                "send:email:global:h",
+                p.email_global_hourly_cap,
+                secs(3600),
+                now,
+            )
             .await?
         {
             tracing::warn!("global hourly email budget exhausted");
@@ -681,7 +693,12 @@ impl AuthService {
         }
         if let Err(retry) = self
             .store
-            .rate_bucket_hit("send:email:global:d", p.email_global_daily_cap, secs(86_400), now)
+            .rate_bucket_hit(
+                "send:email:global:d",
+                p.email_global_daily_cap,
+                secs(86_400),
+                now,
+            )
             .await?
         {
             tracing::warn!("global daily email budget exhausted");
@@ -1008,11 +1025,7 @@ impl AuthService {
         if s.revoked_at.is_some() || s.access_expires_at <= now {
             return Err(invalid());
         }
-        let user = self
-            .store
-            .get_user(s.user_id)
-            .await?
-            .ok_or_else(invalid)?;
+        let user = self.store.get_user(s.user_id).await?.ok_or_else(invalid)?;
         if user.disabled_at.is_some() {
             return Err(ApiError::new(ErrorCode::AccountDisabled));
         }
@@ -1199,14 +1212,22 @@ impl AuthService {
                 let storage_key = format!("{DELETE_EMAIL_CODE_PREFIX}{}", id.value());
                 let Some(rec) = self.store.bump_email_code_attempts(&storage_key).await? else {
                     self.store
-                        .rate_bucket_record(&fail_key, secs(self.policy.verify_fail_window_seconds), now)
+                        .rate_bucket_record(
+                            &fail_key,
+                            secs(self.policy.verify_fail_window_seconds),
+                            now,
+                        )
                         .await?;
                     return Err(ApiError::new(ErrorCode::InvalidCode));
                 };
                 if rec.expires_at <= now {
                     self.store.delete_email_code(&storage_key).await?;
                     self.store
-                        .rate_bucket_record(&fail_key, secs(self.policy.verify_fail_window_seconds), now)
+                        .rate_bucket_record(
+                            &fail_key,
+                            secs(self.policy.verify_fail_window_seconds),
+                            now,
+                        )
                         .await?;
                     return Err(ApiError::new(ErrorCode::InvalidCode));
                 }

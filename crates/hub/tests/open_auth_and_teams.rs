@@ -109,7 +109,10 @@ async fn t01_unchallenged_legacy_stranger_gets_426_while_existing_works() {
 
     // Uninvited stranger without challenge -> 426 upgrade_required, zero SMS sent.
     let r = h.sms_send("13900002222").await;
-    assert_eq!((r.status, r.code()), (StatusCode::UPGRADE_REQUIRED, "upgrade_required"));
+    assert_eq!(
+        (r.status, r.code()),
+        (StatusCode::UPGRADE_REQUIRED, "upgrade_required")
+    );
     assert_eq!(h.sms.sent_count(), 0);
 
     // Invited (existing/legacy) user without challenge -> 202 Accepted.
@@ -123,7 +126,10 @@ async fn t01_unchallenged_legacy_stranger_gets_426_while_existing_works() {
     let hs = Harness::with_policy(strict);
     hs.invite("13800001111").await;
     let r = hs.sms_send("13800001111").await;
-    assert_eq!((r.status, r.code()), (StatusCode::BAD_REQUEST, "challenge_required"));
+    assert_eq!(
+        (r.status, r.code()),
+        (StatusCode::BAD_REQUEST, "challenge_required")
+    );
     assert_eq!(hs.sms.sent_count(), 0);
 }
 
@@ -162,7 +168,10 @@ async fn t02_fifty_way_challenge_replay_allows_exactly_one_send() {
         .filter(|r| r.status == StatusCode::BAD_REQUEST && r.code() == "invalid_challenge")
         .count();
     assert_eq!(accepted, 1, "exactly one replay may consume the challenge");
-    assert_eq!(invalid, 49, "all other replays must fail as invalid_challenge");
+    assert_eq!(
+        invalid, 49,
+        "all other replays must fail as invalid_challenge"
+    );
     assert_eq!(h.sms.sent_count(), 1);
 }
 
@@ -241,7 +250,10 @@ async fn t03_subnet_proxy_pool_elevates_pow_limits_and_auto_bans_ip() {
                 bad_ip,
             )
             .await;
-        assert_eq!((r.status, r.code()), (StatusCode::BAD_REQUEST, "invalid_challenge"));
+        assert_eq!(
+            (r.status, r.code()),
+            (StatusCode::BAD_REQUEST, "invalid_challenge")
+        );
     }
     // 11th request (even requesting a new challenge) is immediately banned with 429.
     let r = h
@@ -257,7 +269,10 @@ async fn t03_subnet_proxy_pool_elevates_pow_limits_and_auto_bans_ip() {
             bad_ip,
         )
         .await;
-    assert_eq!((r.status, r.code()), (StatusCode::TOO_MANY_REQUESTS, "rate_limited"));
+    assert_eq!(
+        (r.status, r.code()),
+        (StatusCode::TOO_MANY_REQUESTS, "rate_limited")
+    );
     let retry: u64 = r.headers["retry-after"].to_str().unwrap().parse().unwrap();
     assert!(retry > 3600, "ban should last ~24h, got {retry}s");
 }
@@ -347,7 +362,10 @@ async fn t04_global_alert_watermark_protects_known_devices_without_splitting_poo
     let (cid, cnt, pk, sig, diff2) = h
         .solved_send_challenge(ChallengeKind::Sms, &s2, &sk2, "198.51.103.1")
         .await;
-    assert_eq!(diff2, 12, "stranger should receive elevated PoW during alert state");
+    assert_eq!(
+        diff2, 12,
+        "stranger should receive elevated PoW during alert state"
+    );
     let r = h
         .call(
             Method::POST,
@@ -385,13 +403,19 @@ async fn t04_global_alert_watermark_protects_known_devices_without_splitting_poo
             "198.51.104.1",
         )
         .await;
-    assert_eq!((r.status, r.code()), (StatusCode::TOO_MANY_REQUESTS, "rate_limited"));
+    assert_eq!(
+        (r.status, r.code()),
+        (StatusCode::TOO_MANY_REQUESTS, "rate_limited")
+    );
 
     // 4. Known device still gets base PoW (8) and bypasses stranger alert cap!
     let (cid, cnt, pk, sig, known_diff) = h
         .solved_send_challenge(ChallengeKind::Sms, &known_phone, &known_sk, "198.51.105.1")
         .await;
-    assert_eq!(known_diff, 8, "known device stays at base difficulty in alert state");
+    assert_eq!(
+        known_diff, 8,
+        "known device stays at base difficulty in alert state"
+    );
     let r = h
         .call(
             Method::POST,
@@ -513,7 +537,12 @@ async fn t06_team_code_isolation_skills_scoping_and_rotation() {
             IP,
         )
         .await;
-    assert_eq!(team_resp.status, StatusCode::CREATED, "{:?}", team_resp.body);
+    assert_eq!(
+        team_resp.status,
+        StatusCode::CREATED,
+        "{:?}",
+        team_resp.body
+    );
     let acme_id = team_resp.body["id"].as_str().unwrap().to_string();
 
     let code_resp = h
@@ -525,7 +554,12 @@ async fn t06_team_code_isolation_skills_scoping_and_rotation() {
             IP,
         )
         .await;
-    assert_eq!(code_resp.status, StatusCode::CREATED, "{:?}", code_resp.body);
+    assert_eq!(
+        code_resp.status,
+        StatusCode::CREATED,
+        "{:?}",
+        code_resp.body
+    );
     let acme_code = code_resp.body["code"].as_str().unwrap().to_string();
 
     // Create an unrestricted publisher token (for public + founders) and a scoped acme token.
@@ -570,7 +604,10 @@ async fn t06_team_code_isolation_skills_scoping_and_rotation() {
             IP,
         )
         .await;
-    assert_eq!((forbid_pub.status, forbid_pub.code()), (StatusCode::FORBIDDEN, "forbidden"));
+    assert_eq!(
+        (forbid_pub.status, forbid_pub.code()),
+        (StatusCode::FORBIDDEN, "forbidden")
+    );
 
     let forbid_founders = h
         .call(
@@ -598,15 +635,39 @@ async fn t06_team_code_isolation_skills_scoping_and_rotation() {
     for (pt, body) in [
         (
             &global_pt,
-            signed_skill_body(&skill_sk, "k1", "public-skill", "1.0.0", b"pub-zip", Some("public"), None),
+            signed_skill_body(
+                &skill_sk,
+                "k1",
+                "public-skill",
+                "1.0.0",
+                b"pub-zip",
+                Some("public"),
+                None,
+            ),
         ),
         (
             &global_pt,
-            signed_skill_body(&skill_sk, "k1", "founders-only", "1.0.0", b"f-zip", None, None),
+            signed_skill_body(
+                &skill_sk,
+                "k1",
+                "founders-only",
+                "1.0.0",
+                b"f-zip",
+                None,
+                None,
+            ),
         ),
         (
             &acme_pt,
-            signed_skill_body(&skill_sk, "k1", "acme-secret", "1.0.0", b"acme-zip", Some("team"), Some("acme")),
+            signed_skill_body(
+                &skill_sk,
+                "k1",
+                "acme-secret",
+                "1.0.0",
+                b"acme-zip",
+                Some("team"),
+                Some("acme"),
+            ),
         ),
     ] {
         let r = h
@@ -633,7 +694,10 @@ async fn t06_team_code_isolation_skills_scoping_and_rotation() {
             IP,
         )
         .await;
-    assert_eq!((hijack.status, hijack.code()), (StatusCode::FORBIDDEN, "forbidden"));
+    assert_eq!(
+        (hijack.status, hijack.code()),
+        (StatusCode::FORBIDDEN, "forbidden")
+    );
 
     // Register a public (uninvited) user via open registration.
     let pub_sk = signing_key(71);
@@ -696,7 +760,10 @@ async fn t06_team_code_isolation_skills_scoping_and_rotation() {
                 IP,
             )
             .await;
-        assert_eq!((r.status, r.code()), (StatusCode::FORBIDDEN, "invalid_team_code"));
+        assert_eq!(
+            (r.status, r.code()),
+            (StatusCode::FORBIDDEN, "invalid_team_code")
+        );
     }
     let locked = h
         .call(
@@ -707,7 +774,10 @@ async fn t06_team_code_isolation_skills_scoping_and_rotation() {
             IP,
         )
         .await;
-    assert_eq!((locked.status, locked.code()), (StatusCode::TOO_MANY_REQUESTS, "rate_limited"));
+    assert_eq!(
+        (locked.status, locked.code()),
+        (StatusCode::TOO_MANY_REQUESTS, "rate_limited")
+    );
 
     // After 1 hour window expires, joining with valid team code succeeds.
     h.advance(3601);
@@ -733,7 +803,10 @@ async fn t06_team_code_isolation_skills_scoping_and_rotation() {
             IP,
         )
         .await;
-    assert_eq!((again.status, again.code()), (StatusCode::CONFLICT, "already_team_member"));
+    assert_eq!(
+        (again.status, again.code()),
+        (StatusCode::CONFLICT, "already_team_member")
+    );
 
     // Now the user can see and download `acme-secret`, still not `founders-only`.
     let cat2 = h.get("/v1/skills", &pub_token).await;
@@ -744,12 +817,17 @@ async fn t06_team_code_isolation_skills_scoping_and_rotation() {
         .map(|s| s["name"].as_str().unwrap())
         .collect();
     assert_eq!(names2, vec!["acme-secret", "public-skill"]);
-    let dl = h.get("/v1/skills/acme-secret/versions/1.0.0/bundle", &pub_token).await;
+    let dl = h
+        .get("/v1/skills/acme-secret/versions/1.0.0/bundle", &pub_token)
+        .await;
     assert_eq!(dl.status, StatusCode::OK);
     let f_dl = h
         .get("/v1/skills/founders-only/versions/1.0.0/bundle", &pub_token)
         .await;
-    assert_eq!((f_dl.status, f_dl.code()), (StatusCode::NOT_FOUND, "skill_not_found"));
+    assert_eq!(
+        (f_dl.status, f_dl.code()),
+        (StatusCode::NOT_FOUND, "skill_not_found")
+    );
 
     // Rotating team codes revokes old code without removing existing members.
     let rotated = h
@@ -828,7 +906,10 @@ async fn t07_public_user_speech_blocked_until_team_join_and_global_breaker() {
     )
     .await;
     let code = h.mail.last_code(email.value()).unwrap();
-    let grant = h.email_verify("public-speech@example.com", &code).await.body;
+    let grant = h
+        .email_verify("public-speech@example.com", &code)
+        .await
+        .body;
     let token = grant["access_token"].as_str().unwrap();
     let user_id = Uuid::parse_str(grant["user"]["id"].as_str().unwrap()).unwrap();
 
@@ -939,7 +1020,14 @@ async fn t08_self_delete_sole_owner_guard_and_monthly_tombstone_inheritance() {
         estimated_ms: 15 * 60_000,
     };
     h.store
-        .admit_job(&res, Limits { daily_ms: 60 * 60_000, monthly_ms: 600 * 60_000 }, None)
+        .admit_job(
+            &res,
+            Limits {
+                daily_ms: 60 * 60_000,
+                monthly_ms: 600 * 60_000,
+            },
+            None,
+        )
         .await
         .unwrap();
     h.store
@@ -1002,7 +1090,10 @@ async fn t08_self_delete_sole_owner_guard_and_monthly_tombstone_inheritance() {
     assert_eq!(deleted.status, StatusCode::NO_CONTENT);
 
     // Old bearer token is immediately invalid and user row is gone.
-    assert_eq!(h.get("/v1/me", &token).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        h.get("/v1/me", &token).await.status,
+        StatusCode::UNAUTHORIZED
+    );
     assert!(h.store.get_user(uid).await.unwrap().is_none());
 
     // Re-register with the exact same email in the same month -> inherits 15 min usage!
@@ -1077,7 +1168,10 @@ async fn disposable_domains_virtual_carriers_disabled_accounts_and_email_only_mo
             assert_eq!(r.status, StatusCode::ACCEPTED, "attempt {attempt}");
             h.advance(61);
         } else {
-            assert_eq!((r.status, r.code()), (StatusCode::TOO_MANY_REQUESTS, "rate_limited"));
+            assert_eq!(
+                (r.status, r.code()),
+                (StatusCode::TOO_MANY_REQUESTS, "rate_limited")
+            );
         }
     }
 
@@ -1091,7 +1185,10 @@ async fn disposable_domains_virtual_carriers_disabled_accounts_and_email_only_mo
         .await
         .unwrap();
     let me = h.get("/v1/me", tok).await;
-    assert_eq!((me.status, me.code()), (StatusCode::FORBIDDEN, "account_disabled"));
+    assert_eq!(
+        (me.status, me.code()),
+        (StatusCode::FORBIDDEN, "account_disabled")
+    );
     h.email_send("banned@example.com").await;
     let code = h.mail.last_code("banned@example.com").unwrap();
     let relogin = h.email_verify("banned@example.com", &code).await;

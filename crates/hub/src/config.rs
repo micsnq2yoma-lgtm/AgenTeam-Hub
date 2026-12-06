@@ -223,8 +223,9 @@ impl Config {
             cfg.listen = listen.parse().context("HUB_LISTEN")?;
         }
         if let Ok(mode) = std::env::var("HUB_REGISTRATION_MODE") {
-            cfg.auth.registration_mode = RegistrationMode::parse(&mode)
-                .ok_or_else(|| anyhow::anyhow!("HUB_REGISTRATION_MODE must be invite_only, email_only, or open"))?;
+            cfg.auth.registration_mode = RegistrationMode::parse(&mode).ok_or_else(|| {
+                anyhow::anyhow!("HUB_REGISTRATION_MODE must be invite_only, email_only, or open")
+            })?;
         }
         cfg.validate()?;
         Ok(cfg)

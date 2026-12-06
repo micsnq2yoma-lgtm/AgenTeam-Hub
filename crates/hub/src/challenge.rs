@@ -7,7 +7,7 @@ use std::net::IpAddr;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -234,13 +234,7 @@ pub fn verify_device_pop(
     let Ok(sig) = Signature::from_slice(&raw) else {
         return false;
     };
-    let msg = device_pop_message(
-        purpose,
-        challenge_id,
-        kind,
-        normalized_identifier,
-        counter,
-    );
+    let msg = device_pop_message(purpose, challenge_id, kind, normalized_identifier, counter);
     vk.verify_strict(msg.as_bytes(), &sig).is_ok()
 }
 
@@ -332,9 +326,9 @@ const BUILTIN_DISPOSABLE_EMAIL_DOMAINS: &[&str] = &[
 
 pub fn is_builtin_disposable_domain(domain: &str) -> bool {
     let lower = domain.trim().to_ascii_lowercase();
-    BUILTIN_DISPOSABLE_EMAIL_DOMAINS.iter().any(|&blocked| {
-        lower == blocked || lower.ends_with(&format!(".{blocked}"))
-    })
+    BUILTIN_DISPOSABLE_EMAIL_DOMAINS
+        .iter()
+        .any(|&blocked| lower == blocked || lower.ends_with(&format!(".{blocked}")))
 }
 
 #[cfg(test)]

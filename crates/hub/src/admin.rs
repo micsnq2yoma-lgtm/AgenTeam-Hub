@@ -635,12 +635,15 @@ pub async fn run_team(
                 .await?
                 .with_context(|| format!("unknown team `{team_slug}`"))?;
             let id = Identifier::parse_any(identifier).context("invalid identifier")?;
-            let role = TeamRole::parse(role).context("role must be `owner`, `admin` or `member`")?;
+            let role =
+                TeamRole::parse(role).context("role must be `owner`, `admin` or `member`")?;
             let rec = store
                 .find_identity(&id)
                 .await?
                 .with_context(|| format!("no account for {} {}", id.kind().as_str(), id.value()))?;
-            store.add_team_member(team.id, rec.user_id, role, now).await?;
+            store
+                .add_team_member(team.id, rec.user_id, role, now)
+                .await?;
             writeln!(
                 out,
                 "added {} {} to {} as {}",

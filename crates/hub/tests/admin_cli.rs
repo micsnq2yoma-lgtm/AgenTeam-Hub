@@ -266,7 +266,15 @@ async fn team_cli_lifecycle_and_user_disable() {
 
     let created = run_any(
         &store,
-        &["team", "code-create", "acme", "--max-uses", "5", "--note", "onboarding"],
+        &[
+            "team",
+            "code-create",
+            "acme",
+            "--max-uses",
+            "5",
+            "--note",
+            "onboarding",
+        ],
     )
     .await
     .unwrap();
@@ -280,7 +288,12 @@ async fn team_cli_lifecycle_and_user_disable() {
 
     let id = Identifier::email("alice@example.com").unwrap();
     let hub::store::LoginOutcome::Created(user) = store
-        .login_identity_with_mode(&id, hub::store::RegistrationMode::Open, None, chrono::Utc::now())
+        .login_identity_with_mode(
+            &id,
+            hub::store::RegistrationMode::Open,
+            None,
+            chrono::Utc::now(),
+        )
         .await
         .unwrap()
     else {
@@ -288,21 +301,43 @@ async fn team_cli_lifecycle_and_user_disable() {
     };
     run_any(
         &store,
-        &["team", "member-add", "acme", "alice@example.com", "--role", "admin"],
+        &[
+            "team",
+            "member-add",
+            "acme",
+            "alice@example.com",
+            "--role",
+            "admin",
+        ],
     )
     .await
     .unwrap();
     let members = run_any(&store, &["team", "member-list", "acme"])
         .await
         .unwrap();
-    assert!(members.contains(&user.id.to_string()) && members.contains("admin"), "{members}");
+    assert!(
+        members.contains(&user.id.to_string()) && members.contains("admin"),
+        "{members}"
+    );
 
     run_any(&store, &["user", "disable", "alice@example.com"])
         .await
         .unwrap();
-    assert!(store.get_user(user.id).await.unwrap().unwrap().disabled_at.is_some());
+    assert!(store
+        .get_user(user.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .disabled_at
+        .is_some());
     run_any(&store, &["user", "enable", "alice@example.com"])
         .await
         .unwrap();
-    assert!(store.get_user(user.id).await.unwrap().unwrap().disabled_at.is_none());
+    assert!(store
+        .get_user(user.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .disabled_at
+        .is_none());
 }

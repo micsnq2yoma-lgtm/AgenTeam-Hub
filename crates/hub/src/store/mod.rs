@@ -242,7 +242,9 @@ pub enum RotateOutcome {
     Rotated(SessionRecord),
     /// The refresh token had already been rotated; every session of the device was
     /// revoked as part of this call.
-    Reused { device_id: Uuid },
+    Reused {
+        device_id: Uuid,
+    },
     /// Unknown, expired or revoked.
     Invalid,
 }

@@ -201,6 +201,33 @@ where
     }
 }
 
+/// Optional JSON body: accepts an empty body (`None`) or a valid JSON payload.
+pub struct OptionalApiJson<T>(pub Option<T>);
+
+impl<S, T> FromRequest<S> for OptionalApiJson<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let bytes = Bytes::from_request(req, state).await.map_err(|rej| {
+            if rej.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                ApiError::new(ErrorCode::PayloadTooLarge)
+            } else {
+                ApiError::new(ErrorCode::InvalidRequest)
+            }
+        })?;
+        if bytes.is_empty() {
+            return Ok(OptionalApiJson(None));
+        }
+        serde_json::from_slice(&bytes)
+            .map(|v| OptionalApiJson(Some(v)))
+            .map_err(|_| ApiError::new(ErrorCode::InvalidRequest))
+    }
+}
+
 fn map_json_rejection(rej: JsonRejection) -> ApiError {
     if rej.status() == StatusCode::PAYLOAD_TOO_LARGE {
         ApiError::new(ErrorCode::PayloadTooLarge)
@@ -431,9 +458,9 @@ async fn send_delete_code(
     State(st): State<AppState>,
     ClientIp(ip): ClientIp,
     Authed(ctx): Authed,
-    body: Option<ApiJson<DeleteCodeRequest>>,
+    OptionalApiJson(body): OptionalApiJson<DeleteCodeRequest>,
 ) -> Result<Response, ApiError> {
-    let channel = body.and_then(|ApiJson(r)| r.channel);
+    let channel = body.and_then(|r| r.channel);
     let r = st.svc.send_delete_code(&ctx, channel, ip).await?;
     Ok((StatusCode::ACCEPTED, Json(r)).into_response())
 }
@@ -561,10 +588,10 @@ async fn admin_create_team_code(
     State(st): State<AppState>,
     Admin(_): Admin,
     Path(team_id): Path<String>,
-    body: Option<ApiJson<CreateTeamCodeRequest>>,
+    OptionalApiJson(body): OptionalApiJson<CreateTeamCodeRequest>,
 ) -> Result<Response, ApiError> {
     let team_id = Uuid::parse_str(&team_id).map_err(|_| ApiError::new(ErrorCode::NotFound))?;
-    let req = body.map(|ApiJson(r)| r).unwrap_or(CreateTeamCodeRequest {
+    let req = body.unwrap_or(CreateTeamCodeRequest {
         max_uses: None,
         expires_in_hours: None,
         note: None,
@@ -598,10 +625,10 @@ async fn admin_rotate_team_codes(
     State(st): State<AppState>,
     Admin(_): Admin,
     Path(team_id): Path<String>,
-    body: Option<ApiJson<CreateTeamCodeRequest>>,
+    OptionalApiJson(body): OptionalApiJson<CreateTeamCodeRequest>,
 ) -> Result<Response, ApiError> {
     let team_id = Uuid::parse_str(&team_id).map_err(|_| ApiError::new(ErrorCode::NotFound))?;
-    let req = body.map(|ApiJson(r)| r).unwrap_or(CreateTeamCodeRequest {
+    let req = body.unwrap_or(CreateTeamCodeRequest {
         max_uses: None,
         expires_in_hours: None,
         note: None,

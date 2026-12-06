@@ -849,10 +849,13 @@ impl Store for MemoryStore {
         now: DateTime<Utc>,
     ) -> StoreResult<Result<RateHit, u64>> {
         let mut g = self.lock();
-        let entry = g.rate_buckets.entry(bucket_key.to_string()).or_insert(RateBucket {
-            hits: 0,
-            expires_at: now + window,
-        });
+        let entry = g
+            .rate_buckets
+            .entry(bucket_key.to_string())
+            .or_insert(RateBucket {
+                hits: 0,
+                expires_at: now + window,
+            });
         if entry.expires_at <= now {
             entry.hits = 0;
             entry.expires_at = now + window;
@@ -875,10 +878,13 @@ impl Store for MemoryStore {
         now: DateTime<Utc>,
     ) -> StoreResult<u32> {
         let mut g = self.lock();
-        let entry = g.rate_buckets.entry(bucket_key.to_string()).or_insert(RateBucket {
-            hits: 0,
-            expires_at: now + window,
-        });
+        let entry = g
+            .rate_buckets
+            .entry(bucket_key.to_string())
+            .or_insert(RateBucket {
+                hits: 0,
+                expires_at: now + window,
+            });
         if entry.expires_at <= now {
             entry.hits = 0;
             entry.expires_at = now + window;
@@ -963,12 +969,7 @@ impl Store for MemoryStore {
     }
 
     async fn get_team_by_slug(&self, slug: &str) -> StoreResult<Option<Team>> {
-        Ok(self
-            .lock()
-            .teams
-            .values()
-            .find(|t| t.slug == slug)
-            .cloned())
+        Ok(self.lock().teams.values().find(|t| t.slug == slug).cloned())
     }
 
     async fn list_teams(&self) -> StoreResult<Vec<Team>> {
@@ -1157,7 +1158,11 @@ impl Store for MemoryStore {
             .filter(|m| m.team_id == team_id)
             .cloned()
             .collect();
-        out.sort_by(|a, b| a.joined_at.cmp(&b.joined_at).then(a.user_id.cmp(&b.user_id)));
+        out.sort_by(|a, b| {
+            a.joined_at
+                .cmp(&b.joined_at)
+                .then(a.user_id.cmp(&b.user_id))
+        });
         Ok(out)
     }
 
