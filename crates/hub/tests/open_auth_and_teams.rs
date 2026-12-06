@@ -168,10 +168,18 @@ async fn t02_fifty_way_challenge_replay_allows_exactly_one_send() {
         .iter()
         .filter(|r| r.status == StatusCode::BAD_REQUEST && r.code() == "invalid_challenge")
         .count();
+    let auto_banned = resps
+        .iter()
+        .filter(|r| r.status == StatusCode::TOO_MANY_REQUESTS && r.code() == "rate_limited")
+        .count();
     assert_eq!(accepted, 1, "exactly one replay may consume the challenge");
     assert_eq!(
-        invalid, 49,
-        "all other replays must fail as invalid_challenge"
+        invalid, 10,
+        "first 10 replays fail as invalid_challenge before auto-ban kicks in"
+    );
+    assert_eq!(
+        auto_banned, 39,
+        "remaining 39 replays are blocked by automatic IP ban"
     );
     assert_eq!(h.sms.sent().len(), 1);
 }
@@ -477,18 +485,55 @@ async fn t05_twenty_way_concurrent_open_registration_is_atomic() {
     }))
     .await;
 
-    for r in &resps {
-        assert_eq!(r.status, StatusCode::OK, "expected zero 500s: {:?}", r.body);
-    }
-    let created = resps
+    let ok_resps: Vec<_> = resps.iter().filter(|r| r.status == StatusCode::OK).collect();
+    let invalid_code = resps
         .iter()
-        .filter(|r| r.body["new_account"] == true)
+        .filter(|r| r.status == StatusCode::BAD_REQUEST && r.code() == "invalid_code")
         .count();
-    assert_eq!(created, 1, "exactly one verify creates the account");
-    let first_uid = resps[0].body["user"]["id"].as_str().unwrap();
-    assert!(resps
+    assert!(
+        resps.iter().all(|r| !r.status.is_server_error()),
+        "zero 500s under 20-way concurrent verify"
+    );
+    assert_eq!(ok_resps.len(), 1, "one-time SMS code is consumed once");
+    assert_eq!(invalid_code, 19);
+    assert_eq!(ok_resps[0].body["new_account"], true);
+
+    // Also verify 20-way concurrent open account creation directly at the store layer
+    // (simulating an upstream verifier accepting concurrent checks in the same ms).
+    let race_phone = Identifier::phone("13800060001").unwrap();
+    let outcomes = futures_util::future::join_all((0..20).map(|_| {
+        let store = h.store.clone();
+        let id = race_phone.clone();
+        let now = h.clock.now();
+        async move {
+            store
+                .login_identity_with_mode(&id, RegistrationMode::Open, None, now)
+                .await
+                .unwrap()
+        }
+    }))
+    .await;
+    let created: Vec<Uuid> = outcomes
         .iter()
-        .all(|r| r.body["user"]["id"].as_str() == Some(first_uid)));
+        .filter_map(|o| match o {
+            hub::store::LoginOutcome::Created(u) => Some(u.id),
+            _ => None,
+        })
+        .collect();
+    let existing: Vec<Uuid> = outcomes
+        .iter()
+        .filter_map(|o| match o {
+            hub::store::LoginOutcome::Existing(u) => Some(u.id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        created.len(),
+        1,
+        "exactly one concurrent open registration wins"
+    );
+    assert_eq!(existing.len(), 19);
+    assert!(existing.iter().all(|&uid| uid == created[0]));
 }
 
 /// T-06: Multi-tenant team codes, skill visibility isolation (`404 skill_not_found`),
@@ -510,10 +555,9 @@ async fn t06_team_code_isolation_skills_scoping_and_rotation() {
 
     // Set up admin (invited -> auto-joins founders team).
     h.invite("admin@example.com").await;
-    let admin_token = h.email_login("admin@example.com").await["access_token"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let admin_grant = h.email_login("admin@example.com").await;
+    let mut admin_token = admin_grant["access_token"].as_str().unwrap().to_string();
+    let admin_refresh = admin_grant["refresh_token"].as_str().unwrap().to_string();
     assert!(h
         .hub_store
         .set_role(
@@ -720,10 +764,9 @@ async fn t06_team_code_isolation_skills_scoping_and_rotation() {
         .await;
     assert_eq!(r.status, StatusCode::ACCEPTED);
     let code = h.mail.last_code(pub_email.value()).unwrap();
-    let pub_token = h.email_verify("stranger@example.com", &code).await.body["access_token"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let pub_grant = h.email_verify("stranger@example.com", &code).await.body;
+    let mut pub_token = pub_grant["access_token"].as_str().unwrap().to_string();
+    let pub_refresh = pub_grant["refresh_token"].as_str().unwrap().to_string();
 
     // Public user sees ONLY `public-skill`, never `founders-only` or `acme-secret`.
     let cat = h.get("/v1/skills", &pub_token).await;
@@ -780,8 +823,22 @@ async fn t06_team_code_isolation_skills_scoping_and_rotation() {
         (StatusCode::TOO_MANY_REQUESTS, "rate_limited")
     );
 
-    // After 1 hour window expires, joining with valid team code succeeds.
+    // After 1 hour window expires, refresh access tokens (15m TTL) and join with valid code.
     h.advance(3601);
+    pub_token = h
+        .post("/v1/auth/refresh", json!({ "refresh_token": pub_refresh }))
+        .await
+        .body["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    admin_token = h
+        .post("/v1/auth/refresh", json!({ "refresh_token": admin_refresh }))
+        .await
+        .body["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let joined = h
         .call(
             Method::POST,
