@@ -45,11 +45,18 @@ async fn main() -> anyhow::Result<()> {
         svc,
         speech: services.speech,
         speech_limits: cfg.speech.limits(),
+        speech_global_limits: cfg.speech.global_limits(),
+        speech_max_active_jobs: Some(cfg.speech.per_user_max_active_jobs),
         skills: services.skills,
+        teams: services.teams,
         trust_proxy_headers: cfg.trust_proxy_headers,
     });
     let listener = tokio::net::TcpListener::bind(cfg.listen).await?;
-    tracing::info!(listen = %cfg.listen, "hub listening");
+    tracing::info!(
+        listen = %cfg.listen,
+        registration_mode = cfg.auth.registration_mode.as_str(),
+        "hub listening"
+    );
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),

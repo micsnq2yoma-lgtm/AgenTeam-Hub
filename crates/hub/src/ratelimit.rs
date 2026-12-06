@@ -1,9 +1,10 @@
-//! Sliding-window counters for abuse limits.
+//! Sliding-window counters for auxiliary in-process abuse checks.
 //!
-//! In-process by design: Hub runs as a single instance for ≤50 users, and limits
-//! resetting on restart only loosens them briefly (Aliyun additionally enforces its
-//! own per-number interval). Keys may contain raw identifiers; they live only in
-//! memory and are never logged.
+//! Primary auth / SMS / email / team-code rate limits are persisted in the
+//! backing `Store` (`auth_rate_buckets`) so restarts do not reset budgets and
+//! high-cardinality keys never suffer truncation. This module remains available
+//! for lightweight in-memory tests and helpers, without the old 1,000-entry
+//! truncation cap.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -44,7 +45,6 @@ impl RateLimiter {
         };
         prune(q, now - limit.window);
         if q.len() as u64 >= u64::from(limit.max) {
-            // The oldest event inside the window determines when a slot frees up.
             let oldest = q.iter().rev().nth(limit.max as usize - 1).copied();
             let free_at = oldest.map(|t| t + limit.window).unwrap_or(now);
             Err((free_at - now).num_seconds().max(1) as u64)
@@ -56,7 +56,6 @@ impl RateLimiter {
     pub fn record(&self, key: &str, now: DateTime<Utc>) {
         let mut map = self.events.lock().expect("rate limiter poisoned");
         if map.len() > SWEEP_THRESHOLD {
-            // Windows are at most a day long.
             let cutoff = now - Duration::days(1);
             map.retain(|_, q| {
                 prune(q, cutoff);
@@ -64,11 +63,8 @@ impl RateLimiter {
             });
         }
         let q = map.entry(key.to_string()).or_default();
+        prune(q, now - Duration::days(1));
         q.push_back(now);
-        // Bound memory per key; no limit in use needs more than this.
-        while q.len() > 1_000 {
-            q.pop_front();
-        }
     }
 
     /// `check` then `record` on success.
@@ -104,10 +100,22 @@ mod tests {
         assert!(rl.hit("k", lim, t0).is_ok());
         assert!(rl.hit("k", lim, t0 + Duration::seconds(10)).is_ok());
         assert_eq!(rl.hit("k", lim, t0 + Duration::seconds(20)), Err(40));
-        // First event leaves the window at t0+60.
         assert!(rl.hit("k", lim, t0 + Duration::seconds(61)).is_ok());
         assert!(rl.hit("other", lim, t0).is_ok());
         rl.clear("k");
         assert!(rl.check("k", lim, t0 + Duration::seconds(62)).is_ok());
+    }
+
+    #[test]
+    fn supports_caps_above_one_thousand_without_truncating() {
+        let rl = RateLimiter::new();
+        let t0 = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let lim = Limit::new(1_200, Duration::days(1));
+        for i in 0..1_200 {
+            assert!(rl.hit("global", lim, t0 + Duration::seconds(i)).is_ok());
+        }
+        assert!(rl
+            .hit("global", lim, t0 + Duration::seconds(1_201))
+            .is_err());
     }
 }

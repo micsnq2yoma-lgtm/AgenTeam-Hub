@@ -7,6 +7,7 @@
 pub mod admin;
 pub mod api;
 pub mod app;
+pub mod challenge;
 pub mod clock;
 pub mod config;
 pub mod crypto;
@@ -20,3 +21,4 @@ pub mod skills;
 pub mod sms;
 pub mod speech;
 pub mod store;
+pub mod teams;

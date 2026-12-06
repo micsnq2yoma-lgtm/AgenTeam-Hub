@@ -1,12 +1,17 @@
-//! Skills center: team catalog of CI-signed Skill bundles.
+//! Skills center: multi-tenant catalog of CI-signed Skill bundles.
 //!
 //! Contract: AgenTeam-Protocol `hub-api/skills.openapi.yaml`.
 //!
-//! Trust model. `AgenTeam-Skills` CI signs every bundle with an Ed25519 key that
-//! exists only as a CI secret. Hub verifies the signature on publish against the
-//! configured public keys and stores the bundle untouched; clients verify again
-//! against keys pinned in the app. Hub therefore cannot forge or alter a Skill —
-//! the most a compromised Hub can do is withhold one or serve an older signed one.
+//! Trust & isolation model:
+//! * `AgenTeam-Skills` CI signs every bundle with an Ed25519 key that exists only
+//!   as a CI secret. Hub verifies the signature on publish against trusted keys.
+//! * Every Skill is either `public` (visible to all authenticated accounts) or
+//!   `team` (scoped to a single `team_id`, default on publish).
+//! * Reads (`GET /v1/skills`, `/versions`, `/bundle`) enforce team membership in
+//!   the store query. Unknown or unauthorized names uniformly return
+//!   `404 skill_not_found` to prevent blind probing.
+//! * Existing Skills lock their `(visibility, team_id)` against cross-team
+//!   overwrite during publishing.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -25,6 +30,7 @@ use crate::error::{ApiError, ErrorCode};
 use crate::identity::Identifier;
 use crate::service::AuthContext;
 use crate::store::StoreResult;
+use crate::teams::{TeamRef, FOUNDERS_TEAM_ID};
 
 /// Compressed bundle cap. The client additionally enforces its own uncompressed
 /// package limits when extracting.
@@ -88,11 +94,38 @@ impl Policy {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Visibility {
+    Public,
+    #[default]
+    Team,
+}
+
+impl Visibility {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Visibility::Public => "public",
+            Visibility::Team => "team",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "public" => Some(Visibility::Public),
+            "team" => Some(Visibility::Team),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SkillRecord {
     pub name: String,
     pub description: String,
     pub policy: Policy,
+    pub visibility: Visibility,
+    pub team_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -120,6 +153,8 @@ impl VersionRecord {
 pub struct NewVersion {
     pub name: String,
     pub description: String,
+    pub visibility: Visibility,
+    pub team_id: Option<Uuid>,
     pub version: VersionRecord,
     pub bundle: Vec<u8>,
 }
@@ -131,12 +166,16 @@ pub enum PublishOutcome {
     Unchanged,
     /// The version id exists with different bytes.
     Conflict,
+    /// The skill already exists under a different `(visibility, team_id)`.
+    OwnershipConflict,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublisherToken {
     pub id: Uuid,
     pub note: String,
+    pub allowed_team_id: Option<Uuid>,
+    pub allow_public: bool,
     pub created_at: DateTime<Utc>,
     pub revoked_at: Option<DateTime<Utc>>,
 }
@@ -151,13 +190,36 @@ pub trait SkillStore: Send + Sync {
     async fn set_role(&self, id: &Identifier, role: Role) -> StoreResult<bool>;
 
     // publisher tokens
+    async fn create_publisher_token_scoped(
+        &self,
+        token_hash: &[u8],
+        note: &str,
+        allowed_team_id: Option<Uuid>,
+        allow_public: bool,
+        now: DateTime<Utc>,
+    ) -> StoreResult<PublisherToken>;
+
     async fn create_publisher_token(
         &self,
         token_hash: &[u8],
         note: &str,
         now: DateTime<Utc>,
-    ) -> StoreResult<PublisherToken>;
-    async fn publisher_token_active(&self, token_hash: &[u8]) -> StoreResult<bool>;
+    ) -> StoreResult<PublisherToken> {
+        self.create_publisher_token_scoped(token_hash, note, None, true, now)
+            .await
+    }
+
+    async fn find_active_publisher_token(
+        &self,
+        token_hash: &[u8],
+    ) -> StoreResult<Option<PublisherToken>>;
+
+    async fn publisher_token_active(&self, token_hash: &[u8]) -> StoreResult<bool> {
+        Ok(self
+            .find_active_publisher_token(token_hash)
+            .await?
+            .is_some())
+    }
     async fn list_publisher_tokens(&self) -> StoreResult<Vec<PublisherToken>>;
     async fn revoke_publisher_token(&self, id: Uuid, now: DateTime<Utc>) -> StoreResult<bool>;
 
@@ -168,9 +230,21 @@ pub trait SkillStore: Send + Sync {
         v: NewVersion,
         now: DateTime<Utc>,
     ) -> StoreResult<PublishOutcome>;
-    /// All Skills, sorted by name.
+    /// All Skills (admin/CLI), sorted by name.
     async fn list_skills(&self) -> StoreResult<Vec<SkillRecord>>;
+    /// Skills visible to `user_id` (`public` or belonging to a team the user is in).
+    async fn list_skills_for_user(&self, user_id: Uuid) -> StoreResult<Vec<SkillRecord>>;
     async fn get_skill(&self, name: &str) -> StoreResult<Option<SkillRecord>>;
+    /// Fetch a Skill only if visible to `user_id`.
+    async fn get_skill_for_user(
+        &self,
+        user_id: Uuid,
+        name: &str,
+    ) -> StoreResult<Option<SkillRecord>>;
+    /// Resolve a team slug to its UUID (for publisher requests).
+    async fn resolve_team_id_by_slug(&self, slug: &str) -> StoreResult<Option<Uuid>>;
+    /// Resolve a team UUID to its lightweight public reference (`id`, `slug`, `name`).
+    async fn resolve_team_ref(&self, team_id: Uuid) -> StoreResult<Option<TeamRef>>;
     /// Newest first, yanked included.
     async fn list_versions(&self, name: &str) -> StoreResult<Vec<VersionRecord>>;
     async fn get_bundle(
@@ -179,6 +253,12 @@ pub trait SkillStore: Send + Sync {
         version: &str,
     ) -> StoreResult<Option<(VersionRecord, Vec<u8>)>>;
     async fn set_policy(&self, name: &str, policy: Policy) -> StoreResult<bool>;
+    async fn set_skill_visibility(
+        &self,
+        name: &str,
+        visibility: Visibility,
+        team_id: Option<Uuid>,
+    ) -> StoreResult<bool>;
     /// `Some(reason)` yanks, `None` restores. Returns false if the version is unknown.
     async fn set_yanked(
         &self,
@@ -323,6 +403,8 @@ pub struct CatalogEntry {
     pub name: String,
     pub description: String,
     pub policy: Policy,
+    pub visibility: Visibility,
+    pub team: Option<TeamRef>,
     pub current: SkillVersionView,
 }
 
@@ -354,6 +436,8 @@ pub struct AdminSkill {
     pub name: String,
     pub description: String,
     pub policy: Policy,
+    pub visibility: Visibility,
+    pub team: Option<TeamRef>,
     pub versions: Vec<AdminSkillVersion>,
     pub installs: Vec<InstallCount>,
 }
@@ -374,6 +458,10 @@ pub struct PublishRequest {
     pub key_id: String,
     pub signature: String,
     pub bundle_base64: String,
+    #[serde(default)]
+    pub visibility: Option<Visibility>,
+    #[serde(default)]
+    pub team_slug: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -437,30 +525,31 @@ impl SkillsService {
         }
     }
 
-    pub async fn authenticate_publisher(&self, token: &str) -> Result<(), ApiError> {
+    pub async fn authenticate_publisher(&self, token: &str) -> Result<PublisherToken, ApiError> {
         if !token.starts_with(PUBLISHER_TOKEN_PREFIX) || token.len() > 128 {
             return Err(ApiError::new(ErrorCode::InvalidToken));
         }
-        if self
-            .store
-            .publisher_token_active(&crate::crypto::token_digest(token))
+        self.store
+            .find_active_publisher_token(&crate::crypto::token_digest(token))
             .await?
-        {
-            Ok(())
-        } else {
-            Err(ApiError::new(ErrorCode::InvalidToken))
-        }
+            .ok_or_else(|| ApiError::new(ErrorCode::InvalidToken))
     }
 
-    pub async fn catalog(&self) -> Result<Catalog, ApiError> {
+    pub async fn catalog_for_user(&self, user_id: Uuid) -> Result<Catalog, ApiError> {
         let mut skills = Vec::new();
-        for s in self.store.list_skills().await? {
+        for s in self.store.list_skills_for_user(user_id).await? {
             let versions = self.store.list_versions(&s.name).await?;
             if let Some(cur) = current(&versions) {
+                let team = match s.team_id {
+                    Some(tid) => self.store.resolve_team_ref(tid).await?,
+                    None => None,
+                };
                 skills.push(CatalogEntry {
                     name: s.name,
                     description: s.description,
                     policy: s.policy,
+                    visibility: s.visibility,
+                    team,
                     current: cur.into(),
                 });
             }
@@ -468,9 +557,19 @@ impl SkillsService {
         Ok(Catalog { skills })
     }
 
-    pub async fn versions(&self, name: &str) -> Result<VersionList, ApiError> {
-        let not_found = || ApiError::new(ErrorCode::NotFound);
-        if !valid_skill_name(name) || self.store.get_skill(name).await?.is_none() {
+    pub async fn versions_for_user(
+        &self,
+        user_id: Uuid,
+        name: &str,
+    ) -> Result<VersionList, ApiError> {
+        let not_found = || ApiError::new(ErrorCode::SkillNotFound);
+        if !valid_skill_name(name)
+            || self
+                .store
+                .get_skill_for_user(user_id, name)
+                .await?
+                .is_none()
+        {
             return Err(not_found());
         }
         let versions = self.store.list_versions(name).await?;
@@ -479,9 +578,22 @@ impl SkillsService {
         })
     }
 
-    pub async fn bundle(&self, name: &str, version: &str) -> Result<(String, Vec<u8>), ApiError> {
-        let not_found = || ApiError::new(ErrorCode::NotFound);
+    pub async fn bundle_for_user(
+        &self,
+        user_id: Uuid,
+        name: &str,
+        version: &str,
+    ) -> Result<(String, Vec<u8>), ApiError> {
+        let not_found = || ApiError::new(ErrorCode::SkillNotFound);
         if !valid_skill_name(name) || !valid_version(version) {
+            return Err(not_found());
+        }
+        if self
+            .store
+            .get_skill_for_user(user_id, name)
+            .await?
+            .is_none()
+        {
             return Err(not_found());
         }
         let (meta, bytes) = self
@@ -519,7 +631,11 @@ impl SkillsService {
         Ok(())
     }
 
-    pub async fn publish(&self, req: PublishRequest) -> Result<PublishResult, ApiError> {
+    pub async fn publish(
+        &self,
+        token: &PublisherToken,
+        req: PublishRequest,
+    ) -> Result<PublishResult, ApiError> {
         let bad = || ApiError::new(ErrorCode::InvalidRequest);
         let description = req.description.trim();
         if !valid_skill_name(&req.name)
@@ -532,6 +648,37 @@ impl SkillsService {
         {
             return Err(bad());
         }
+
+        // Resolve target visibility & team scope. Defaults to `team` (safe-by-default).
+        let visibility = req.visibility.unwrap_or(Visibility::Team);
+        let team_id = match visibility {
+            Visibility::Public => {
+                if req.team_slug.is_some() {
+                    return Err(bad());
+                }
+                if !token.allow_public {
+                    return Err(ApiError::new(ErrorCode::Forbidden));
+                }
+                None
+            }
+            Visibility::Team => {
+                let target = if let Some(slug) = req.team_slug.as_deref() {
+                    self.store
+                        .resolve_team_id_by_slug(slug.trim())
+                        .await?
+                        .ok_or_else(bad)?
+                } else {
+                    token.allowed_team_id.unwrap_or(FOUNDERS_TEAM_ID)
+                };
+                if let Some(allowed) = token.allowed_team_id {
+                    if allowed != target {
+                        return Err(ApiError::new(ErrorCode::Forbidden));
+                    }
+                }
+                Some(target)
+            }
+        };
+
         // Size check before decoding: base64 expands by 4/3.
         if req.bundle_base64.len() > MAX_BUNDLE_BYTES.div_ceil(3) * 4 {
             return Err(ApiError::new(ErrorCode::InvalidBundle));
@@ -558,6 +705,8 @@ impl SkillsService {
                 NewVersion {
                     name: req.name.clone(),
                     description: description.to_string(),
+                    visibility,
+                    team_id,
                     version: VersionRecord {
                         version: req.version.clone(),
                         sha256: req.sha256.clone(),
@@ -576,12 +725,18 @@ impl SkillsService {
             .await?;
         match outcome {
             PublishOutcome::Created => {
-                tracing::info!(skill = %req.name, version = %req.version, "skill version published");
+                tracing::info!(
+                    skill = %req.name,
+                    version = %req.version,
+                    visibility = visibility.as_str(),
+                    "skill version published"
+                );
             }
             PublishOutcome::Unchanged => {
                 tracing::info!(skill = %req.name, version = %req.version, "publish skipped: unchanged");
             }
             PublishOutcome::Conflict => return Err(ApiError::new(ErrorCode::VersionExists)),
+            PublishOutcome::OwnershipConflict => return Err(ApiError::new(ErrorCode::Forbidden)),
         }
         Ok(PublishResult {
             name: req.name,
@@ -595,10 +750,16 @@ impl SkillsService {
         for s in self.store.list_skills().await? {
             let versions = self.store.list_versions(&s.name).await?;
             let installs = self.store.install_counts(&s.name).await?;
+            let team = match s.team_id {
+                Some(tid) => self.store.resolve_team_ref(tid).await?,
+                None => None,
+            };
             skills.push(AdminSkill {
                 name: s.name,
                 description: s.description,
                 policy: s.policy,
+                visibility: s.visibility,
+                team,
                 versions: versions
                     .iter()
                     .map(|v| AdminSkillVersion {

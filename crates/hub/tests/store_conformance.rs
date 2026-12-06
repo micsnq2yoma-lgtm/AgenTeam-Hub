@@ -292,6 +292,8 @@ fn new_version(name: &str, version: &str, bytes: &[u8], now: DateTime<Utc>) -> N
     NewVersion {
         name: name.into(),
         description: format!("{name} v{version}"),
+        visibility: hub::skills::Visibility::Team,
+        team_id: Some(hub::teams::FOUNDERS_TEAM_ID),
         version: VersionRecord {
             version: version.into(),
             sha256: hub::skills::sha256_hex(bytes),
@@ -554,6 +556,7 @@ async fn memory_store_conforms() {
     blob_conformance(Arc::new(MemoryStore::new())).await;
     conformance(Arc::new(MemoryStore::new())).await;
     skills_conformance(Arc::new(MemoryStore::new())).await;
+    open_auth_teams_and_tombstones_conformance(Arc::new(MemoryStore::new())).await;
     http_flow(Arc::new(MemoryStore::new())).await;
 }
 
@@ -584,7 +587,8 @@ async fn postgres_store_conforms() {
                 let store = Arc::new(store);
                 blob_conformance(store.clone()).await;
                 conformance(store.clone()).await;
-                skills_conformance(store).await;
+                skills_conformance(store.clone()).await;
+                open_auth_teams_and_tombstones_conformance(store).await;
             } else {
                 // Second migrate is a no-op; HTTP flow on top of real SQL.
                 http_flow(Arc::new(store)).await;
@@ -970,4 +974,301 @@ async fn client_id_conformance(store: Arc<dyn Store>, user: Uuid, now: DateTime<
     for id in [a2.id, other.id] {
         store.revoke_device(id, later).await.unwrap();
     }
+}
+
+async fn open_auth_teams_and_tombstones_conformance(store: Arc<dyn HubStore>) {
+    use hub::challenge::{AuthChallenge, ChallengeKind, ChallengePurpose};
+    use hub::skills::Visibility;
+    use hub::store::quota::{Admission, Limits, Reservation};
+    use hub::store::{DeleteAccountOutcome, JoinTeamOutcome, LeaveTeamOutcome, RegistrationMode};
+    use hub::teams::{hash_team_code, TeamRole, FOUNDERS_TEAM_ID};
+    use std::net::IpAddr;
+
+    let now = t0();
+
+    // 1. Concurrent open registration for the same identifier creates exactly one user.
+    let race_id = Identifier::email("race-open@example.com").unwrap();
+    let futs = (0..12).map(|_| {
+        let s = store.clone();
+        let id = race_id.clone();
+        async move {
+            s.login_identity_with_mode(&id, RegistrationMode::Open, None, now)
+                .await
+                .unwrap()
+        }
+    });
+    let outcomes = futures_util::future::join_all(futs).await;
+    let created: Vec<Uuid> = outcomes
+        .iter()
+        .filter_map(|o| match o {
+            LoginOutcome::Created(u) => Some(u.id),
+            _ => None,
+        })
+        .collect();
+    let existing: Vec<Uuid> = outcomes
+        .iter()
+        .filter_map(|o| match o {
+            LoginOutcome::Existing(u) => Some(u.id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        created.len(),
+        1,
+        "exactly one concurrent open registration wins"
+    );
+    assert_eq!(existing.len(), 11);
+    assert!(existing.iter().all(|&id| id == created[0]));
+    let public_user_id = created[0];
+    // Open-registered users start with no teams and 0 speech quota.
+    assert!(store
+        .list_user_teams(public_user_id)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .effective_speech_limits(public_user_id)
+        .await
+        .unwrap()
+        .is_zero());
+
+    // 2. One-time auth challenge consumption under concurrency.
+    let cid = Uuid::new_v4();
+    store
+        .put_auth_challenge(AuthChallenge {
+            id: cid,
+            purpose: ChallengePurpose::SendCode,
+            kind: ChallengeKind::Sms,
+            target_hmac: vec![9u8; 32],
+            subnet_prefix: "203.0.113.0/24".into(),
+            device_pubkey: Some(vec![7u8; 32]),
+            difficulty: 12,
+            expires_at: now + Duration::seconds(120),
+            consumed_at: None,
+        })
+        .await
+        .unwrap();
+    let wins = futures_util::future::join_all((0..16).map(|_| {
+        let s = store.clone();
+        async move { s.consume_auth_challenge(cid, now).await.unwrap().is_some() }
+    }))
+    .await
+    .into_iter()
+    .filter(|&w| w)
+    .count();
+    assert_eq!(wins, 1, "challenge must be consumed at most once");
+
+    // 3. Persistent rate buckets & IP bans.
+    let bkey = format!("conformance:bucket:{}", Uuid::new_v4());
+    assert!(store
+        .rate_bucket_hit(&bkey, 2, Duration::seconds(60), now)
+        .await
+        .unwrap()
+        .is_ok());
+    assert!(store
+        .rate_bucket_hit(&bkey, 2, Duration::seconds(60), now)
+        .await
+        .unwrap()
+        .is_ok());
+    assert!(store
+        .rate_bucket_hit(&bkey, 2, Duration::seconds(60), now)
+        .await
+        .unwrap()
+        .is_err());
+    assert!(store
+        .rate_bucket_hit(&bkey, 2, Duration::seconds(60), now + Duration::seconds(61))
+        .await
+        .unwrap()
+        .is_ok());
+
+    let ip: IpAddr = "198.51.100.42".parse().unwrap();
+    assert!(store.ip_ban_remaining(ip, now).await.unwrap().is_none());
+    store
+        .ban_ip(ip, "test_ban", now + Duration::hours(24), now)
+        .await
+        .unwrap();
+    assert!(store.ip_ban_remaining(ip, now).await.unwrap().is_some());
+    assert!(store
+        .ip_ban_remaining(ip, now + Duration::hours(25))
+        .await
+        .unwrap()
+        .is_none());
+
+    // 4. Multi-tenant teams, join codes, skill visibility isolation & ownership lock.
+    let team = store
+        .create_team("beta-team", "Beta Team", 30, 300, now)
+        .await
+        .unwrap()
+        .expect("team created");
+    let code_hash = hash_team_code(b"pepper", "ABCD2345EFGH");
+    store
+        .create_team_join_code(
+            team.id,
+            "ABCD",
+            &code_hash,
+            Some(2),
+            Some("beta"),
+            None,
+            now,
+        )
+        .await
+        .unwrap();
+
+    // Publish one team skill and one public skill.
+    assert_eq!(
+        store
+            .publish_version(
+                NewVersion {
+                    name: "beta-secret".into(),
+                    description: "secret".into(),
+                    visibility: Visibility::Team,
+                    team_id: Some(team.id),
+                    ..new_version("beta-secret", "1.0.0", b"secret-zip", now)
+                },
+                now,
+            )
+            .await
+            .unwrap(),
+        PublishOutcome::Created
+    );
+    assert_eq!(
+        store
+            .publish_version(
+                NewVersion {
+                    name: "public-tool".into(),
+                    description: "public".into(),
+                    visibility: Visibility::Public,
+                    team_id: None,
+                    ..new_version("public-tool", "1.0.0", b"public-zip", now)
+                },
+                now,
+            )
+            .await
+            .unwrap(),
+        PublishOutcome::Created
+    );
+    // Cross-team overwrite of an existing skill name is refused.
+    assert_eq!(
+        store
+            .publish_version(
+                NewVersion {
+                    name: "beta-secret".into(),
+                    description: "hijack".into(),
+                    visibility: Visibility::Team,
+                    team_id: Some(FOUNDERS_TEAM_ID),
+                    ..new_version("beta-secret", "2.0.0", b"hijack-zip", now)
+                },
+                now,
+            )
+            .await
+            .unwrap(),
+        PublishOutcome::OwnershipConflict
+    );
+
+    // Public user sees public-tool, NOT beta-secret.
+    assert!(store
+        .get_skill_for_user(public_user_id, "public-tool")
+        .await
+        .unwrap()
+        .is_some());
+    assert!(store
+        .get_skill_for_user(public_user_id, "beta-secret")
+        .await
+        .unwrap()
+        .is_none());
+
+    // Joining via code unlocks beta-secret and speech quota (30/300m).
+    let joined = store
+        .join_team_by_code(public_user_id, &code_hash, now)
+        .await
+        .unwrap();
+    assert!(matches!(joined, JoinTeamOutcome::Joined(ref s) if s.id == team.id));
+    assert!(store
+        .get_skill_for_user(public_user_id, "beta-secret")
+        .await
+        .unwrap()
+        .is_some());
+    let lim = store.effective_speech_limits(public_user_id).await.unwrap();
+    assert_eq!(lim.daily_ms, 30 * 60_000);
+    assert_eq!(lim.monthly_ms, 300 * 60_000);
+
+    // 5. Sole owner guard + account deletion tombstone inheritance.
+    store
+        .add_team_member(team.id, public_user_id, TeamRole::Owner, now)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.leave_team(public_user_id, team.id).await.unwrap(),
+        LeaveTeamOutcome::SoleOwner
+    );
+    let tomb = vec![42u8; 32];
+    assert_eq!(
+        store
+            .delete_account(public_user_id, std::slice::from_ref(&tomb), now)
+            .await
+            .unwrap(),
+        DeleteAccountOutcome::SoleTeamOwner
+    );
+
+    // Demote back to member, consume 10 minutes of speech, then delete account.
+    store
+        .add_team_member(team.id, public_user_id, TeamRole::Member, now)
+        .await
+        .unwrap();
+    let res = Reservation {
+        user: public_user_id,
+        key: Uuid::new_v4(),
+        job: Uuid::new_v4(),
+        fingerprint: [1u8; 32],
+        day: now.date_naive(),
+        estimated_ms: 10 * 60_000,
+    };
+    assert!(matches!(
+        store
+            .admit_job_guarded(
+                &res,
+                lim,
+                Some(Limits {
+                    daily_ms: 600 * 60_000,
+                    monthly_ms: 12_000 * 60_000,
+                }),
+                Some(2),
+                None,
+            )
+            .await
+            .unwrap(),
+        Admission::Created(_)
+    ));
+    store
+        .quota_event(
+            public_user_id,
+            res.job,
+            hub::store::quota::QuotaEvent::ProviderSucceeded(10 * 60_000),
+        )
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        store
+            .delete_account(public_user_id, std::slice::from_ref(&tomb), now)
+            .await
+            .unwrap(),
+        DeleteAccountOutcome::Deleted { .. }
+    ));
+    assert!(store.get_user(public_user_id).await.unwrap().is_none());
+
+    // Re-registering the same identity in the same month inherits the 10-min usage.
+    let LoginOutcome::Created(reborn) = store
+        .login_identity_with_mode(&race_id, RegistrationMode::Open, Some(&tomb), now)
+        .await
+        .unwrap()
+    else {
+        panic!("expected re-registration");
+    };
+    assert_ne!(reborn.id, public_user_id);
+    let inherited = store
+        .confirmed_usage(reborn.id, now.date_naive())
+        .await
+        .unwrap();
+    assert_eq!(inherited.monthly_ms, 10 * 60_000);
 }

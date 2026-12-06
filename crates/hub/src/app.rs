@@ -11,6 +11,7 @@ use crate::service::AuthService;
 use crate::skills::{SkillsService, TrustedKeys};
 use crate::sms::{AliyunPnvs, AliyunPnvsConfig, DisabledSms, SmsVerifier};
 use crate::store::{PgStore, Store};
+use crate::teams::TeamService;
 
 pub async fn connect_store(cfg: &Config) -> anyhow::Result<PgStore> {
     let url = secret_from_env(&cfg.database.url_env)?;
@@ -76,6 +77,7 @@ pub struct Services {
     pub auth: Arc<AuthService>,
     pub speech: Option<Arc<crate::speech::owner::Owner>>,
     pub skills: Arc<SkillsService>,
+    pub teams: Arc<TeamService>,
 }
 
 pub async fn build_services(cfg: &Config) -> anyhow::Result<Services> {
@@ -89,6 +91,7 @@ pub async fn build_services(cfg: &Config) -> anyhow::Result<Services> {
     if keys.is_empty() {
         tracing::warn!("no [skills] trusted_keys configured; Skill publishing is refused");
     }
+    let pepper_bytes = pepper(cfg)?;
     let speech = if let Some(provider) = &cfg.speech.provider {
         let key = std::env::var(&provider.key_env)
             .map_err(|_| anyhow::anyhow!("speech credential unavailable"))?;
@@ -114,13 +117,14 @@ pub async fn build_services(cfg: &Config) -> anyhow::Result<Services> {
     Ok(Services {
         speech,
         auth: Arc::new(AuthService::new(
-            store,
+            store.clone(),
             build_sms(cfg).context("sms")?,
             build_mail(cfg).context("mail")?,
             clock.clone(),
             cfg.auth.clone(),
-            pepper(cfg)?,
+            pepper_bytes.clone(),
         )),
-        skills: Arc::new(SkillsService::new(pg, clock, keys)),
+        skills: Arc::new(SkillsService::new(pg, clock.clone(), keys)),
+        teams: Arc::new(TeamService::new(store, clock, pepper_bytes)),
     })
 }

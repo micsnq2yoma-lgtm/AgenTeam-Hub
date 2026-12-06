@@ -1,27 +1,61 @@
 //! In-memory store for deterministic tests and local development. Every method runs
 //! under one mutex, which gives the same atomicity the Postgres transactions provide.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::IpAddr;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Duration, Months, NaiveDate, Utc};
 use uuid::Uuid;
 
-use super::{
-    AvatarMeta, Device, EmailCode, IdentityRecord, Invite, LoginOutcome, NewAvatar, NewTokens,
-    Platform, Profile, RotateOutcome, SessionRecord, Store, StoreResult, User,
+use super::quota::{
+    month, transition, Admission, Checkpoint, Limits, QuotaEvent, QuotaStore, Reservation, Usage,
 };
+use super::{
+    AvatarMeta, DeleteAccountOutcome, Device, EmailCode, IdentityRecord, Invite, JoinTeamOutcome,
+    LeaveTeamOutcome, LoginOutcome, NewAvatar, NewTokens, Platform, Profile, RateHit,
+    RegistrationMode, RotateOutcome, SessionRecord, Store, StoreResult, User,
+};
+use crate::challenge::AuthChallenge;
 use crate::identity::Identifier;
 use crate::skills::{
     NewVersion, Policy, PublishOutcome, PublisherToken, Role, SkillRecord, SkillStore,
-    VersionRecord,
+    VersionRecord, Visibility,
+};
+use crate::teams::{
+    Team, TeamJoinCode, TeamMemberRecord, TeamMembershipSummary, TeamRef, TeamRole,
+    FOUNDERS_SPEECH_DAILY_MINUTES, FOUNDERS_SPEECH_MONTHLY_MINUTES, FOUNDERS_TEAM_ID,
+    FOUNDERS_TEAM_NAME, FOUNDERS_TEAM_SLUG,
 };
 
-#[derive(Default)]
+struct RateBucket {
+    hits: u32,
+    expires_at: DateTime<Utc>,
+}
+
+struct IpBan {
+    #[allow(dead_code)]
+    reason: String,
+    banned_until: DateTime<Utc>,
+}
+
+struct Tombstone {
+    speech_month: String,
+    speech_used_ms: i64,
+    expires_at: DateTime<Utc>,
+}
+
+struct UsageEntry {
+    request: Reservation,
+    state: String,
+    amount: i64,
+}
+
 struct Inner {
     users: HashMap<Uuid, User>,
-    jobs: HashMap<(Uuid, Uuid), super::quota::Checkpoint>,
+    user_speech_override: HashMap<Uuid, (Option<i32>, Option<i32>)>,
+    jobs: HashMap<(Uuid, Uuid), Checkpoint>,
     speech_usage: HashMap<(Uuid, Uuid), UsageEntry>,
     identities: HashMap<Identifier, IdentityRecord>,
     invites: HashMap<Identifier, Invite>,
@@ -31,6 +65,16 @@ struct Inner {
     avatars: HashMap<Uuid, (String, Vec<u8>, AvatarMeta)>,
     sessions: HashMap<Uuid, SessionRecord>,
     email_codes: HashMap<String, EmailCode>,
+    // Anti-abuse & tombstones
+    auth_challenges: HashMap<Uuid, AuthChallenge>,
+    rate_buckets: HashMap<String, RateBucket>,
+    ip_bans: HashMap<IpAddr, IpBan>,
+    blocked_email_domains: HashSet<String>,
+    tombstones: HashMap<Vec<u8>, Tombstone>,
+    // Teams
+    teams: HashMap<Uuid, Team>,
+    team_join_codes: Vec<(Vec<u8>, TeamJoinCode)>,
+    team_memberships: HashMap<(Uuid, Uuid), TeamMemberRecord>,
     // Skills center
     roles: HashMap<Uuid, Role>,
     publisher_tokens: Vec<(Vec<u8>, PublisherToken)>,
@@ -41,6 +85,48 @@ struct Inner {
 }
 
 impl Inner {
+    fn new() -> Self {
+        let mut teams = HashMap::new();
+        teams.insert(
+            FOUNDERS_TEAM_ID,
+            Team {
+                id: FOUNDERS_TEAM_ID,
+                slug: FOUNDERS_TEAM_SLUG.to_string(),
+                name: FOUNDERS_TEAM_NAME.to_string(),
+                speech_daily_minutes: FOUNDERS_SPEECH_DAILY_MINUTES,
+                speech_monthly_minutes: FOUNDERS_SPEECH_MONTHLY_MINUTES,
+                created_at: DateTime::from_timestamp(0, 0).expect("unix epoch"),
+                archived_at: None,
+            },
+        );
+        Inner {
+            users: HashMap::new(),
+            user_speech_override: HashMap::new(),
+            jobs: HashMap::new(),
+            speech_usage: HashMap::new(),
+            identities: HashMap::new(),
+            invites: HashMap::new(),
+            devices: HashMap::new(),
+            display_names: HashMap::new(),
+            avatars: HashMap::new(),
+            sessions: HashMap::new(),
+            email_codes: HashMap::new(),
+            auth_challenges: HashMap::new(),
+            rate_buckets: HashMap::new(),
+            ip_bans: HashMap::new(),
+            blocked_email_domains: HashSet::new(),
+            tombstones: HashMap::new(),
+            teams,
+            team_join_codes: Vec::new(),
+            team_memberships: HashMap::new(),
+            roles: HashMap::new(),
+            publisher_tokens: Vec::new(),
+            skills: BTreeMap::new(),
+            versions: HashMap::new(),
+            device_skills: HashMap::new(),
+        }
+    }
+
     fn revoke_device_sessions(&mut self, device_id: Uuid, now: DateTime<Utc>) {
         for s in self.sessions.values_mut() {
             if s.device_id == device_id && s.revoked_at.is_none() {
@@ -48,19 +134,101 @@ impl Inner {
             }
         }
     }
+
+    fn user_visible_skill(&self, user_id: Uuid, skill: &SkillRecord) -> bool {
+        match skill.visibility {
+            Visibility::Public => true,
+            Visibility::Team => skill.team_id.is_some_and(|tid| {
+                self.teams
+                    .get(&tid)
+                    .is_some_and(|t| t.archived_at.is_none())
+                    && self.team_memberships.contains_key(&(tid, user_id))
+            }),
+        }
+    }
+
+    fn usage(&self, user: Uuid, day: NaiveDate, include_reserved: bool) -> StoreResult<Usage> {
+        let mut result = Usage::default();
+        for entry in self.speech_usage.values().filter(|e| {
+            e.request.user == user
+                && month(e.request.day) == month(day)
+                && (matches!(e.state.as_str(), "confirmed" | "collected")
+                    || include_reserved && e.state == "reserved")
+        }) {
+            result.monthly_ms = result
+                .monthly_ms
+                .checked_add(entry.amount)
+                .ok_or_else(|| anyhow::anyhow!("quota overflow"))?;
+            if entry.request.day == day {
+                result.daily_ms = result
+                    .daily_ms
+                    .checked_add(entry.amount)
+                    .ok_or_else(|| anyhow::anyhow!("quota overflow"))?;
+            }
+        }
+        Ok(result)
+    }
+
+    fn global_usage(&self, day: NaiveDate, include_reserved: bool) -> StoreResult<Usage> {
+        let mut result = Usage::default();
+        for entry in self.speech_usage.values().filter(|e| {
+            month(e.request.day) == month(day)
+                && (matches!(e.state.as_str(), "confirmed" | "collected")
+                    || include_reserved && e.state == "reserved")
+        }) {
+            result.monthly_ms = result
+                .monthly_ms
+                .checked_add(entry.amount)
+                .ok_or_else(|| anyhow::anyhow!("quota overflow"))?;
+            if entry.request.day == day {
+                result.daily_ms = result
+                    .daily_ms
+                    .checked_add(entry.amount)
+                    .ok_or_else(|| anyhow::anyhow!("quota overflow"))?;
+            }
+        }
+        Ok(result)
+    }
+
+    fn active_jobs_for(&self, user: Uuid) -> u32 {
+        self.speech_usage
+            .values()
+            .filter(|e| e.request.user == user && e.state == "reserved")
+            .count() as u32
+    }
+}
+
+fn speech_month_key(day: NaiveDate) -> String {
+    format!("{:04}-{:02}", day.year(), day.month())
+}
+
+fn next_month_start_utc(day: NaiveDate) -> DateTime<Utc> {
+    let first = month(day);
+    let next = first
+        .checked_add_months(Months::new(1))
+        .expect("valid next month");
+    next.and_hms_opt(0, 0, 0).expect("midnight").and_utc()
 }
 
 type BlobGrants = HashMap<Vec<u8>, (super::blobs::BlobBinding, DateTime<Utc>)>;
 
-#[derive(Default)]
 pub struct MemoryStore {
     inner: Mutex<Inner>,
     pub(super) blob_grants: Mutex<BlobGrants>,
 }
 
+impl Default for MemoryStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MemoryStore {
     pub fn new() -> Self {
-        Self::default()
+        MemoryStore {
+            inner: Mutex::new(Inner::new()),
+            blob_grants: Mutex::new(HashMap::new()),
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -80,16 +248,23 @@ impl MemoryStore {
 
 #[async_trait]
 impl Store for MemoryStore {
-    async fn add_invite(
+    async fn add_invite_for_team(
         &self,
         id: &Identifier,
         note: Option<&str>,
+        team_id: Option<Uuid>,
         now: DateTime<Utc>,
     ) -> StoreResult<Invite> {
         let mut g = self.lock();
+        let default_team = team_id.or_else(|| {
+            g.teams
+                .contains_key(&FOUNDERS_TEAM_ID)
+                .then_some(FOUNDERS_TEAM_ID)
+        });
         let inv = g.invites.entry(id.clone()).or_insert_with(|| Invite {
             identifier: id.clone(),
             note: None,
+            team_id: default_team,
             created_at: now,
             revoked_at: None,
             used_at: None,
@@ -101,6 +276,9 @@ impl Store for MemoryStore {
         }
         if let Some(n) = note {
             inv.note = Some(n.to_string());
+        }
+        if team_id.is_some() {
+            inv.team_id = team_id;
         }
         Ok(inv.clone())
     }
@@ -131,9 +309,23 @@ impl Store for MemoryStore {
         Ok(g.identities.contains_key(id) || g.invites.get(id).is_some_and(Invite::is_active))
     }
 
-    async fn login_identity(
+    async fn is_registered(&self, id: &Identifier) -> StoreResult<bool> {
+        Ok(self.lock().identities.contains_key(id))
+    }
+
+    async fn has_active_device_pubkey(&self, pubkey: &[u8]) -> StoreResult<bool> {
+        Ok(self
+            .lock()
+            .devices
+            .values()
+            .any(|d| d.revoked_at.is_none() && d.device_pubkey.as_deref() == Some(pubkey)))
+    }
+
+    async fn login_identity_with_mode(
         &self,
         id: &Identifier,
+        mode: RegistrationMode,
+        tombstone_hmac: Option<&[u8]>,
         now: DateTime<Utc>,
     ) -> StoreResult<LoginOutcome> {
         let mut g = self.lock();
@@ -143,15 +335,27 @@ impl Store for MemoryStore {
                 .get(&rec.user_id)
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!("identity without user"))?;
+            if user.disabled_at.is_some() {
+                return Ok(LoginOutcome::Disabled);
+            }
             return Ok(LoginOutcome::Existing(user));
         }
-        let active = g.invites.get(id).is_some_and(Invite::is_active);
-        if !active {
+
+        let active_invite_team = g
+            .invites
+            .get(id)
+            .filter(|inv| inv.is_active())
+            .map(|inv| inv.team_id.unwrap_or(FOUNDERS_TEAM_ID));
+        let has_active_invite = active_invite_team.is_some();
+
+        if !has_active_invite && !mode.allows_open_for(id.kind()) {
             return Ok(LoginOutcome::NotInvited);
         }
+
         let user = User {
             id: Uuid::new_v4(),
             created_at: now,
+            disabled_at: None,
         };
         g.users.insert(user.id, user.clone());
         g.identities.insert(
@@ -163,15 +367,76 @@ impl Store for MemoryStore {
                 created_at: now,
             },
         );
-        if let Some(inv) = g.invites.get_mut(id) {
-            inv.used_at = Some(now);
-            inv.used_by = Some(user.id);
+        if has_active_invite {
+            if let Some(inv) = g.invites.get_mut(id) {
+                inv.used_at = Some(now);
+                inv.used_by = Some(user.id);
+            }
+            if let Some(tid) = active_invite_team {
+                if g.teams.get(&tid).is_some_and(|t| t.archived_at.is_none()) {
+                    g.team_memberships.insert(
+                        (tid, user.id),
+                        TeamMemberRecord {
+                            team_id: tid,
+                            user_id: user.id,
+                            role: TeamRole::Member,
+                            joined_via_code_id: None,
+                            joined_at: now,
+                        },
+                    );
+                }
+            }
         }
+
+        // Inherit monthly speech quota tombstone if the same identity deleted
+        // and re-registered within the same UTC calendar month.
+        if let Some(hmac) = tombstone_hmac {
+            let ym = speech_month_key(now.date_naive());
+            let inherited = g
+                .tombstones
+                .get(hmac)
+                .filter(|t| t.speech_month == ym && t.expires_at > now && t.speech_used_ms > 0)
+                .map(|t| t.speech_used_ms);
+            if let Some(used_ms) = inherited {
+                let key = Uuid::new_v4();
+                let job = Uuid::new_v4();
+                g.speech_usage.insert(
+                    (user.id, key),
+                    UsageEntry {
+                        request: Reservation {
+                            user: user.id,
+                            key,
+                            job,
+                            fingerprint: [0u8; 32],
+                            day: now.date_naive(),
+                            estimated_ms: used_ms,
+                        },
+                        state: "confirmed".to_string(),
+                        amount: used_ms,
+                    },
+                );
+                g.tombstones.remove(hmac);
+            }
+        }
+
         Ok(LoginOutcome::Created(user))
     }
 
     async fn get_user(&self, user_id: Uuid) -> StoreResult<Option<User>> {
         Ok(self.lock().users.get(&user_id).cloned())
+    }
+
+    async fn set_user_disabled(
+        &self,
+        user_id: Uuid,
+        disabled_at: Option<DateTime<Utc>>,
+    ) -> StoreResult<bool> {
+        let mut g = self.lock();
+        let Some(u) = g.users.get_mut(&user_id) else {
+            return Ok(false);
+        };
+        u.disabled_at = disabled_at;
+        Ok(true)
     }
 
     async fn list_identities(&self, user_id: Uuid) -> StoreResult<Vec<IdentityRecord>> {
@@ -188,6 +453,102 @@ impl Store for MemoryStore {
 
     async fn find_identity(&self, id: &Identifier) -> StoreResult<Option<IdentityRecord>> {
         Ok(self.lock().identities.get(id).cloned())
+    }
+
+    async fn delete_account(
+        &self,
+        user_id: Uuid,
+        tombstone_hmacs: &[Vec<u8>],
+        now: DateTime<Utc>,
+    ) -> StoreResult<DeleteAccountOutcome> {
+        let mut g = self.lock();
+        if !g.users.contains_key(&user_id) {
+            return Ok(DeleteAccountOutcome::NotFound);
+        }
+
+        // Refuse deletion if user is the sole owner of any team.
+        let owned_teams: Vec<Uuid> = g
+            .team_memberships
+            .values()
+            .filter(|m| m.user_id == user_id && m.role == TeamRole::Owner)
+            .map(|m| m.team_id)
+            .collect();
+        for tid in owned_teams {
+            let other_owners = g
+                .team_memberships
+                .values()
+                .filter(|m| m.team_id == tid && m.user_id != user_id && m.role == TeamRole::Owner)
+                .count();
+            if other_owners == 0 {
+                return Ok(DeleteAccountOutcome::SoleTeamOwner);
+            }
+        }
+
+        // Persist anonymous monthly speech quota tombstones before erasing usage.
+        let day = now.date_naive();
+        let ym = speech_month_key(day);
+        let used = g.usage(user_id, day, true)?;
+        let expires_at = next_month_start_utc(day);
+        if used.monthly_ms > 0 {
+            for h in tombstone_hmacs {
+                let prev = g
+                    .tombstones
+                    .get(h)
+                    .filter(|t| t.speech_month == ym && t.expires_at > now)
+                    .map(|t| t.speech_used_ms)
+                    .unwrap_or(0);
+                g.tombstones.insert(
+                    h.clone(),
+                    Tombstone {
+                        speech_month: ym.clone(),
+                        speech_used_ms: prev.saturating_add(used.monthly_ms),
+                        expires_at,
+                    },
+                );
+            }
+        }
+
+        let speech_job_ids: Vec<Uuid> = g
+            .jobs
+            .keys()
+            .filter(|(u, _)| *u == user_id)
+            .map(|(_, j)| *j)
+            .collect();
+        let user_device_ids: HashSet<Uuid> = g
+            .devices
+            .values()
+            .filter(|d| d.user_id == user_id)
+            .map(|d| d.id)
+            .collect();
+
+        g.users.remove(&user_id);
+        g.user_speech_override.remove(&user_id);
+        g.identities.retain(|_, r| r.user_id != user_id);
+        g.devices.retain(|_, d| d.user_id != user_id);
+        g.sessions.retain(|_, s| s.user_id != user_id);
+        g.display_names.remove(&user_id);
+        g.avatars.remove(&user_id);
+        g.roles.remove(&user_id);
+        g.team_memberships.retain(|(_, u), _| *u != user_id);
+        g.device_skills.retain(|d, _| !user_device_ids.contains(d));
+        g.jobs.retain(|(u, _), _| *u != user_id);
+        g.speech_usage.retain(|(u, _), _| *u != user_id);
+        for inv in g.invites.values_mut() {
+            if inv.used_by == Some(user_id) {
+                inv.used_by = None;
+            }
+        }
+        drop(g);
+
+        if !speech_job_ids.is_empty() {
+            let job_set: HashSet<Uuid> = speech_job_ids.iter().copied().collect();
+            self.blob_grants
+                .lock()
+                .expect("blob lock")
+                .retain(|_, (b, _)| !job_set.contains(&b.job));
+        }
+
+        Ok(DeleteAccountOutcome::Deleted { speech_job_ids })
     }
 
     async fn get_profile(&self, user_id: Uuid) -> StoreResult<Profile> {
@@ -243,12 +604,13 @@ impl Store for MemoryStore {
         Ok(())
     }
 
-    async fn create_device(
+    async fn create_device_with_pubkey(
         &self,
         user_id: Uuid,
         name: &str,
         platform: Platform,
         client_id: Option<Uuid>,
+        device_pubkey: Option<&[u8]>,
         now: DateTime<Utc>,
     ) -> StoreResult<Device> {
         let mut g = self.lock();
@@ -274,6 +636,7 @@ impl Store for MemoryStore {
             name: name.to_string(),
             platform,
             client_id,
+            device_pubkey: device_pubkey.map(|b| b.to_vec()),
             created_at: now,
             last_seen_at: now,
             revoked_at: None,
@@ -374,6 +737,12 @@ impl Store for MemoryStore {
         if old.revoked_at.is_some() || old.refresh_expires_at <= now {
             return Ok(RotateOutcome::Invalid);
         }
+        if g.users
+            .get(&old.user_id)
+            .is_some_and(|u| u.disabled_at.is_some())
+        {
+            return Ok(RotateOutcome::Invalid);
+        }
         if let Some(s) = g.sessions.get_mut(&old.id) {
             s.rotated_at = Some(now);
         }
@@ -423,13 +792,465 @@ impl Store for MemoryStore {
         Ok(())
     }
 
+    // --- challenges & persistent anti-abuse ---
+
+    async fn put_auth_challenge(&self, challenge: AuthChallenge) -> StoreResult<()> {
+        self.lock().auth_challenges.insert(challenge.id, challenge);
+        Ok(())
+    }
+
+    async fn consume_auth_challenge(
+        &self,
+        id: Uuid,
+        now: DateTime<Utc>,
+    ) -> StoreResult<Option<AuthChallenge>> {
+        let mut g = self.lock();
+        let Some(c) = g.auth_challenges.get_mut(&id) else {
+            return Ok(None);
+        };
+        if c.consumed_at.is_some() || c.expires_at <= now {
+            return Ok(None);
+        }
+        c.consumed_at = Some(now);
+        Ok(Some(c.clone()))
+    }
+
+    async fn rate_bucket_check(
+        &self,
+        bucket_key: &str,
+        max: u32,
+        now: DateTime<Utc>,
+    ) -> StoreResult<Result<(), u64>> {
+        let g = self.lock();
+        let Some(b) = g.rate_buckets.get(bucket_key) else {
+            return Ok(Ok(()));
+        };
+        if b.expires_at <= now || b.hits < max {
+            Ok(Ok(()))
+        } else {
+            Ok(Err((b.expires_at - now).num_seconds().max(1) as u64))
+        }
+    }
+
+    async fn rate_bucket_current(&self, bucket_key: &str, now: DateTime<Utc>) -> StoreResult<u32> {
+        let g = self.lock();
+        Ok(g.rate_buckets
+            .get(bucket_key)
+            .filter(|b| b.expires_at > now)
+            .map(|b| b.hits)
+            .unwrap_or(0))
+    }
+
+    async fn rate_bucket_hit(
+        &self,
+        bucket_key: &str,
+        max: u32,
+        window: Duration,
+        now: DateTime<Utc>,
+    ) -> StoreResult<Result<RateHit, u64>> {
+        let mut g = self.lock();
+        let entry = g
+            .rate_buckets
+            .entry(bucket_key.to_string())
+            .or_insert(RateBucket {
+                hits: 0,
+                expires_at: now + window,
+            });
+        if entry.expires_at <= now {
+            entry.hits = 0;
+            entry.expires_at = now + window;
+        }
+        let retry = (entry.expires_at - now).num_seconds().max(1) as u64;
+        if entry.hits >= max {
+            return Ok(Err(retry));
+        }
+        entry.hits += 1;
+        Ok(Ok(RateHit {
+            hits: entry.hits,
+            retry_after_seconds: retry,
+        }))
+    }
+
+    async fn rate_bucket_record(
+        &self,
+        bucket_key: &str,
+        window: Duration,
+        now: DateTime<Utc>,
+    ) -> StoreResult<u32> {
+        let mut g = self.lock();
+        let entry = g
+            .rate_buckets
+            .entry(bucket_key.to_string())
+            .or_insert(RateBucket {
+                hits: 0,
+                expires_at: now + window,
+            });
+        if entry.expires_at <= now {
+            entry.hits = 0;
+            entry.expires_at = now + window;
+        }
+        entry.hits += 1;
+        Ok(entry.hits)
+    }
+
+    async fn rate_bucket_clear(&self, bucket_key: &str) -> StoreResult<()> {
+        self.lock().rate_buckets.remove(bucket_key);
+        Ok(())
+    }
+
+    async fn ip_ban_remaining(&self, ip: IpAddr, now: DateTime<Utc>) -> StoreResult<Option<u64>> {
+        let g = self.lock();
+        Ok(g.ip_bans
+            .get(&ip)
+            .filter(|b| b.banned_until > now)
+            .map(|b| (b.banned_until - now).num_seconds().max(1) as u64))
+    }
+
+    async fn ban_ip(
+        &self,
+        ip: IpAddr,
+        reason: &str,
+        expires_at: DateTime<Utc>,
+        _now: DateTime<Utc>,
+    ) -> StoreResult<()> {
+        self.lock().ip_bans.insert(
+            ip,
+            IpBan {
+                reason: reason.to_string(),
+                banned_until: expires_at,
+            },
+        );
+        Ok(())
+    }
+
+    async fn is_email_domain_blocked(&self, domain: &str) -> StoreResult<bool> {
+        Ok(self
+            .lock()
+            .blocked_email_domains
+            .contains(&domain.to_ascii_lowercase()))
+    }
+
+    async fn add_blocked_email_domain(&self, domain: &str, _now: DateTime<Utc>) -> StoreResult<()> {
+        self.lock()
+            .blocked_email_domains
+            .insert(domain.to_ascii_lowercase());
+        Ok(())
+    }
+
+    // --- teams & speech quota ---
+
+    async fn create_team(
+        &self,
+        slug: &str,
+        name: &str,
+        speech_daily_minutes: i32,
+        speech_monthly_minutes: i32,
+        now: DateTime<Utc>,
+    ) -> StoreResult<Option<Team>> {
+        let mut g = self.lock();
+        if g.teams.values().any(|t| t.slug == slug) {
+            return Ok(None);
+        }
+        let team = Team {
+            id: Uuid::new_v4(),
+            slug: slug.to_string(),
+            name: name.to_string(),
+            speech_daily_minutes,
+            speech_monthly_minutes,
+            created_at: now,
+            archived_at: None,
+        };
+        g.teams.insert(team.id, team.clone());
+        Ok(Some(team))
+    }
+
+    async fn get_team(&self, team_id: Uuid) -> StoreResult<Option<Team>> {
+        Ok(self.lock().teams.get(&team_id).cloned())
+    }
+
+    async fn get_team_by_slug(&self, slug: &str) -> StoreResult<Option<Team>> {
+        Ok(self.lock().teams.values().find(|t| t.slug == slug).cloned())
+    }
+
+    async fn list_teams(&self) -> StoreResult<Vec<Team>> {
+        let mut v: Vec<Team> = self.lock().teams.values().cloned().collect();
+        v.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.slug.cmp(&b.slug)));
+        Ok(v)
+    }
+
+    async fn create_team_join_code(
+        &self,
+        team_id: Uuid,
+        code_prefix: &str,
+        code_hash: &[u8],
+        max_uses: Option<i32>,
+        note: Option<&str>,
+        expires_at: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> StoreResult<TeamJoinCode> {
+        let rec = TeamJoinCode {
+            id: Uuid::new_v4(),
+            team_id,
+            code_prefix: code_prefix.to_string(),
+            max_uses,
+            uses_count: 0,
+            note: note.map(|s| s.to_string()),
+            expires_at,
+            revoked_at: None,
+            created_at: now,
+        };
+        self.lock()
+            .team_join_codes
+            .push((code_hash.to_vec(), rec.clone()));
+        Ok(rec)
+    }
+
+    async fn list_team_join_codes(&self, team_id: Uuid) -> StoreResult<Vec<TeamJoinCode>> {
+        let mut v: Vec<TeamJoinCode> = self
+            .lock()
+            .team_join_codes
+            .iter()
+            .filter(|(_, c)| c.team_id == team_id)
+            .map(|(_, c)| c.clone())
+            .collect();
+        v.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        Ok(v)
+    }
+
+    async fn revoke_team_join_code(
+        &self,
+        team_id: Uuid,
+        code_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> StoreResult<bool> {
+        let mut g = self.lock();
+        match g
+            .team_join_codes
+            .iter_mut()
+            .find(|(_, c)| c.team_id == team_id && c.id == code_id && c.revoked_at.is_none())
+        {
+            Some((_, c)) => {
+                c.revoked_at = Some(now);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    async fn revoke_all_team_join_codes(
+        &self,
+        team_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> StoreResult<u64> {
+        let mut g = self.lock();
+        let mut n = 0u64;
+        for (_, c) in &mut g.team_join_codes {
+            if c.team_id == team_id && c.revoked_at.is_none() {
+                c.revoked_at = Some(now);
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
+    async fn join_team_by_code(
+        &self,
+        user_id: Uuid,
+        code_hash: &[u8],
+        now: DateTime<Utc>,
+    ) -> StoreResult<JoinTeamOutcome> {
+        let mut g = self.lock();
+        let idx = g
+            .team_join_codes
+            .iter()
+            .position(|(h, _)| crate::crypto::ct_eq(h, code_hash));
+        let Some(idx) = idx else {
+            return Ok(JoinTeamOutcome::InvalidCode);
+        };
+        let (code_id, team_id, active) = {
+            let (_, c) = &g.team_join_codes[idx];
+            (c.id, c.team_id, c.is_active(now))
+        };
+        let Some(team) = g
+            .teams
+            .get(&team_id)
+            .filter(|t| t.archived_at.is_none())
+            .cloned()
+        else {
+            return Ok(JoinTeamOutcome::InvalidCode);
+        };
+        if !active {
+            return Ok(JoinTeamOutcome::InvalidCode);
+        }
+        if g.team_memberships.contains_key(&(team_id, user_id)) {
+            return Ok(JoinTeamOutcome::AlreadyMember);
+        }
+        g.team_join_codes[idx].1.uses_count += 1;
+        g.team_memberships.insert(
+            (team_id, user_id),
+            TeamMemberRecord {
+                team_id,
+                user_id,
+                role: TeamRole::Member,
+                joined_via_code_id: Some(code_id),
+                joined_at: now,
+            },
+        );
+        Ok(JoinTeamOutcome::Joined(TeamMembershipSummary {
+            id: team.id,
+            slug: team.slug,
+            name: team.name,
+            role: TeamRole::Member,
+            joined_at: now,
+        }))
+    }
+
+    async fn leave_team(&self, user_id: Uuid, team_id: Uuid) -> StoreResult<LeaveTeamOutcome> {
+        let mut g = self.lock();
+        let Some(rec) = g.team_memberships.get(&(team_id, user_id)).cloned() else {
+            return Ok(LeaveTeamOutcome::NotMember);
+        };
+        if rec.role == TeamRole::Owner {
+            let other_owners = g
+                .team_memberships
+                .values()
+                .filter(|m| {
+                    m.team_id == team_id && m.user_id != user_id && m.role == TeamRole::Owner
+                })
+                .count();
+            if other_owners == 0 {
+                return Ok(LeaveTeamOutcome::SoleOwner);
+            }
+        }
+        g.team_memberships.remove(&(team_id, user_id));
+        Ok(LeaveTeamOutcome::Left)
+    }
+
+    async fn list_user_teams(&self, user_id: Uuid) -> StoreResult<Vec<TeamMembershipSummary>> {
+        let g = self.lock();
+        let mut out: Vec<TeamMembershipSummary> = g
+            .team_memberships
+            .values()
+            .filter(|m| m.user_id == user_id)
+            .filter_map(|m| {
+                let team = g.teams.get(&m.team_id)?;
+                if team.archived_at.is_some() {
+                    return None;
+                }
+                Some(TeamMembershipSummary {
+                    id: team.id,
+                    slug: team.slug.clone(),
+                    name: team.name.clone(),
+                    role: m.role,
+                    joined_at: m.joined_at,
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| a.joined_at.cmp(&b.joined_at).then(a.slug.cmp(&b.slug)));
+        Ok(out)
+    }
+
+    async fn list_team_members(&self, team_id: Uuid) -> StoreResult<Vec<TeamMemberRecord>> {
+        let mut out: Vec<TeamMemberRecord> = self
+            .lock()
+            .team_memberships
+            .values()
+            .filter(|m| m.team_id == team_id)
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| {
+            a.joined_at
+                .cmp(&b.joined_at)
+                .then(a.user_id.cmp(&b.user_id))
+        });
+        Ok(out)
+    }
+
+    async fn add_team_member(
+        &self,
+        team_id: Uuid,
+        user_id: Uuid,
+        role: TeamRole,
+        now: DateTime<Utc>,
+    ) -> StoreResult<bool> {
+        let mut g = self.lock();
+        if !g.teams.contains_key(&team_id) || !g.users.contains_key(&user_id) {
+            return Ok(false);
+        }
+        g.team_memberships
+            .entry((team_id, user_id))
+            .and_modify(|m| m.role = role)
+            .or_insert(TeamMemberRecord {
+                team_id,
+                user_id,
+                role,
+                joined_via_code_id: None,
+                joined_at: now,
+            });
+        Ok(true)
+    }
+
+    async fn remove_team_member(&self, team_id: Uuid, user_id: Uuid) -> StoreResult<bool> {
+        Ok(self
+            .lock()
+            .team_memberships
+            .remove(&(team_id, user_id))
+            .is_some())
+    }
+
+    async fn is_team_member(&self, user_id: Uuid, team_id: Uuid) -> StoreResult<bool> {
+        let g = self.lock();
+        Ok(g.teams
+            .get(&team_id)
+            .is_some_and(|t| t.archived_at.is_none())
+            && g.team_memberships.contains_key(&(team_id, user_id)))
+    }
+
+    async fn effective_speech_limits(&self, user_id: Uuid) -> StoreResult<Limits> {
+        let g = self.lock();
+        let (ov_day, ov_month) = g
+            .user_speech_override
+            .get(&user_id)
+            .copied()
+            .unwrap_or((None, None));
+        let mut team_day = 0i32;
+        let mut team_month = 0i32;
+        for m in g.team_memberships.values().filter(|m| m.user_id == user_id) {
+            if let Some(t) = g.teams.get(&m.team_id).filter(|t| t.archived_at.is_none()) {
+                team_day = team_day.max(t.speech_daily_minutes);
+                team_month = team_month.max(t.speech_monthly_minutes);
+            }
+        }
+        let daily_min = ov_day.unwrap_or(team_day).max(0);
+        let monthly_min = ov_month.unwrap_or(team_month).max(0);
+        Ok(Limits {
+            daily_ms: i64::from(daily_min) * 60_000,
+            monthly_ms: i64::from(monthly_min) * 60_000,
+        })
+    }
+
     async fn purge_expired(&self, now: DateTime<Utc>) -> StoreResult<u64> {
         let mut g = self.lock();
-        let before = g.email_codes.len() + g.sessions.len();
+        let before = g.email_codes.len()
+            + g.sessions.len()
+            + g.auth_challenges.len()
+            + g.rate_buckets.len()
+            + g.ip_bans.len()
+            + g.tombstones.len();
         g.email_codes.retain(|_, c| c.expires_at >= now);
         let cutoff = now - chrono::Duration::days(7);
         g.sessions.retain(|_, s| s.refresh_expires_at >= cutoff);
-        Ok((before - g.email_codes.len() - g.sessions.len()) as u64)
+        g.auth_challenges.retain(|_, c| c.expires_at >= now);
+        g.rate_buckets.retain(|_, b| b.expires_at >= now);
+        g.ip_bans.retain(|_, b| b.banned_until >= now);
+        g.tombstones.retain(|_, t| t.expires_at >= now);
+        let after = g.email_codes.len()
+            + g.sessions.len()
+            + g.auth_challenges.len()
+            + g.rate_buckets.len()
+            + g.ip_bans.len()
+            + g.tombstones.len();
+        Ok((before - after) as u64)
     }
 }
 
@@ -453,15 +1274,19 @@ impl SkillStore for MemoryStore {
         Ok(true)
     }
 
-    async fn create_publisher_token(
+    async fn create_publisher_token_scoped(
         &self,
         token_hash: &[u8],
         note: &str,
+        allowed_team_id: Option<Uuid>,
+        allow_public: bool,
         now: DateTime<Utc>,
     ) -> StoreResult<PublisherToken> {
         let t = PublisherToken {
             id: Uuid::new_v4(),
             note: note.to_string(),
+            allowed_team_id,
+            allow_public,
             created_at: now,
             revoked_at: None,
         };
@@ -471,12 +1296,16 @@ impl SkillStore for MemoryStore {
         Ok(t)
     }
 
-    async fn publisher_token_active(&self, token_hash: &[u8]) -> StoreResult<bool> {
+    async fn find_active_publisher_token(
+        &self,
+        token_hash: &[u8],
+    ) -> StoreResult<Option<PublisherToken>> {
         Ok(self
             .lock()
             .publisher_tokens
             .iter()
-            .any(|(h, t)| h == token_hash && t.revoked_at.is_none()))
+            .find(|(h, t)| h == token_hash && t.revoked_at.is_none())
+            .map(|(_, t)| t.clone()))
     }
 
     async fn list_publisher_tokens(&self) -> StoreResult<Vec<PublisherToken>> {
@@ -509,6 +1338,11 @@ impl SkillStore for MemoryStore {
         now: DateTime<Utc>,
     ) -> StoreResult<PublishOutcome> {
         let mut g = self.lock();
+        if let Some(existing_skill) = g.skills.get(&v.name) {
+            if existing_skill.visibility != v.visibility || existing_skill.team_id != v.team_id {
+                return Ok(PublishOutcome::OwnershipConflict);
+            }
+        }
         let list = g.versions.entry(v.name.clone()).or_default();
         if let Some((existing, _)) = list.iter().find(|(r, _)| r.version == v.version.version) {
             return Ok(if existing.sha256 == v.version.sha256 {
@@ -533,6 +1367,8 @@ impl SkillStore for MemoryStore {
                 name: v.name.clone(),
                 description: String::new(),
                 policy: Policy::Optional,
+                visibility: v.visibility,
+                team_id: v.team_id,
                 created_at: now,
             });
         skill.description = v.description;
@@ -543,8 +1379,42 @@ impl SkillStore for MemoryStore {
         Ok(self.lock().skills.values().cloned().collect())
     }
 
+    async fn list_skills_for_user(&self, user_id: Uuid) -> StoreResult<Vec<SkillRecord>> {
+        let g = self.lock();
+        Ok(g.skills
+            .values()
+            .filter(|s| g.user_visible_skill(user_id, s))
+            .cloned()
+            .collect())
+    }
+
     async fn get_skill(&self, name: &str) -> StoreResult<Option<SkillRecord>> {
         Ok(self.lock().skills.get(name).cloned())
+    }
+
+    async fn get_skill_for_user(
+        &self,
+        user_id: Uuid,
+        name: &str,
+    ) -> StoreResult<Option<SkillRecord>> {
+        let g = self.lock();
+        Ok(g.skills
+            .get(name)
+            .filter(|s| g.user_visible_skill(user_id, s))
+            .cloned())
+    }
+
+    async fn resolve_team_id_by_slug(&self, slug: &str) -> StoreResult<Option<Uuid>> {
+        Ok(self
+            .lock()
+            .teams
+            .values()
+            .find(|t| t.slug == slug && t.archived_at.is_none())
+            .map(|t| t.id))
+    }
+
+    async fn resolve_team_ref(&self, team_id: Uuid) -> StoreResult<Option<TeamRef>> {
+        Ok(self.lock().teams.get(&team_id).map(TeamRef::from))
     }
 
     async fn list_versions(&self, name: &str) -> StoreResult<Vec<VersionRecord>> {
@@ -572,6 +1442,22 @@ impl SkillStore for MemoryStore {
         match self.lock().skills.get_mut(name) {
             Some(s) => {
                 s.policy = policy;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    async fn set_skill_visibility(
+        &self,
+        name: &str,
+        visibility: Visibility,
+        team_id: Option<Uuid>,
+    ) -> StoreResult<bool> {
+        match self.lock().skills.get_mut(name) {
+            Some(s) => {
+                s.visibility = visibility;
+                s.team_id = team_id;
                 Ok(true)
             }
             None => Ok(false),
@@ -640,51 +1526,18 @@ impl SkillStore for MemoryStore {
     }
 }
 
-use super::quota::{
-    month, transition, Admission, Limits, QuotaEvent, QuotaStore, Reservation, Usage,
-};
-use chrono::NaiveDate;
-
-struct UsageEntry {
-    request: Reservation,
-    state: String,
-    amount: i64,
-}
-
-impl Inner {
-    fn usage(&self, user: Uuid, day: NaiveDate, include_reserved: bool) -> StoreResult<Usage> {
-        let mut result = Usage::default();
-        for entry in self.speech_usage.values().filter(|e| {
-            e.request.user == user
-                && month(e.request.day) == month(day)
-                && (matches!(e.state.as_str(), "confirmed" | "collected")
-                    || include_reserved && e.state == "reserved")
-        }) {
-            result.monthly_ms = result
-                .monthly_ms
-                .checked_add(entry.amount)
-                .ok_or_else(|| anyhow::anyhow!("quota overflow"))?;
-            if entry.request.day == day {
-                result.daily_ms = result
-                    .daily_ms
-                    .checked_add(entry.amount)
-                    .ok_or_else(|| anyhow::anyhow!("quota overflow"))?;
-            }
-        }
-        Ok(result)
-    }
-}
-
 #[async_trait]
 impl QuotaStore for MemoryStore {
     async fn has_upload_intent(&self, user: Uuid, key: Uuid) -> StoreResult<bool> {
         Ok(self.lock().speech_usage.contains_key(&(user, key)))
     }
 
-    async fn admit_job(
+    async fn admit_job_guarded(
         &self,
         r: &Reservation,
         limits: Limits,
+        global_limits: Option<Limits>,
+        max_active_jobs: Option<u32>,
         payload: Option<&[u8]>,
     ) -> StoreResult<Admission> {
         let mut db = self.lock();
@@ -696,8 +1549,18 @@ impl QuotaStore for MemoryStore {
                 Admission::Conflict
             });
         }
+        if let Some(cap) = max_active_jobs {
+            if db.active_jobs_for(r.user) >= cap {
+                return Ok(Admission::TooManyActiveJobs);
+            }
+        }
         if !limits.permits(db.usage(r.user, r.day, true)?, r.estimated_ms)? {
             return Ok(Admission::Exceeded);
+        }
+        if let Some(gl) = global_limits {
+            if !gl.permits(db.global_usage(r.day, true)?, r.estimated_ms)? {
+                return Ok(Admission::GlobalExceeded);
+            }
         }
         anyhow::ensure!(
             !db.speech_usage
@@ -708,7 +1571,7 @@ impl QuotaStore for MemoryStore {
         if let Some(bytes) = payload {
             db.jobs.insert(
                 (r.user, r.job),
-                super::quota::Checkpoint {
+                Checkpoint {
                     revision: 0,
                     payload: bytes.to_owned(),
                 },
@@ -725,13 +1588,10 @@ impl QuotaStore for MemoryStore {
         Ok(Admission::Created(r.job))
     }
 
-    async fn job_checkpoint(
-        &self,
-        user: Uuid,
-        job: Uuid,
-    ) -> StoreResult<Option<super::quota::Checkpoint>> {
+    async fn job_checkpoint(&self, user: Uuid, job: Uuid) -> StoreResult<Option<Checkpoint>> {
         Ok(self.lock().jobs.get(&(user, job)).cloned())
     }
+
     async fn resize_hold(
         &self,
         user: Uuid,
@@ -760,9 +1620,11 @@ impl QuotaStore for MemoryStore {
             .amount = amount;
         Ok(true)
     }
+
     async fn job_keys(&self) -> StoreResult<Vec<(Uuid, Uuid)>> {
         Ok(self.lock().jobs.keys().copied().collect())
     }
+
     async fn change_job(
         &self,
         user: Uuid,
@@ -793,7 +1655,7 @@ impl QuotaStore for MemoryStore {
             Some(bytes) => {
                 db.jobs.insert(
                     key,
-                    super::quota::Checkpoint {
+                    Checkpoint {
                         revision: next_revision,
                         payload: bytes.to_vec(),
                     },
@@ -801,7 +1663,6 @@ impl QuotaStore for MemoryStore {
             }
             None => {
                 db.jobs.remove(&key);
-                // Keep settled accounting while detaching the expired client intent.
                 let old_key = db
                     .speech_usage
                     .iter()
@@ -833,7 +1694,16 @@ impl QuotaStore for MemoryStore {
     async fn admission_usage(&self, user: Uuid, day: NaiveDate) -> StoreResult<Usage> {
         self.lock().usage(user, day, true)
     }
+
     async fn confirmed_usage(&self, user: Uuid, day: NaiveDate) -> StoreResult<Usage> {
         self.lock().usage(user, day, false)
+    }
+
+    async fn global_admission_usage(&self, day: NaiveDate) -> StoreResult<Usage> {
+        self.lock().global_usage(day, true)
+    }
+
+    async fn active_job_count(&self, user: Uuid) -> StoreResult<u32> {
+        Ok(self.lock().active_jobs_for(user))
     }
 }

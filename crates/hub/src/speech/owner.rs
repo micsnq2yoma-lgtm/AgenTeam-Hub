@@ -117,6 +117,26 @@ impl Owner {
         }
     }
 
+    /// Stop every in-flight job belonging to `user_id` (used on account deletion).
+    pub async fn stop_user_jobs(&self, user_id: Uuid, extra_job_ids: &[Uuid]) {
+        let mut jobs: Vec<Uuid> = {
+            let guard = self.active.lock().expect("speech owner lock");
+            guard
+                .iter()
+                .filter(|(_, a)| a.user == user_id)
+                .map(|(job, _)| *job)
+                .collect()
+        };
+        for &id in extra_job_ids {
+            if !jobs.contains(&id) {
+                jobs.push(id);
+            }
+        }
+        for job in jobs {
+            let _ = tokio::time::timeout(Duration::from_secs(5), self.stop(job)).await;
+        }
+    }
+
     /// Must be called before returning 202 or opening the HTTP listener on recovery.
     pub fn launch(self: &Arc<Self>, user: Uuid, revision: i64, saved: SavedJob, media: MediaJob) {
         media.retain_for_recovery();
@@ -243,9 +263,22 @@ impl Owner {
         {
             if s.offset_ms == 0 && s.task.is_none() {
                 let ceiling = media.billable_ceiling_ms().ok_or(Failure::Invalid)?;
+                let team_limits = self
+                    .store
+                    .effective_speech_limits(user)
+                    .await
+                    .map_err(|_| Failure::Internal)?;
+                let eff_limits = if team_limits.is_zero() || self.limits.is_zero() {
+                    team_limits
+                } else {
+                    crate::store::quota::Limits {
+                        daily_ms: team_limits.daily_ms.min(self.limits.daily_ms),
+                        monthly_ms: team_limits.monthly_ms.min(self.limits.monthly_ms),
+                    }
+                };
                 if !self
                     .store
-                    .resize_hold(user, job, ceiling, self.limits)
+                    .resize_hold(user, job, ceiling, eff_limits)
                     .await
                     .map_err(|_| Failure::Internal)?
                 {

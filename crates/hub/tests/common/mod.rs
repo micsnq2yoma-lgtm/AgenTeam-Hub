@@ -7,8 +7,14 @@ use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use axum::Router;
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use chrono::Duration;
+use ed25519_dalek::{Signer, SigningKey};
 use http_body_util::BodyExt;
+use hub::challenge::{
+    device_pop_message, solve_pow, target_sha256_hex, ChallengeKind, ChallengePurpose,
+};
 use hub::clock::ManualClock;
 use hub::http::{router, AppState};
 use hub::identity::Identifier;
@@ -16,9 +22,12 @@ use hub::mail::FakeMail;
 use hub::service::{AuthPolicy, AuthService};
 use hub::skills::{SkillsService, TrustedKeys};
 use hub::sms::FakeSms;
+use hub::store::quota::Limits;
 use hub::store::{HubStore, MemoryStore, Store};
+use hub::teams::TeamService;
 use serde_json::{json, Value};
 use tower::ServiceExt;
+use uuid::Uuid;
 
 pub const PEPPER: &[u8] = b"test-pepper-test-pepper-test-pepper!";
 pub const IP: &str = "203.0.113.7";
@@ -67,6 +76,31 @@ impl Harness {
         keys: TrustedKeys,
         speech: Option<Arc<hub::speech::owner::Owner>>,
     ) -> Self {
+        Self::with_speech_limits(
+            hub_store,
+            policy,
+            keys,
+            speech,
+            hub::config::SpeechConfig {
+                daily_minutes: 60,
+                monthly_minutes: 300,
+                ..Default::default()
+            }
+            .limits(),
+            hub::config::SpeechConfig::default().global_limits(),
+            Some(hub::config::SpeechConfig::default().per_user_max_active_jobs),
+        )
+    }
+
+    pub fn with_speech_limits(
+        hub_store: Arc<dyn HubStore>,
+        policy: AuthPolicy,
+        keys: TrustedKeys,
+        speech: Option<Arc<hub::speech::owner::Owner>>,
+        speech_limits: Limits,
+        speech_global_limits: Option<Limits>,
+        speech_max_active_jobs: Option<u32>,
+    ) -> Self {
         let store: Arc<dyn Store> = hub_store.clone();
         let sms = Arc::new(FakeSms::new());
         let mail = Arc::new(FakeMail::new());
@@ -80,16 +114,15 @@ impl Harness {
             PEPPER.to_vec(),
         );
         let skills = SkillsService::new(hub_store.clone(), clock.clone(), keys);
+        let teams = TeamService::new(store.clone(), clock.clone(), PEPPER.to_vec());
         let app = router(AppState {
             svc: Arc::new(svc),
             speech,
-            speech_limits: hub::config::SpeechConfig {
-                daily_minutes: 60,
-                monthly_minutes: 300,
-                ..Default::default()
-            }
-            .limits(),
+            speech_limits,
+            speech_global_limits,
+            speech_max_active_jobs,
             skills: Arc::new(skills),
+            teams: Arc::new(teams),
             trust_proxy_headers: false,
         });
         Harness {
@@ -189,6 +222,45 @@ impl Harness {
             json!({ "phone": phone, "code": code, "device": device("Phone-test") }),
         )
         .await
+    }
+
+    /// Request and solve a PoW + Device PoP challenge, returning fields ready
+    /// to merge into `/v1/auth/{sms,email}/send`.
+    pub async fn solved_send_challenge(
+        &self,
+        kind: ChallengeKind,
+        id: &Identifier,
+        sk: &SigningKey,
+        ip: &str,
+    ) -> (Uuid, u64, String, String, u8) {
+        let pk_b64 = STANDARD.encode(sk.verifying_key().to_bytes());
+        let resp = self
+            .call(
+                Method::POST,
+                "/v1/auth/challenge",
+                Some(json!({
+                    "purpose": "send_code",
+                    "kind": kind.as_str(),
+                    "target_sha256": target_sha256_hex(id),
+                    "device_pubkey": pk_b64,
+                })),
+                None,
+                ip,
+            )
+            .await;
+        assert_eq!(resp.status, StatusCode::OK, "{:?}", resp.body);
+        let challenge_id = Uuid::parse_str(resp.body["challenge_id"].as_str().unwrap()).unwrap();
+        let difficulty = resp.body["difficulty"].as_u64().unwrap() as u8;
+        let counter = solve_pow(challenge_id, difficulty);
+        let msg = device_pop_message(
+            ChallengePurpose::SendCode,
+            challenge_id,
+            kind,
+            id.value(),
+            counter,
+        );
+        let sig_b64 = STANDARD.encode(sk.sign(msg.as_bytes()).to_bytes());
+        (challenge_id, counter, pk_b64, sig_b64, difficulty)
     }
 
     /// Full email login for an invited (or existing) address; returns the grant.
