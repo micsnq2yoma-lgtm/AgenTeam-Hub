@@ -2,22 +2,22 @@
 //!
 //! Covers:
 //! * T-01: Unchallenged legacy stranger -> `426 upgrade_required` (zero upstream cost),
-//!         existing/invited legacy account -> `202` compatibility.
+//!   existing/invited legacy account -> `202` compatibility.
 //! * T-02: 50-way concurrent PoW+PoP challenge replay -> exactly 1 accepted.
 //! * T-03: 20 proxy IPs within one `/24` subnet -> dynamic PoW elevation, subnet
-//!         rate limit, and automatic 24h IP ban after repeated invalid challenges.
+//!   rate limit, and automatic 24h IP ban after repeated invalid challenges.
 //! * T-04: Global SMS dual-watermark (no pool splitting) -> strangers throttled
-//!         during alert state while known devices keep fast-lane access + base PoW.
+//!   during alert state while known devices keep fast-lane access + base PoW.
 //! * T-05: 20-way concurrent open registration for same identifier -> zero 500s,
-//!         exactly one `new_account = true`.
+//!   exactly one `new_account = true`.
 //! * T-06: Multi-tenant team codes, brute-force cap, skill visibility isolation
-//!         (`404 skill_not_found` on blind probe), publisher token scoping &
-//!         ownership lock, code rotation/revocation, and leaving team.
+//!   (`404 skill_not_found` on blind probe), publisher token scoping &
+//!   ownership lock, code rotation/revocation, and leaving team.
 //! * T-07: Public accounts default to 0 speech quota (`403 speech_not_enabled`),
-//!         joining a team unlocks quota, global circuit breaker enforces cap.
+//!   joining a team unlocks quota, global circuit breaker enforces cap.
 //! * T-08: Self-service account deletion (`POST /v1/me/delete-code` + `DELETE /v1/me`),
-//!         `409 sole_team_owner` guard, PII/token purge, and monthly speech quota
-//!         tombstone inheritance on same-month re-registration.
+//!   `409 sole_team_owner` guard, PII/token purge, and monthly speech quota
+//!   tombstone inheritance on same-month re-registration.
 
 mod common;
 
