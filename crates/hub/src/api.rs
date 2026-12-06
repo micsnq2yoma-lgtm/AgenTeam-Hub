@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::challenge::{ChallengeKind, ChallengePurpose};
+use crate::error::{ApiError, ErrorCode};
 use crate::identity::IdentityKind;
 use crate::store::{AvatarMeta, Device, Platform, Profile, User};
 use crate::teams::TeamMembershipSummary;
@@ -50,7 +51,7 @@ pub struct SmsSendRequest {
 }
 
 impl SmsSendRequest {
-    pub fn challenge_proof(&self) -> Result<Option<ChallengeProof>, ()> {
+    pub fn challenge_proof(&self) -> Result<Option<ChallengeProof>, ApiError> {
         extract_proof(
             self.challenge_id,
             self.counter,
@@ -75,7 +76,7 @@ pub struct EmailSendRequest {
 }
 
 impl EmailSendRequest {
-    pub fn challenge_proof(&self) -> Result<Option<ChallengeProof>, ()> {
+    pub fn challenge_proof(&self) -> Result<Option<ChallengeProof>, ApiError> {
         extract_proof(
             self.challenge_id,
             self.counter,
@@ -90,7 +91,7 @@ fn extract_proof(
     counter: Option<u64>,
     device_pubkey: Option<&str>,
     device_sig: Option<&str>,
-) -> Result<Option<ChallengeProof>, ()> {
+) -> Result<Option<ChallengeProof>, ApiError> {
     match (challenge_id, counter, device_pubkey, device_sig) {
         (None, None, None, None) => Ok(None),
         (Some(challenge_id), Some(counter), Some(device_pubkey), Some(device_sig)) => {
@@ -101,7 +102,7 @@ fn extract_proof(
                 device_sig: device_sig.to_string(),
             }))
         }
-        _ => Err(()),
+        _ => Err(ApiError::new(ErrorCode::InvalidRequest)),
     }
 }
 

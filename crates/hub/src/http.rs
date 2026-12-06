@@ -389,9 +389,7 @@ async fn sms_send(
     ClientIp(ip): ClientIp,
     ApiJson(req): ApiJson<SmsSendRequest>,
 ) -> Result<Response, ApiError> {
-    let proof = req
-        .challenge_proof()
-        .map_err(|()| ApiError::new(ErrorCode::InvalidRequest))?;
+    let proof = req.challenge_proof()?;
     let r = st
         .svc
         .sms_send_with_proof(&req.phone, proof.as_ref(), ip)
@@ -416,9 +414,7 @@ async fn email_send(
     ClientIp(ip): ClientIp,
     ApiJson(req): ApiJson<EmailSendRequest>,
 ) -> Result<Response, ApiError> {
-    let proof = req
-        .challenge_proof()
-        .map_err(|()| ApiError::new(ErrorCode::InvalidRequest))?;
+    let proof = req.challenge_proof()?;
     let r = st
         .svc
         .email_send_with_proof(&req.email, proof.as_ref(), ip)
