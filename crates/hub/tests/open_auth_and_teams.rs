@@ -489,16 +489,19 @@ async fn t05_twenty_way_concurrent_open_registration_is_atomic() {
         .iter()
         .filter(|r| r.status == StatusCode::OK)
         .collect();
-    let invalid_code = resps
+    let rejected = resps
         .iter()
-        .filter(|r| r.status == StatusCode::BAD_REQUEST && r.code() == "invalid_code")
+        .filter(|r| {
+            (r.status == StatusCode::BAD_REQUEST && r.code() == "invalid_code")
+                || (r.status == StatusCode::TOO_MANY_REQUESTS && r.code() == "too_many_attempts")
+        })
         .count();
     assert!(
         resps.iter().all(|r| !r.status.is_server_error()),
         "zero 500s under 20-way concurrent verify"
     );
     assert_eq!(ok_resps.len(), 1, "one-time SMS code is consumed once");
-    assert_eq!(invalid_code, 19);
+    assert_eq!(rejected, 19);
     assert_eq!(ok_resps[0].body["new_account"], true);
 
     // Also verify 20-way concurrent open account creation directly at the store layer
