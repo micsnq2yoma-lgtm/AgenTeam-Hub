@@ -485,7 +485,10 @@ async fn t05_twenty_way_concurrent_open_registration_is_atomic() {
     }))
     .await;
 
-    let ok_resps: Vec<_> = resps.iter().filter(|r| r.status == StatusCode::OK).collect();
+    let ok_resps: Vec<_> = resps
+        .iter()
+        .filter(|r| r.status == StatusCode::OK)
+        .collect();
     let invalid_code = resps
         .iter()
         .filter(|r| r.status == StatusCode::BAD_REQUEST && r.code() == "invalid_code")
@@ -833,7 +836,10 @@ async fn t06_team_code_isolation_skills_scoping_and_rotation() {
         .unwrap()
         .to_string();
     admin_token = h
-        .post("/v1/auth/refresh", json!({ "refresh_token": admin_refresh }))
+        .post(
+            "/v1/auth/refresh",
+            json!({ "refresh_token": admin_refresh }),
+        )
         .await
         .body["access_token"]
         .as_str()
