@@ -7,11 +7,31 @@
 		method POST
 		path /v1/speech/jobs
 	}
+	@avatarUpload {
+		method PUT
+		path /v1/me/avatar
+	}
+	@skillPublish {
+		method POST
+		path /v1/publish/skills
+	}
 	# Caddy overwrites X-Forwarded-For from untrusted clients, so the rightmost
 	# entry Hub sees is the real client IP (hub.toml: trust_proxy_headers = true).
 	handle @speechUpload {
 		request_body {
 			max_size 209715200
+		}
+		reverse_proxy hub:8080
+	}
+	handle @avatarUpload {
+		request_body {
+			max_size 512KB
+		}
+		reverse_proxy hub:8080
+	}
+	handle @skillPublish {
+		request_body {
+			max_size 16MB
 		}
 		reverse_proxy hub:8080
 	}
