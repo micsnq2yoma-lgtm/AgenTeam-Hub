@@ -1561,7 +1561,8 @@ impl Store for PgStore {
 
 const VERSION_COLS: &str = "version, sha256, size, signature, key_id, source_commit, \
                             published_at, yanked_at, yank_reason";
-const SKILL_COLS: &str = "name, description, policy, visibility, team_id, created_at";
+const SKILL_COLS: &str =
+    "name, display_name, description, icon_url, policy, visibility, team_id, created_at";
 
 fn version_from(row: &PgRow) -> StoreResult<VersionRecord> {
     Ok(VersionRecord {
@@ -1582,7 +1583,9 @@ fn skill_from(row: &PgRow) -> StoreResult<SkillRecord> {
     let v: String = row.try_get("visibility")?;
     Ok(SkillRecord {
         name: row.try_get("name")?,
+        display_name: row.try_get("display_name")?,
         description: row.try_get("description")?,
+        icon_url: row.try_get("icon_url")?,
         policy: Policy::parse(&p).ok_or_else(|| anyhow::anyhow!("bad skill policy in db"))?,
         visibility: Visibility::parse(&v)
             .ok_or_else(|| anyhow::anyhow!("bad skill visibility in db"))?,
@@ -1699,12 +1702,14 @@ impl SkillStore for PgStore {
     ) -> StoreResult<PublishOutcome> {
         let mut tx = self.pool.begin().await?;
         sqlx::query(
-            "INSERT INTO skills (name, description, visibility, team_id, created_at)
-             VALUES ($1, $2, $3, $4, $5)
+            "INSERT INTO skills (name, display_name, description, icon_url, visibility, team_id, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
              ON CONFLICT (name) DO NOTHING",
         )
         .bind(&v.name)
+        .bind(&v.display_name)
         .bind(&v.description)
+        .bind(&v.icon_url)
         .bind(v.visibility.as_str())
         .bind(v.team_id)
         .bind(now)
@@ -1764,11 +1769,19 @@ impl SkillStore for PgStore {
         .bind(r.published_at)
         .execute(&mut *tx)
         .await?;
-        sqlx::query("UPDATE skills SET description = $2 WHERE name = $1")
-            .bind(&v.name)
-            .bind(&v.description)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "UPDATE skills
+             SET description = $2,
+                 display_name = COALESCE($3, display_name),
+                 icon_url = COALESCE($4, icon_url)
+             WHERE name = $1",
+        )
+        .bind(&v.name)
+        .bind(&v.description)
+        .bind(&v.display_name)
+        .bind(&v.icon_url)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(PublishOutcome::Created)
     }
@@ -1784,7 +1797,8 @@ impl SkillStore for PgStore {
 
     async fn list_skills_for_user(&self, user_id: Uuid) -> StoreResult<Vec<SkillRecord>> {
         sqlx::query(
-            "SELECT s.name, s.description, s.policy, s.visibility, s.team_id, s.created_at
+            "SELECT s.name, s.display_name, s.description, s.icon_url, s.policy, s.visibility, \
+                    s.team_id, s.created_at
              FROM skills s
              WHERE s.visibility = 'public'
                 OR (s.visibility = 'team' AND EXISTS (
@@ -1818,7 +1832,8 @@ impl SkillStore for PgStore {
         name: &str,
     ) -> StoreResult<Option<SkillRecord>> {
         sqlx::query(
-            "SELECT s.name, s.description, s.policy, s.visibility, s.team_id, s.created_at
+            "SELECT s.name, s.display_name, s.description, s.icon_url, s.policy, s.visibility, \
+                    s.team_id, s.created_at
              FROM skills s
              WHERE s.name = $2
                AND (s.visibility = 'public'

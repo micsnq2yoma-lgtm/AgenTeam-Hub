@@ -23,6 +23,7 @@ use chrono::{DateTime, Utc};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use url::Url;
 use uuid::Uuid;
 
 use crate::clock::Clock;
@@ -38,6 +39,9 @@ pub const MAX_BUNDLE_BYTES: usize = 10 * 1024 * 1024;
 /// Body cap for the publish endpoint: base64 of a maximal bundle plus metadata.
 pub const MAX_PUBLISH_BODY_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_REPORTED_SKILLS: usize = 500;
+pub const MAX_SKILL_DISPLAY_NAME_CHARS: usize = 64;
+pub const MAX_SKILL_ICON_DATA_URL_BYTES: usize = 64 * 1024;
+pub const MAX_SKILL_ICON_HTTPS_URL_BYTES: usize = 2048;
 pub const PUBLISHER_TOKEN_PREFIX: &str = "pt_";
 const SIGNED_MESSAGE_TAG: &str = "agenteam-skill-bundle-v1";
 
@@ -122,7 +126,9 @@ impl Visibility {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SkillRecord {
     pub name: String,
+    pub display_name: Option<String>,
     pub description: String,
+    pub icon_url: Option<String>,
     pub policy: Policy,
     pub visibility: Visibility,
     pub team_id: Option<Uuid>,
@@ -152,7 +158,9 @@ impl VersionRecord {
 #[derive(Clone, Debug)]
 pub struct NewVersion {
     pub name: String,
+    pub display_name: Option<String>,
     pub description: String,
+    pub icon_url: Option<String>,
     pub visibility: Visibility,
     pub team_id: Option<Uuid>,
     pub version: VersionRecord,
@@ -318,6 +326,65 @@ fn valid_sha256(s: &str) -> bool {
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
+const ALLOWED_ICON_DATA_PREFIXES: &[&str] = &[
+    "data:image/png;base64,",
+    "data:image/svg+xml;base64,",
+    "data:image/webp;base64,",
+    "data:image/jpeg;base64,",
+];
+
+pub fn normalize_display_name(raw: Option<String>) -> Result<Option<String>, ApiError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > MAX_SKILL_DISPLAY_NAME_CHARS
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(ApiError::new(ErrorCode::InvalidRequest));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+pub fn normalize_icon_url(raw: Option<String>) -> Result<Option<String>, ApiError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(ApiError::new(ErrorCode::InvalidRequest));
+    }
+    if let Some(payload) = ALLOWED_ICON_DATA_PREFIXES
+        .iter()
+        .find_map(|prefix| trimmed.strip_prefix(prefix))
+    {
+        if trimmed.len() > MAX_SKILL_ICON_DATA_URL_BYTES || payload.is_empty() {
+            return Err(ApiError::new(ErrorCode::InvalidRequest));
+        }
+        let decoded = STANDARD
+            .decode(payload.as_bytes())
+            .map_err(|_| ApiError::new(ErrorCode::InvalidRequest))?;
+        if decoded.is_empty() {
+            return Err(ApiError::new(ErrorCode::InvalidRequest));
+        }
+        return Ok(Some(trimmed.to_string()));
+    }
+    if trimmed.starts_with("https://") {
+        if trimmed.len() > MAX_SKILL_ICON_HTTPS_URL_BYTES
+            || trimmed.chars().any(char::is_whitespace)
+        {
+            return Err(ApiError::new(ErrorCode::InvalidRequest));
+        }
+        let parsed = Url::parse(trimmed).map_err(|_| ApiError::new(ErrorCode::InvalidRequest))?;
+        if parsed.scheme() != "https" || parsed.host_str().is_none() {
+            return Err(ApiError::new(ErrorCode::InvalidRequest));
+        }
+        return Ok(Some(trimmed.to_string()));
+    }
+    Err(ApiError::new(ErrorCode::InvalidRequest))
+}
+
 /// The exact bytes the publisher signs (see the API description).
 pub fn signed_message(name: &str, version: &str, sha256: &str) -> String {
     format!("{SIGNED_MESSAGE_TAG}\n{name}\n{version}\n{sha256}\n")
@@ -401,7 +468,11 @@ impl From<&VersionRecord> for SkillVersionView {
 #[derive(Debug, Serialize)]
 pub struct CatalogEntry {
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
     pub policy: Policy,
     pub visibility: Visibility,
     pub team: Option<TeamRef>,
@@ -434,7 +505,11 @@ pub struct InstallCount {
 #[derive(Debug, Serialize)]
 pub struct AdminSkill {
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
     pub policy: Policy,
     pub visibility: Visibility,
     pub team: Option<TeamRef>,
@@ -451,8 +526,12 @@ pub struct AdminSkillList {
 #[serde(deny_unknown_fields)]
 pub struct PublishRequest {
     pub name: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
     pub version: String,
     pub description: String,
+    #[serde(default, alias = "icon_data_url")]
+    pub icon_url: Option<String>,
     pub commit: String,
     pub sha256: String,
     pub key_id: String,
@@ -546,7 +625,9 @@ impl SkillsService {
                 };
                 skills.push(CatalogEntry {
                     name: s.name,
+                    display_name: s.display_name,
                     description: s.description,
+                    icon_url: s.icon_url,
                     policy: s.policy,
                     visibility: s.visibility,
                     team,
@@ -638,6 +719,8 @@ impl SkillsService {
     ) -> Result<PublishResult, ApiError> {
         let bad = || ApiError::new(ErrorCode::InvalidRequest);
         let description = req.description.trim();
+        let display_name = normalize_display_name(req.display_name)?;
+        let icon_url = normalize_icon_url(req.icon_url)?;
         if !valid_skill_name(&req.name)
             || !valid_version(&req.version)
             || !valid_commit(&req.commit)
@@ -704,7 +787,9 @@ impl SkillsService {
             .publish_version(
                 NewVersion {
                     name: req.name.clone(),
+                    display_name,
                     description: description.to_string(),
+                    icon_url,
                     visibility,
                     team_id,
                     version: VersionRecord {
@@ -756,7 +841,9 @@ impl SkillsService {
             };
             skills.push(AdminSkill {
                 name: s.name,
+                display_name: s.display_name,
                 description: s.description,
+                icon_url: s.icon_url,
                 policy: s.policy,
                 visibility: s.visibility,
                 team,
@@ -867,5 +954,71 @@ mod tests {
         let mut keys = BTreeMap::new();
         keys.insert("bad id!".to_string(), STANDARD.encode([1u8; 32]));
         assert!(TrustedKeys::from_base64(&keys).is_err());
+    }
+
+    #[test]
+    fn display_name_validation_trims_and_rejects_bad_inputs() {
+        assert_eq!(normalize_display_name(None).unwrap(), None);
+        assert_eq!(
+            normalize_display_name(Some("  麻醉科排班系统  ".to_string())).unwrap(),
+            Some("麻醉科排班系统".to_string())
+        );
+        assert_eq!(
+            normalize_display_name(Some("中".repeat(64))).unwrap(),
+            Some("中".repeat(64))
+        );
+        assert!(normalize_display_name(Some("   ".to_string())).is_err());
+        assert!(normalize_display_name(Some("中".repeat(65))).is_err());
+        assert!(normalize_display_name(Some("bad\nname".to_string())).is_err());
+        assert!(normalize_display_name(Some("bad\x00name".to_string())).is_err());
+    }
+
+    #[test]
+    fn icon_url_validation_enforces_allowlist_and_limits() {
+        assert_eq!(normalize_icon_url(None).unwrap(), None);
+        let b64 = STANDARD.encode(b"icon-bytes");
+        for mime in ["image/png", "image/svg+xml", "image/webp", "image/jpeg"] {
+            let uri = format!("data:{mime};base64,{b64}");
+            assert_eq!(
+                normalize_icon_url(Some(format!("  {uri}  "))).unwrap(),
+                Some(uri)
+            );
+        }
+        let https = "https://cdn.example.com/icons/pbs.png".to_string();
+        assert_eq!(
+            normalize_icon_url(Some(https.clone())).unwrap(),
+            Some(https)
+        );
+
+        // Reject disallowed schemes, MIME types, invalid base64, and oversize values.
+        for bad in [
+            "",
+            "   ",
+            "http://cdn.example.com/icon.png",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:image/gif;base64,R0lGODlhAQABAAAAACw=",
+            "data:text/html;base64,PHNjcmlwdD4=",
+            "data:image/svg+xml,<svg/>",
+            "data:image/png;base64,",
+            "data:image/png;base64,!!!not-base64!!!",
+            "https://cdn.example.com/has space.png",
+            "https://",
+        ] {
+            assert!(
+                normalize_icon_url(Some(bad.to_string())).is_err(),
+                "expected reject for {bad:?}"
+            );
+        }
+        let oversize_data = format!(
+            "data:image/png;base64,{}",
+            STANDARD.encode(vec![1u8; 49 * 1024])
+        );
+        assert!(oversize_data.len() > MAX_SKILL_ICON_DATA_URL_BYTES);
+        assert!(normalize_icon_url(Some(oversize_data)).is_err());
+
+        let oversize_https = format!("https://example.com/{}", "a".repeat(2040));
+        assert!(oversize_https.len() > MAX_SKILL_ICON_HTTPS_URL_BYTES);
+        assert!(normalize_icon_url(Some(oversize_https)).is_err());
     }
 }

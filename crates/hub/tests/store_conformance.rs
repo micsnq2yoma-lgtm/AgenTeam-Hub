@@ -291,7 +291,9 @@ async fn conformance(store: Arc<dyn Store>) {
 fn new_version(name: &str, version: &str, bytes: &[u8], now: DateTime<Utc>) -> NewVersion {
     NewVersion {
         name: name.into(),
+        display_name: None,
         description: format!("{name} v{version}"),
+        icon_url: None,
         visibility: hub::skills::Visibility::Team,
         team_id: Some(hub::teams::FOUNDERS_TEAM_ID),
         version: VersionRecord {
@@ -373,6 +375,30 @@ async fn skills_conformance(store: Arc<dyn HubStore>) {
     assert_eq!(
         skills[0].description, "alpha v2",
         "description follows the latest version"
+    );
+    assert_eq!(skills[0].display_name, None);
+    assert_eq!(skills[0].icon_url, None);
+
+    // Optional display_name & icon_url persist, preserve when omitted, and update when provided.
+    let mut meta_v1 = new_version("beta", "2", b"b2", now + Duration::seconds(1));
+    meta_v1.display_name = Some("Beta Display".into());
+    meta_v1.icon_url = Some("https://cdn.example.com/beta.png".into());
+    assert_eq!(p(meta_v1).await, PublishOutcome::Created);
+    let beta = store.get_skill("beta").await.unwrap().unwrap();
+    assert_eq!(beta.display_name.as_deref(), Some("Beta Display"));
+    assert_eq!(
+        beta.icon_url.as_deref(),
+        Some("https://cdn.example.com/beta.png")
+    );
+    assert_eq!(
+        p(new_version("beta", "3", b"b3", now + Duration::seconds(2))).await,
+        PublishOutcome::Created
+    );
+    let beta = store.get_skill("beta").await.unwrap().unwrap();
+    assert_eq!(beta.display_name.as_deref(), Some("Beta Display"));
+    assert_eq!(
+        beta.icon_url.as_deref(),
+        Some("https://cdn.example.com/beta.png")
     );
     let versions = store.list_versions("alpha").await.unwrap();
     assert_eq!(

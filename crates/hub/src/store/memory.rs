@@ -1365,13 +1365,21 @@ impl SkillStore for MemoryStore {
             .entry(v.name.clone())
             .or_insert_with(|| SkillRecord {
                 name: v.name.clone(),
+                display_name: None,
                 description: String::new(),
+                icon_url: None,
                 policy: Policy::Optional,
                 visibility: v.visibility,
                 team_id: v.team_id,
                 created_at: now,
             });
         skill.description = v.description;
+        if let Some(display_name) = v.display_name {
+            skill.display_name = Some(display_name);
+        }
+        if let Some(icon_url) = v.icon_url {
+            skill.icon_url = Some(icon_url);
+        }
         Ok(PublishOutcome::Created)
     }
 
