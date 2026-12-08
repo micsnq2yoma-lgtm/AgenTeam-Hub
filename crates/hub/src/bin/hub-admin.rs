@@ -1,7 +1,10 @@
 use clap::Parser;
-use hub::admin::{run_invite, run_publisher_token, run_skill, run_team, run_user, Cli, Command};
+use hub::admin::{
+    run_invite, run_llm, run_publisher_token, run_skill, run_team, run_user, Cli, Command,
+};
 use hub::app::{connect_store, pepper};
 use hub::config::Config;
+use hub::llm::MasterKey;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
@@ -24,6 +27,18 @@ async fn main() -> anyhow::Result<()> {
         Command::Team { action } => {
             let p = pepper(&cfg)?;
             run_team(&action, &store, &p, now, &mut std::io::stdout()).await?
+        }
+        Command::Llm { action } => {
+            let master =
+                MasterKey::from_env(&cfg.llm.master_key_env, &cfg.llm.master_key_prev_env)?;
+            run_llm(
+                &action,
+                &store,
+                master.as_ref(),
+                now,
+                &mut std::io::stdout(),
+            )
+            .await?
         }
     }
     Ok(())

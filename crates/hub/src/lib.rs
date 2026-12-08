@@ -14,6 +14,7 @@ pub mod crypto;
 pub mod error;
 pub mod http;
 pub mod identity;
+pub mod llm;
 pub mod mail;
 pub mod ratelimit;
 pub mod service;

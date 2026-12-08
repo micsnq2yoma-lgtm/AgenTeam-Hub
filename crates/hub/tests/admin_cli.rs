@@ -100,6 +100,16 @@ async fn run_any(store: &MemoryStore, args: &[&str]) -> anyhow::Result<String> {
             )
             .await?
         }
+        Command::Llm { action } => {
+            hub::admin::run_llm(
+                action,
+                store,
+                Some(&hub::llm::MasterKey::from_bytes([5u8; 32], None)),
+                now,
+                &mut out,
+            )
+            .await?
+        }
         Command::Migrate => {}
     }
     Ok(String::from_utf8(out)?)
@@ -342,4 +352,133 @@ async fn team_cli_lifecycle_and_user_disable() {
         .unwrap()
         .disabled_at
         .is_none());
+}
+
+#[tokio::test]
+async fn llm_commands_configure_an_org_gateway() {
+    use hub::store::llm::LlmStore;
+
+    let store = MemoryStore::new();
+    let now = chrono::Utc::now();
+    let team = store
+        .create_team("eentmzk", "EENT 麻醉科", 0, 0, now)
+        .await
+        .unwrap()
+        .expect("team created");
+
+    let out = run_any(
+        &store,
+        &[
+            "llm",
+            "set-upstream",
+            "eentmzk",
+            "--base-url",
+            "https://api.deepseek.com/anthropic",
+            "--api-key",
+            "sk-cli-test-9f2a",
+        ],
+    )
+    .await
+    .unwrap();
+    assert!(out.contains("stored deepseek upstream"), "{out}");
+    assert!(out.contains("sk-...9f2a"), "{out}");
+
+    let out = run_any(
+        &store,
+        &[
+            "llm",
+            "add-model",
+            "eentmzk",
+            "--model-id",
+            "deepseek-chat",
+            "--display-name",
+            "DeepSeek Chat",
+            "--input-cny-per-1m",
+            "2",
+            "--cache-read-cny-per-1m",
+            "0.2",
+            "--output-cny-per-1m",
+            "8",
+            "--default",
+        ],
+    )
+    .await
+    .unwrap();
+    assert!(out.contains("default=true"), "{out}");
+
+    let out = run_any(
+        &store,
+        &[
+            "llm",
+            "set-policy",
+            "eentmzk",
+            "--member-daily-cny",
+            "50",
+            "--team-daily-cny",
+            "200",
+        ],
+    )
+    .await
+    .unwrap();
+    assert!(out.contains("policy for eentmzk"), "{out}");
+
+    let models = store.llm_list_models(team.id).await.unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].model_id, "deepseek-chat");
+    assert!(models[0].is_default);
+    assert_eq!(models[0].prices.input_per_1m_micro, 2_000_000);
+    assert_eq!(models[0].prices.cache_read_per_1m_micro, 200_000);
+    assert_eq!(models[0].prices.output_per_1m_micro, 8_000_000);
+
+    let policy = store.llm_get_policy(team.id).await.unwrap();
+    assert_eq!(policy.member_daily_cap_micro, 50_000_000);
+    assert_eq!(policy.member_monthly_cap_micro, None);
+    assert_eq!(policy.team_daily_cap_micro, 200_000_000);
+    assert_eq!(policy.team_monthly_cap_micro, None);
+    assert_eq!(policy.member_max_concurrent, 3);
+    assert_eq!(policy.member_rpm_limit, 20);
+    assert!(policy.require_device_pop);
+
+    let out = run_any(&store, &["llm", "stats", "eentmzk"]).await.unwrap();
+    assert!(out.contains("no LLM usage"), "{out}");
+
+    // An HTTPS URL is mandatory: a plain-http base URL would leak the key.
+    assert!(run_any(
+        &store,
+        &[
+            "llm",
+            "set-upstream",
+            "eentmzk",
+            "--base-url",
+            "http://api.deepseek.com/anthropic",
+            "--api-key",
+            "sk-cli-test",
+        ],
+    )
+    .await
+    .is_err());
+}
+
+#[tokio::test]
+async fn add_model_requires_a_configured_upstream() {
+    let store = MemoryStore::new();
+    let now = chrono::Utc::now();
+    store
+        .create_team("eentmzk", "EENT 麻醉科", 0, 0, now)
+        .await
+        .unwrap();
+    assert!(run_any(
+        &store,
+        &[
+            "llm",
+            "add-model",
+            "eentmzk",
+            "--model-id",
+            "deepseek-chat",
+            "--display-name",
+            "DeepSeek Chat",
+        ],
+    )
+    .await
+    .is_err());
 }

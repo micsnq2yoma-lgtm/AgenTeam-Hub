@@ -78,6 +78,8 @@ pub struct Services {
     pub speech: Option<Arc<crate::speech::owner::Owner>>,
     pub skills: Arc<SkillsService>,
     pub teams: Arc<TeamService>,
+    /// `None` when no master key is configured; the gateway is then disabled.
+    pub llm: Option<Arc<crate::llm::LlmGateway>>,
 }
 
 pub async fn build_services(cfg: &Config) -> anyhow::Result<Services> {
@@ -114,7 +116,31 @@ pub async fn build_services(cfg: &Config) -> anyhow::Result<Services> {
     } else {
         None
     };
+    let llm = match crate::llm::MasterKey::from_env(
+        &cfg.llm.master_key_env,
+        &cfg.llm.master_key_prev_env,
+    )? {
+        Some(master) => {
+            let gateway = crate::llm::LlmGateway::new(
+                store.clone(),
+                clock.clone(),
+                master,
+                cfg.llm.settings(),
+            )
+            .context("llm gateway")?;
+            tracing::info!("organization LLM gateway enabled");
+            Some(Arc::new(gateway))
+        }
+        None => {
+            tracing::warn!(
+                env = %cfg.llm.master_key_env,
+                "master key not set; organization LLM gateway disabled"
+            );
+            None
+        }
+    };
     Ok(Services {
+        llm,
         speech,
         auth: Arc::new(AuthService::new(
             store.clone(),

@@ -1,0 +1,562 @@
+//! The zero-retention streaming proxy for `POST /v1/orgs/{slug}/llm/anthropic/v1/messages`.
+//!
+//! Request body: hashed, shallowly inspected for `model`/`max_tokens`/`stream`
+//! and forwarded byte for byte. Response body: forwarded chunk for chunk, with a
+//! side tap that keeps only four integers for billing.
+//!
+//! Every exit path settles the ledger once:
+//! * completed stream or non-stream body -> `exact` with authoritative usage;
+//! * client disconnect, idle stall or member removal -> the upstream connection is
+//!   dropped immediately and the request is billed from emitted bytes
+//!   (`aborted_estimated`);
+//! * upstream error before any usable output -> `upstream_error`, no charge.
+
+use std::io;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::body::{Body, Bytes};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::response::Response;
+use futures_util::{stream, Stream, StreamExt};
+use serde::Deserialize;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::service::AuthContext;
+use crate::store::llm::{LlmPrices, LlmUsageRecord, LlmUsageTotals, SettlementKind};
+use crate::store::Store;
+
+use super::error::LlmError;
+use super::pop::{self, PopHeaders};
+use super::runtime::{AdmissionError, StreamPermit};
+use super::service::{shanghai_day, LlmGateway};
+use super::usage::{cost_micro, estimate_aborted, usage_from_body, SseUsageTap, TokenUsage};
+
+const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
+/// Status recorded when the client closed the connection mid-stream.
+const STATUS_CLIENT_CLOSED: u16 = 499;
+
+/// Fields the gateway needs from the request body. Everything else is opaque and
+/// is forwarded untouched.
+#[derive(Debug, Deserialize)]
+struct MessagesProbe {
+    model: Option<String>,
+    max_tokens: Option<i64>,
+    stream: Option<bool>,
+}
+
+/// Proxy one `/v1/messages` call.
+pub async fn forward(
+    gateway: &LlmGateway,
+    ctx: &AuthContext,
+    slug: &str,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Result<Response, LlmError> {
+    let store = gateway.store().clone();
+    let now = gateway.clock().now();
+
+    let org = store
+        .llm_member_org(ctx.user_id, slug)
+        .await
+        .map_err(LlmError::internal)?
+        .ok_or_else(LlmError::not_a_member)?;
+    let policy = store
+        .llm_get_policy(org.team_id)
+        .await
+        .map_err(LlmError::internal)?;
+
+    verify_pop(
+        gateway,
+        ctx,
+        slug,
+        headers,
+        &body,
+        now,
+        policy.require_device_pop,
+    )
+    .await?;
+
+    let probe: MessagesProbe = serde_json::from_slice(&body)
+        .map_err(|_| LlmError::invalid_request("Request body must be a JSON object"))?;
+    let Some(model_id) = probe.model.as_deref() else {
+        return Err(LlmError::model_not_allowed());
+    };
+    let model = store
+        .llm_get_model(org.team_id, model_id)
+        .await
+        .map_err(LlmError::internal)?
+        .ok_or_else(LlmError::model_not_allowed)?;
+    if model.protocol != "anthropic" {
+        return Err(LlmError::model_not_allowed());
+    }
+    if let Some(max_tokens) = probe.max_tokens {
+        if max_tokens <= 0 || max_tokens > i64::from(model.max_output_tokens) {
+            return Err(LlmError::invalid_request(format!(
+                "max_tokens must be between 1 and {}",
+                model.max_output_tokens
+            )));
+        }
+    }
+
+    let day = shanghai_day(now);
+    let quota = gateway
+        .quota_state(org.team_id, ctx.user_id, day, &policy)
+        .await
+        .map_err(LlmError::internal)?;
+    if let Some(scope) = quota.exhausted_scope {
+        return Err(LlmError::quota_exceeded(scope));
+    }
+
+    let permit = gateway
+        .runtime()
+        .admit(
+            org.team_id,
+            ctx.user_id,
+            policy.member_max_concurrent,
+            policy.member_rpm_limit,
+            Instant::now(),
+        )
+        .map_err(|err| match err {
+            AdmissionError::ConcurrencyExceeded => LlmError::concurrency_exceeded(),
+            AdmissionError::RateLimited {
+                retry_after_seconds,
+            } => LlmError::rate_limited(retry_after_seconds),
+        })?;
+
+    let upstream = store
+        .llm_get_upstream(org.team_id, &model.vendor, &model.protocol)
+        .await
+        .map_err(LlmError::internal)?
+        .filter(|u| u.enabled)
+        .ok_or_else(LlmError::upstream_unavailable)?;
+    let api_key = gateway
+        .master()
+        .decrypt(
+            upstream.team_id,
+            &upstream.vendor,
+            upstream.key_version,
+            &upstream.key_nonce,
+            &upstream.encrypted_api_key,
+        )
+        .map_err(|err| {
+            tracing::error!(team_id = %upstream.team_id, error = %err, "upstream key unavailable");
+            LlmError::upstream_unavailable()
+        })?;
+
+    let settlement = Settlement::new(
+        store.clone(),
+        SettleBase {
+            team_id: org.team_id,
+            user_id: ctx.user_id,
+            device_id: ctx.device_id,
+            model_id: model.model_id.clone(),
+            usage_day: day,
+            stream: probe.stream.unwrap_or(false),
+        },
+        model.prices,
+        body.len(),
+    );
+
+    let url = format!("{}/v1/messages", upstream.base_url.trim_end_matches('/'));
+    let mut request = gateway
+        .client()
+        .post(url)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(
+            "anthropic-version",
+            client_header(headers, "anthropic-version").unwrap_or(DEFAULT_ANTHROPIC_VERSION),
+        )
+        .bearer_auth(api_key.as_str())
+        .body(body);
+    if let Some(beta) = client_header(headers, "anthropic-beta") {
+        request = request.header("anthropic-beta", beta);
+    }
+
+    let response = match request.send().await {
+        Ok(response) => response,
+        Err(err) => {
+            tracing::warn!(error = %err, "llm upstream request failed");
+            settlement.fail(StatusCode::BAD_GATEWAY.as_u16());
+            return Err(LlmError::upstream_unavailable());
+        }
+    };
+    let status = response.status();
+    if !status.is_success() {
+        // Never log or forward the upstream body: it may echo prompt fragments.
+        tracing::warn!(
+            status = status.as_u16(),
+            "llm upstream rejected the request"
+        );
+        settlement.fail(status.as_u16());
+        return Err(if status == StatusCode::TOO_MANY_REQUESTS {
+            LlmError::upstream_rate_limited()
+        } else if status.is_client_error() {
+            LlmError::invalid_request("The model provider rejected the request")
+        } else {
+            LlmError::upstream_unavailable()
+        });
+    }
+
+    if is_event_stream(&response) {
+        Ok(stream_response(
+            gateway,
+            response,
+            settlement,
+            permit,
+            status.as_u16(),
+        ))
+    } else {
+        let bytes = match response.bytes().await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                tracing::warn!(error = %err, "llm upstream body read failed");
+                settlement.fail(StatusCode::BAD_GATEWAY.as_u16());
+                return Err(LlmError::upstream_unavailable());
+            }
+        };
+        settlement.set_usage(usage_from_body(&bytes).unwrap_or_default(), true);
+        settlement.complete(status.as_u16());
+        let mut out = Response::new(Body::from(bytes));
+        out.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        out.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        drop(permit);
+        Ok(out)
+    }
+}
+
+fn is_event_stream(response: &reqwest::Response) -> bool {
+    response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream"))
+}
+
+fn client_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+// ------------------------------------------------------------------------ PoP
+
+#[allow(clippy::too_many_arguments)]
+async fn verify_pop(
+    gateway: &LlmGateway,
+    ctx: &AuthContext,
+    slug: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    now: chrono::DateTime<chrono::Utc>,
+    require_pop: bool,
+) -> Result<(), LlmError> {
+    let pubkey = gateway
+        .store()
+        .llm_device_pubkey(ctx.user_id, ctx.device_id)
+        .await
+        .map_err(LlmError::internal)?;
+    let timestamp = client_header(headers, "x-hub-timestamp");
+    let nonce = client_header(headers, "x-hub-nonce");
+    let digest = client_header(headers, "x-hub-body-sha256");
+    let signature = client_header(headers, "x-hub-device-sig");
+    let Some(pubkey) = pubkey else {
+        // No key registered for this device. Only a team that explicitly turned
+        // `require_device_pop` off may proceed unsigned.
+        return if require_pop {
+            Err(LlmError::device_pop_invalid())
+        } else {
+            Ok(())
+        };
+    };
+    let (Some(timestamp), Some(nonce), Some(digest), Some(signature)) =
+        (timestamp, nonce, digest, signature)
+    else {
+        return Err(LlmError::device_pop_invalid());
+    };
+    let headers = PopHeaders {
+        timestamp,
+        nonce,
+        body_sha256: digest,
+        signature,
+    };
+    pop::check_envelope(&headers, body, now.timestamp())
+        .map_err(|_| LlmError::device_pop_invalid())?;
+    let path = format!("/v1/orgs/{slug}/llm/anthropic/v1/messages");
+    let canonical = pop::canonical_string(
+        "POST",
+        &path,
+        headers.timestamp,
+        headers.nonce,
+        headers.body_sha256,
+    );
+    pop::verify_signature(&pubkey, &canonical, headers.signature)
+        .map_err(|_| LlmError::device_pop_invalid())?;
+    let replay_key = format!("{}:{}", ctx.device_id, headers.nonce);
+    if !gateway.runtime().remember_nonce(replay_key, Instant::now()) {
+        return Err(LlmError::device_pop_invalid());
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------ settlement
+
+/// Immutable fields of the ledger row, filled before the upstream call.
+struct SettleBase {
+    team_id: Uuid,
+    user_id: Uuid,
+    device_id: Uuid,
+    model_id: String,
+    usage_day: chrono::NaiveDate,
+    stream: bool,
+}
+
+struct SettlementState {
+    usage: TokenUsage,
+    exact: bool,
+    failed: bool,
+    status: u16,
+    tap: SseUsageTap,
+    settled: bool,
+}
+
+/// Settles one request exactly once. The ledger write is spawned from `Drop` so
+/// a client disconnect — which drops the response body mid-flight — is still
+/// billed without blocking the reactor.
+pub struct Settlement {
+    state: Arc<Mutex<SettlementState>>,
+    store: Arc<dyn Store>,
+    handle: tokio::runtime::Handle,
+    base: SettleBase,
+    prices: LlmPrices,
+    request_body_bytes: usize,
+    started: Instant,
+}
+
+impl Settlement {
+    fn new(
+        store: Arc<dyn Store>,
+        base: SettleBase,
+        prices: LlmPrices,
+        request_body_bytes: usize,
+    ) -> Self {
+        Settlement {
+            state: Arc::new(Mutex::new(SettlementState {
+                usage: TokenUsage::default(),
+                exact: false,
+                failed: false,
+                status: StatusCode::OK.as_u16(),
+                tap: SseUsageTap::new(),
+                settled: false,
+            })),
+            store,
+            handle: tokio::runtime::Handle::current(),
+            base,
+            prices,
+            request_body_bytes,
+            started: Instant::now(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, SettlementState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn feed(&self, chunk: &[u8]) {
+        self.lock().tap.feed(chunk);
+    }
+
+    fn set_usage(&self, usage: TokenUsage, exact: bool) {
+        let mut state = self.lock();
+        state.usage = usage;
+        state.exact = exact;
+    }
+
+    fn complete(&self, status: u16) {
+        let mut state = self.lock();
+        if !state.exact {
+            state.usage = state.tap.usage();
+            state.exact = state.tap.saw_usage();
+        }
+        state.status = status;
+    }
+
+    fn fail(&self, status: u16) {
+        let mut state = self.lock();
+        state.failed = true;
+        state.status = status;
+    }
+
+    fn settle(&self) {
+        let record = {
+            let mut state = self.lock();
+            if state.settled {
+                return;
+            }
+            state.settled = true;
+            let kind = if state.failed {
+                SettlementKind::UpstreamError
+            } else if state.exact {
+                SettlementKind::Exact
+            } else {
+                SettlementKind::AbortedEstimated
+            };
+            let tokens = match kind {
+                SettlementKind::UpstreamError => TokenUsage::default(),
+                SettlementKind::Exact => state.usage,
+                SettlementKind::AbortedEstimated => estimate_aborted(
+                    self.request_body_bytes,
+                    state.tap.emitted_delta_bytes(),
+                    state.usage,
+                ),
+            };
+            let cost = cost_micro(&tokens, &self.prices);
+            let latency_ms = self.started.elapsed().as_millis().min(i64::MAX as u128) as i64;
+            // A body dropped without reaching `complete`/`fail` means the client
+            // went away mid-stream; record that rather than a misleading 200.
+            let status = if state.failed || state.exact {
+                state.status
+            } else {
+                STATUS_CLIENT_CLOSED
+            };
+            LlmUsageRecord {
+                team_id: self.base.team_id,
+                user_id: self.base.user_id,
+                device_id: self.base.device_id,
+                model_id: self.base.model_id.clone(),
+                usage_day: self.base.usage_day,
+                settlement: kind,
+                status_code: i16::try_from(status).unwrap_or(i16::MAX),
+                totals: LlmUsageTotals {
+                    request_count: 1,
+                    input_tokens: tokens.input_tokens,
+                    cache_read_tokens: tokens.cache_read_tokens,
+                    cache_write_tokens: tokens.cache_write_tokens,
+                    output_tokens: tokens.output_tokens,
+                    cost_micro_cny: cost,
+                },
+                latency_ms: i32::try_from(latency_ms).unwrap_or(i32::MAX),
+                stream: self.base.stream,
+            }
+        };
+        let store = self.store.clone();
+        self.handle.spawn(async move {
+            if let Err(err) = store.llm_record_usage(&record).await {
+                tracing::warn!(error = %err, "llm usage settlement failed");
+            }
+        });
+    }
+}
+
+impl Drop for Settlement {
+    fn drop(&mut self) {
+        self.settle();
+    }
+}
+
+// ---------------------------------------------------------------------- stream
+
+struct SseStreamState {
+    inner: Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>,
+    token: CancellationToken,
+    settlement: Settlement,
+    idle: Duration,
+    permit: StreamPermit,
+    status: u16,
+}
+
+fn stream_response(
+    gateway: &LlmGateway,
+    response: reqwest::Response,
+    settlement: Settlement,
+    permit: StreamPermit,
+    status: u16,
+) -> Response {
+    let state = SseStreamState {
+        inner: Box::pin(response.bytes_stream()),
+        token: permit.token(),
+        settlement,
+        idle: gateway.settings().stream_idle_timeout,
+        permit,
+        status,
+    };
+    let body = Body::from_stream(chunk_stream(state));
+    let mut out = Response::new(body);
+    let headers = out.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    out
+}
+
+enum Step {
+    Chunk(Bytes),
+    Done,
+    Idle,
+    Cancelled,
+    Broken,
+}
+
+fn chunk_stream(state: SseStreamState) -> impl Stream<Item = Result<Bytes, io::Error>> + Send {
+    stream::unfold(state, |state| async move {
+        let SseStreamState {
+            mut inner,
+            token,
+            settlement,
+            idle,
+            permit,
+            status,
+        } = state;
+        let step = tokio::select! {
+            _ = token.cancelled() => Step::Cancelled,
+            result = tokio::time::timeout(idle, inner.next()) => match result {
+                Err(_) => Step::Idle,
+                Ok(None) => Step::Done,
+                Ok(Some(Ok(chunk))) => Step::Chunk(chunk),
+                Ok(Some(Err(_))) => Step::Broken,
+            },
+        };
+        match step {
+            Step::Chunk(chunk) => {
+                settlement.feed(&chunk);
+                Some((
+                    Ok(chunk),
+                    SseStreamState {
+                        inner,
+                        token,
+                        settlement,
+                        idle,
+                        permit,
+                        status,
+                    },
+                ))
+            }
+            Step::Done => {
+                settlement.complete(status);
+                None
+            }
+            Step::Idle => {
+                settlement.fail(StatusCode::GATEWAY_TIMEOUT.as_u16());
+                None
+            }
+            Step::Cancelled => {
+                settlement.fail(STATUS_CLIENT_CLOSED);
+                None
+            }
+            Step::Broken => {
+                settlement.fail(StatusCode::BAD_GATEWAY.as_u16());
+                None
+            }
+        }
+    })
+}

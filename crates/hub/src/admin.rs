@@ -51,6 +51,11 @@ pub enum Command {
         #[command(subcommand)]
         action: TeamAction,
     },
+    /// Manage organization-level LLM gateway upstreams, models and quotas.
+    Llm {
+        #[command(subcommand)]
+        action: LlmAction,
+    },
     /// Apply database migrations and exit.
     Migrate,
 }
@@ -180,6 +185,331 @@ pub enum TeamAction {
         team_slug: String,
         identifier: String,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LlmAction {
+    /// Seal an upstream API key with AES-256-GCM and store it for a team.
+    SetUpstream {
+        team_slug: String,
+        #[arg(long, default_value = "deepseek")]
+        vendor: String,
+        #[arg(long, default_value = "anthropic")]
+        protocol: String,
+        /// Upstream base URL, e.g. https://api.deepseek.com/anthropic
+        #[arg(long)]
+        base_url: String,
+        /// Environment variable holding the raw upstream key (preferred).
+        #[arg(long, default_value = "HUB_LLM_UPSTREAM_KEY")]
+        api_key_env: String,
+        /// Raw upstream key. Prefer --api-key-env: argv is visible in `ps`.
+        #[arg(long)]
+        api_key: Option<String>,
+    },
+    /// Add or update a whitelisted model and its CNY-per-million-token prices.
+    AddModel {
+        team_slug: String,
+        #[arg(long)]
+        model_id: String,
+        #[arg(long)]
+        display_name: String,
+        #[arg(long, default_value = "deepseek")]
+        vendor: String,
+        #[arg(long, default_value = "anthropic")]
+        protocol: String,
+        #[arg(long, default_value_t = 131072)]
+        context_window: i32,
+        #[arg(long, default_value_t = 8192)]
+        max_output_tokens: i32,
+        #[arg(long, default_value_t = 0.0)]
+        input_cny_per_1m: f64,
+        #[arg(long, default_value_t = 0.0)]
+        cache_read_cny_per_1m: f64,
+        #[arg(long, default_value_t = 0.0)]
+        cache_write_cny_per_1m: f64,
+        #[arg(long, default_value_t = 0.0)]
+        output_cny_per_1m: f64,
+        #[arg(long)]
+        supports_vision: bool,
+        #[arg(long)]
+        supports_thinking: bool,
+        /// Make this the organization's default model.
+        #[arg(long = "default")]
+        is_default: bool,
+        #[arg(long, default_value_t = 0)]
+        sort_order: i16,
+        /// Keep the row but stop offering the model.
+        #[arg(long)]
+        disabled: bool,
+    },
+    /// Set daily/monthly micro-CNY ceilings and concurrency/RPM limits.
+    SetPolicy {
+        team_slug: String,
+        /// Per-member daily ceiling in CNY (default ¥50).
+        #[arg(long, default_value_t = 50.0)]
+        member_daily_cny: f64,
+        /// Per-member monthly ceiling in CNY (omit for no monthly ceiling).
+        #[arg(long)]
+        member_monthly_cny: Option<f64>,
+        /// Whole-team daily ceiling in CNY (default ¥200).
+        #[arg(long, default_value_t = 200.0)]
+        team_daily_cny: f64,
+        /// Whole-team monthly ceiling in CNY (omit for no monthly ceiling).
+        #[arg(long)]
+        team_monthly_cny: Option<f64>,
+        #[arg(long, default_value_t = 3)]
+        member_max_concurrent: i16,
+        #[arg(long, default_value_t = 20)]
+        member_rpm_limit: i16,
+        /// Accept requests from devices that never registered an Ed25519 key.
+        #[arg(long)]
+        allow_missing_device_pop: bool,
+    },
+    /// Per-member, per-model usage for one UTC+8 business day.
+    Stats {
+        team_slug: String,
+        /// `YYYY-MM-DD` (defaults to today in Asia/Shanghai).
+        #[arg(long)]
+        day: Option<String>,
+    },
+}
+
+/// Convert CNY per million tokens into integer micro-CNY.
+fn cny_to_micro(cny: f64, field: &str) -> anyhow::Result<i64> {
+    anyhow::ensure!(
+        cny.is_finite() && (0.0..=1_000_000.0).contains(&cny),
+        "{field} must be a non-negative CNY amount"
+    );
+    Ok((cny * 1_000_000.0).round() as i64)
+}
+
+pub async fn run_llm(
+    action: &LlmAction,
+    store: &dyn Store,
+    master: Option<&crate::llm::MasterKey>,
+    now: DateTime<Utc>,
+    out: &mut dyn Write,
+) -> anyhow::Result<()> {
+    use crate::store::llm::{LlmPolicy, LlmPrices, NewLlmModel, NewLlmUpstream};
+
+    match action {
+        LlmAction::SetUpstream {
+            team_slug,
+            vendor,
+            protocol,
+            base_url,
+            api_key_env,
+            api_key,
+        } => {
+            let master = master.context(
+                "HUB_LLM_MASTER_KEY is not set; refusing to store an unencrypted upstream key",
+            )?;
+            let team = store
+                .get_team_by_slug(team_slug)
+                .await?
+                .with_context(|| format!("unknown team `{team_slug}`"))?;
+            let raw = match api_key {
+                Some(key) => key.clone(),
+                None => std::env::var(api_key_env)
+                    .with_context(|| format!("environment variable {api_key_env} is not set"))?,
+            };
+            anyhow::ensure!(!raw.trim().is_empty(), "upstream key is empty");
+            anyhow::ensure!(
+                base_url.starts_with("https://"),
+                "--base-url must be an https:// URL"
+            );
+            let sealed = master.encrypt(team.id, vendor, raw.trim())?;
+            let hint = crate::llm::vault::key_hint(raw.trim());
+            store
+                .llm_put_upstream(&NewLlmUpstream {
+                    team_id: team.id,
+                    vendor,
+                    protocol,
+                    base_url,
+                    key_version: sealed.key_version,
+                    key_nonce: &sealed.nonce,
+                    encrypted_api_key: &sealed.ciphertext,
+                    key_hint: &hint,
+                })
+                .await?;
+            writeln!(
+                out,
+                "stored {} upstream for {} ({}) — key {}",
+                vendor, team.slug, base_url, hint
+            )?;
+        }
+        LlmAction::AddModel {
+            team_slug,
+            model_id,
+            display_name,
+            vendor,
+            protocol,
+            context_window,
+            max_output_tokens,
+            input_cny_per_1m,
+            cache_read_cny_per_1m,
+            cache_write_cny_per_1m,
+            output_cny_per_1m,
+            supports_vision,
+            supports_thinking,
+            is_default,
+            sort_order,
+            disabled,
+        } => {
+            anyhow::ensure!(
+                !model_id.trim().is_empty() && !display_name.trim().is_empty(),
+                "--model-id and --display-name must not be empty"
+            );
+            anyhow::ensure!(
+                *context_window > 0 && *max_output_tokens > 0,
+                "context window and max output tokens must be positive"
+            );
+            let team = store
+                .get_team_by_slug(team_slug)
+                .await?
+                .with_context(|| format!("unknown team `{team_slug}`"))?;
+            let upstream = store
+                .llm_get_upstream(team.id, vendor, protocol)
+                .await?
+                .with_context(|| {
+                    format!("configure the {vendor}/{protocol} upstream first (llm set-upstream)")
+                })?;
+            store
+                .llm_put_model(&NewLlmModel {
+                    team_id: team.id,
+                    model_id: model_id.trim(),
+                    upstream_id: upstream.id,
+                    display_name: display_name.trim(),
+                    vendor,
+                    context_window: *context_window,
+                    max_output_tokens: *max_output_tokens,
+                    supports_vision: *supports_vision,
+                    supports_thinking: *supports_thinking,
+                    is_default: *is_default,
+                    sort_order: *sort_order,
+                    prices: LlmPrices {
+                        input_per_1m_micro: cny_to_micro(*input_cny_per_1m, "input price")?,
+                        cache_read_per_1m_micro: cny_to_micro(
+                            *cache_read_cny_per_1m,
+                            "cache read price",
+                        )?,
+                        cache_write_per_1m_micro: cny_to_micro(
+                            *cache_write_cny_per_1m,
+                            "cache write price",
+                        )?,
+                        output_per_1m_micro: cny_to_micro(*output_cny_per_1m, "output price")?,
+                    },
+                    enabled: !disabled,
+                })
+                .await?;
+            writeln!(
+                out,
+                "model {} for {} — display {}, default={}, enabled={}",
+                model_id.trim(),
+                team.slug,
+                display_name.trim(),
+                is_default,
+                !disabled
+            )?;
+        }
+        LlmAction::SetPolicy {
+            team_slug,
+            member_daily_cny,
+            member_monthly_cny,
+            team_daily_cny,
+            team_monthly_cny,
+            member_max_concurrent,
+            member_rpm_limit,
+            allow_missing_device_pop,
+        } => {
+            let team = store
+                .get_team_by_slug(team_slug)
+                .await?
+                .with_context(|| format!("unknown team `{team_slug}`"))?;
+            let policy = LlmPolicy {
+                member_daily_cap_micro: cny_to_micro(*member_daily_cny, "member daily cap")?,
+                member_monthly_cap_micro: member_monthly_cny
+                    .map(|v| cny_to_micro(v, "member monthly cap"))
+                    .transpose()?,
+                team_daily_cap_micro: cny_to_micro(*team_daily_cny, "team daily cap")?,
+                team_monthly_cap_micro: team_monthly_cny
+                    .map(|v| cny_to_micro(v, "team monthly cap"))
+                    .transpose()?,
+                member_max_concurrent: *member_max_concurrent,
+                member_rpm_limit: *member_rpm_limit,
+                require_device_pop: !allow_missing_device_pop,
+            };
+            store.llm_put_policy(team.id, &policy, now).await?;
+            writeln!(
+                out,
+                "policy for {}: member {}/day ({}), team {}/day ({}) — concurrency {}, rpm {}, pop {}",
+                team.slug,
+                crate::llm::service::format_micro_cny(policy.member_daily_cap_micro),
+                policy
+                    .member_monthly_cap_micro
+                    .map(|v| format!("{}/month", crate::llm::service::format_micro_cny(v)))
+                    .unwrap_or_else(|| "no monthly cap".into()),
+                crate::llm::service::format_micro_cny(policy.team_daily_cap_micro),
+                policy
+                    .team_monthly_cap_micro
+                    .map(|v| format!("{}/month", crate::llm::service::format_micro_cny(v)))
+                    .unwrap_or_else(|| "no monthly cap".into()),
+                policy.member_max_concurrent,
+                policy.member_rpm_limit,
+                policy.require_device_pop
+            )?;
+        }
+        LlmAction::Stats { team_slug, day } => {
+            use crate::store::llm::LlmUsageTotals;
+            let team = store
+                .get_team_by_slug(team_slug)
+                .await?
+                .with_context(|| format!("unknown team `{team_slug}`"))?;
+            let day = match day {
+                Some(raw) => chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+                    .context("--day must be YYYY-MM-DD")?,
+                None => crate::llm::shanghai_day(now),
+            };
+            let rows = store.llm_usage_breakdown(team.id, day).await?;
+            if rows.is_empty() {
+                writeln!(out, "no LLM usage for {} on {day}", team.slug)?;
+                return Ok(());
+            }
+            let mut total = LlmUsageTotals::default();
+            for row in &rows {
+                total.request_count += row.totals.request_count;
+                total.input_tokens += row.totals.input_tokens;
+                total.cache_read_tokens += row.totals.cache_read_tokens;
+                total.cache_write_tokens += row.totals.cache_write_tokens;
+                total.output_tokens += row.totals.output_tokens;
+                total.cost_micro_cny += row.totals.cost_micro_cny;
+                writeln!(
+                    out,
+                    "{}  {:<24} req={:<6} in={:<10} cache_r={:<10} cache_w={:<8} out={:<10} ¥{}",
+                    row.user_id,
+                    row.model_id,
+                    row.totals.request_count,
+                    row.totals.input_tokens,
+                    row.totals.cache_read_tokens,
+                    row.totals.cache_write_tokens,
+                    row.totals.output_tokens,
+                    crate::llm::service::format_micro_cny(row.totals.cost_micro_cny)
+                )?;
+            }
+            writeln!(
+                out,
+                "{} {day}: {} requests, {} input / {} cache-read / {} cache-write / {} output tokens, total ¥{}",
+                team.slug,
+                total.request_count,
+                total.input_tokens,
+                total.cache_read_tokens,
+                total.cache_write_tokens,
+                total.output_tokens,
+                crate::llm::service::format_micro_cny(total.cost_micro_cny)
+            )?;
+        }
+    }
+    Ok(())
 }
 
 pub async fn run_invite(

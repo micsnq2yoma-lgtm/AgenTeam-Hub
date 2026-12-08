@@ -502,6 +502,240 @@ async fn skills_conformance(store: Arc<dyn HubStore>) {
     assert_eq!(store.list_versions("gamma").await.unwrap().len(), 1);
 }
 
+/// Organization LLM gateway tables: sealed upstreams, model allowlist, policy
+/// defaults and the numeric ledger. Runs against both backends so the SQL in
+/// `0009_org_llm_gateway.sql` is exercised for real.
+async fn llm_gateway_conformance(store: Arc<dyn Store>) {
+    use hub::store::llm::{
+        LlmPolicy, LlmPrices, LlmUsageRecord, LlmUsageTotals, NewLlmModel, NewLlmUpstream,
+        SettlementKind,
+    };
+    use hub::teams::TeamRole;
+
+    let now = t0();
+    let day = now.date_naive();
+    let email = Identifier::email(&format!("llm-{}@example.com", Uuid::new_v4().simple())).unwrap();
+    store.add_invite(&email, None, now).await.unwrap();
+    let LoginOutcome::Created(user) = store.login_identity(&email, now).await.unwrap() else {
+        panic!("expected account creation");
+    };
+    let slug = format!("llm-{}", &Uuid::new_v4().simple().to_string()[..10]);
+    let team = store
+        .create_team(&slug, "LLM Org", 0, 0, now)
+        .await
+        .unwrap()
+        .expect("team created");
+    store
+        .add_team_member(team.id, user.id, TeamRole::Member, now)
+        .await
+        .unwrap();
+
+    // Defaults apply before a policy row exists.
+    assert_eq!(
+        store.llm_get_policy(team.id).await.unwrap(),
+        LlmPolicy::default()
+    );
+
+    let ciphertext = vec![7u8; 40];
+    let nonce = [1u8; 12];
+    let upstream_id = store
+        .llm_put_upstream(&NewLlmUpstream {
+            team_id: team.id,
+            vendor: "deepseek",
+            protocol: "anthropic",
+            base_url: "https://api.deepseek.com/anthropic",
+            key_version: 1_234,
+            key_nonce: &nonce,
+            encrypted_api_key: &ciphertext,
+            key_hint: "sk-...abcd",
+        })
+        .await
+        .unwrap();
+    let upstream = store
+        .llm_get_upstream(team.id, "deepseek", "anthropic")
+        .await
+        .unwrap()
+        .expect("upstream stored");
+    assert_eq!(upstream.id, upstream_id);
+    assert_eq!(upstream.key_hint, "sk-...abcd");
+    assert_eq!(upstream.encrypted_api_key, ciphertext);
+    assert_eq!(store.llm_list_upstreams(team.id).await.unwrap().len(), 1);
+
+    store
+        .llm_put_model(&NewLlmModel {
+            team_id: team.id,
+            model_id: "deepseek-chat",
+            upstream_id,
+            display_name: "DeepSeek Chat",
+            vendor: "deepseek",
+            context_window: 131_072,
+            max_output_tokens: 8_192,
+            supports_vision: false,
+            supports_thinking: false,
+            is_default: true,
+            sort_order: 0,
+            prices: LlmPrices {
+                input_per_1m_micro: 2_000_000,
+                cache_read_per_1m_micro: 200_000,
+                cache_write_per_1m_micro: 2_000_000,
+                output_per_1m_micro: 8_000_000,
+            },
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    let model = store
+        .llm_get_model(team.id, "deepseek-chat")
+        .await
+        .unwrap()
+        .expect("model stored");
+    assert_eq!(model.base_url, "https://api.deepseek.com/anthropic");
+    assert_eq!(model.prices.output_per_1m_micro, 8_000_000);
+    assert!(model.is_default);
+    assert!(store
+        .llm_get_model(team.id, "gpt-4o")
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(store.llm_list_models(team.id).await.unwrap().len(), 1);
+
+    // A second default model demotes the first (single-default invariant).
+    store
+        .llm_put_model(&NewLlmModel {
+            team_id: team.id,
+            model_id: "deepseek-reasoner",
+            upstream_id,
+            display_name: "DeepSeek Reasoner",
+            vendor: "deepseek",
+            context_window: 131_072,
+            max_output_tokens: 32_768,
+            supports_vision: false,
+            supports_thinking: true,
+            is_default: true,
+            sort_order: 1,
+            prices: LlmPrices {
+                input_per_1m_micro: 4_000_000,
+                cache_read_per_1m_micro: 400_000,
+                cache_write_per_1m_micro: 4_000_000,
+                output_per_1m_micro: 16_000_000,
+            },
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    let models = store.llm_list_models(team.id).await.unwrap();
+    assert_eq!(models.len(), 2);
+    assert_eq!(models.iter().filter(|m| m.is_default).count(), 1);
+    assert!(
+        models
+            .iter()
+            .find(|m| m.model_id == "deepseek-reasoner")
+            .expect("reasoner listed")
+            .is_default
+    );
+    assert!(
+        !store
+            .llm_get_model(team.id, "deepseek-chat")
+            .await
+            .unwrap()
+            .expect("chat still enabled")
+            .is_default
+    );
+
+    let catalog = store.llm_user_catalog(user.id).await.unwrap();
+    assert_eq!(catalog.len(), 1);
+    assert_eq!(catalog[0].org.slug, slug);
+    assert_eq!(catalog[0].models.len(), 2);
+    assert!(store
+        .llm_member_org(user.id, &slug)
+        .await
+        .unwrap()
+        .is_some());
+    assert!(store
+        .llm_member_org(user.id, "no-such-team")
+        .await
+        .unwrap()
+        .is_none());
+
+    let policy = LlmPolicy {
+        member_daily_cap_micro: 50_000_000,
+        member_monthly_cap_micro: None,
+        team_daily_cap_micro: 200_000_000,
+        team_monthly_cap_micro: Some(3_000_000_000),
+        member_max_concurrent: 3,
+        member_rpm_limit: 20,
+        require_device_pop: true,
+    };
+    store.llm_put_policy(team.id, &policy, now).await.unwrap();
+    assert_eq!(store.llm_get_policy(team.id).await.unwrap(), policy);
+
+    assert_eq!(
+        store
+            .llm_usage_totals(team.id, None, day, day)
+            .await
+            .unwrap(),
+        LlmUsageTotals::default()
+    );
+    for (output_tokens, cost) in [(7i64, 420i64), (3, 80)] {
+        store
+            .llm_record_usage(&LlmUsageRecord {
+                team_id: team.id,
+                user_id: user.id,
+                device_id: Uuid::new_v4(),
+                model_id: "deepseek-chat".to_string(),
+                usage_day: day,
+                settlement: SettlementKind::Exact,
+                status_code: 200,
+                totals: LlmUsageTotals {
+                    request_count: 1,
+                    input_tokens: 100,
+                    cache_read_tokens: 20,
+                    cache_write_tokens: 5,
+                    output_tokens,
+                    cost_micro_cny: cost,
+                },
+                latency_ms: 10,
+                stream: true,
+            })
+            .await
+            .unwrap();
+    }
+    let member = store
+        .llm_usage_totals(team.id, Some(user.id), day, day)
+        .await
+        .unwrap();
+    assert_eq!(member.request_count, 2);
+    assert_eq!(member.input_tokens, 200);
+    assert_eq!(member.cache_read_tokens, 40);
+    assert_eq!(member.cache_write_tokens, 10);
+    assert_eq!(member.output_tokens, 10);
+    assert_eq!(member.cost_micro_cny, 500);
+    assert_eq!(
+        store
+            .llm_usage_totals(team.id, None, day, day)
+            .await
+            .unwrap(),
+        member
+    );
+    let next = day.succ_opt().unwrap();
+    assert_eq!(
+        store
+            .llm_usage_totals(team.id, Some(user.id), next, next)
+            .await
+            .unwrap(),
+        LlmUsageTotals::default()
+    );
+    let breakdown = store.llm_usage_breakdown(team.id, day).await.unwrap();
+    assert_eq!(breakdown.len(), 1);
+    assert_eq!(breakdown[0].user_id, user.id);
+    assert_eq!(breakdown[0].totals.cost_micro_cny, 500);
+    assert!(store
+        .llm_usage_breakdown(team.id, next)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
 /// A short end-to-end HTTP flow on top of the given store.
 async fn http_flow(store: Arc<dyn HubStore>) {
     let h = common::Harness::with(store, AuthPolicy::default());
@@ -583,6 +817,7 @@ async fn memory_store_conforms() {
     conformance(Arc::new(MemoryStore::new())).await;
     skills_conformance(Arc::new(MemoryStore::new())).await;
     open_auth_teams_and_tombstones_conformance(Arc::new(MemoryStore::new())).await;
+    llm_gateway_conformance(Arc::new(MemoryStore::new())).await;
     http_flow(Arc::new(MemoryStore::new())).await;
 }
 
@@ -614,6 +849,7 @@ async fn postgres_store_conforms() {
                 blob_conformance(store.clone()).await;
                 conformance(store.clone()).await;
                 skills_conformance(store.clone()).await;
+                llm_gateway_conformance(store.clone()).await;
                 open_auth_teams_and_tombstones_conformance(store).await;
             } else {
                 // Second migrate is a no-op; HTTP flow on top of real SQL.

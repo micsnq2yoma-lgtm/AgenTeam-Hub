@@ -3,7 +3,8 @@
 //! * No CORS layer: Hub's clients are desktop apps calling from Rust, and without
 //!   CORS headers browsers refuse cross-origin reads of every response.
 //! * Bodies are limited to 16 KiB (256 KiB for avatar uploads, 16 MiB for CI Skill
-//!   publishing); oversize requests get `payload_too_large`.
+//!   publishing and for organization LLM prompts); oversize requests get
+//!   `payload_too_large`.
 //! * Request tracing logs a standard method, registered route template, status and
 //!   latency — never raw URIs, dynamic path values, headers or bodies.
 
@@ -46,6 +47,8 @@ pub struct AppState {
     pub svc: Arc<AuthService>,
     pub skills: Arc<SkillsService>,
     pub teams: Arc<TeamService>,
+    /// Organization LLM gateway; `None` when no `HUB_LLM_MASTER_KEY` is set.
+    pub llm: Option<Arc<crate::llm::LlmGateway>>,
     pub speech: Option<Arc<crate::speech::owner::Owner>>,
     pub speech_limits: Limits,
     pub speech_global_limits: Option<Limits>,
@@ -62,6 +65,12 @@ pub fn router(state: AppState) -> Router {
         .map_or(Duration::from_secs(30), |owner| {
             owner.media.upload_timeout()
         });
+    // LLM requests are multi-megabyte prompts with long, incremental replies, so
+    // this route opts out of both the global body limit and the 30s timeout below.
+    let llm_body_limit = state
+        .llm
+        .as_ref()
+        .map_or(MAX_BODY_BYTES, |gateway| gateway.settings().max_body_bytes);
     Router::new()
         .route("/v1/auth/challenge", post(issue_challenge))
         .route("/v1/auth/sms/send", post(sms_send))
@@ -71,6 +80,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/auth/refresh", post(refresh))
         .route("/v1/auth/logout", post(logout))
         .route("/v1/me", get(me).patch(update_profile).delete(delete_me))
+        .route("/v1/me/llm-catalog", get(crate::llm::catalog))
         .route("/v1/me/delete-code", post(send_delete_code))
         .route("/v1/me/teams/{team_id}", delete(leave_team))
         .route("/v1/teams/join", post(join_team))
@@ -151,6 +161,13 @@ pub fn router(state: AppState) -> Router {
                 StatusCode::REQUEST_TIMEOUT,
                 upload_timeout,
             )),
+        )
+        // Mounted after the global layers on purpose: long streaming generations
+        // must not be cut off at 16 KiB or 30 seconds. Upstream timeouts
+        // (connect 10s / idle 90s / total 600s) are enforced by the gateway.
+        .route(
+            "/v1/orgs/{slug}/llm/anthropic/v1/messages",
+            post(crate::llm::messages).layer(DefaultBodyLimit::max(llm_body_limit)),
         )
         .layer(
             TraceLayer::new_for_http()

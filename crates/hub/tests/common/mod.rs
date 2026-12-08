@@ -62,6 +62,25 @@ impl Harness {
         Self::with(Arc::new(MemoryStore::new()), policy)
     }
 
+    /// Harness with an organization LLM gateway mounted and default speech limits.
+    pub fn with_llm(hub_store: Arc<dyn HubStore>, llm: Arc<hub::llm::LlmGateway>) -> Self {
+        Self::with_speech_limits_and_llm(
+            hub_store,
+            AuthPolicy::default(),
+            TrustedKeys::default(),
+            None,
+            hub::config::SpeechConfig {
+                daily_minutes: 60,
+                monthly_minutes: 300,
+                ..Default::default()
+            }
+            .limits(),
+            hub::config::SpeechConfig::default().global_limits(),
+            Some(hub::config::SpeechConfig::default().per_user_max_active_jobs),
+            Some(llm),
+        )
+    }
+
     pub fn with(store: Arc<dyn HubStore>, policy: AuthPolicy) -> Self {
         Self::with_keys(store, policy, TrustedKeys::default())
     }
@@ -101,6 +120,30 @@ impl Harness {
         speech_global_limits: Option<Limits>,
         speech_max_active_jobs: Option<u32>,
     ) -> Self {
+        Self::with_speech_limits_and_llm(
+            hub_store,
+            policy,
+            keys,
+            speech,
+            speech_limits,
+            speech_global_limits,
+            speech_max_active_jobs,
+            None,
+        )
+    }
+
+    /// Same harness with an organization LLM gateway mounted.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_speech_limits_and_llm(
+        hub_store: Arc<dyn HubStore>,
+        policy: AuthPolicy,
+        keys: TrustedKeys,
+        speech: Option<Arc<hub::speech::owner::Owner>>,
+        speech_limits: Limits,
+        speech_global_limits: Option<Limits>,
+        speech_max_active_jobs: Option<u32>,
+        llm: Option<Arc<hub::llm::LlmGateway>>,
+    ) -> Self {
         let store: Arc<dyn Store> = hub_store.clone();
         let sms = Arc::new(FakeSms::new());
         let mail = Arc::new(FakeMail::new());
@@ -123,6 +166,7 @@ impl Harness {
             speech_max_active_jobs,
             skills: Arc::new(skills),
             teams: Arc::new(teams),
+            llm,
             trust_proxy_headers: false,
         });
         Harness {

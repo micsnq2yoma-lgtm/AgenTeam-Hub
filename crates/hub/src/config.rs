@@ -30,6 +30,7 @@ pub struct Config {
     pub mail: MailConfig,
     pub skills: SkillsConfig,
     pub speech: SpeechConfig,
+    pub llm: LlmConfig,
 }
 
 impl Default for Config {
@@ -45,6 +46,46 @@ impl Default for Config {
             mail: MailConfig::default(),
             skills: SkillsConfig::default(),
             speech: SpeechConfig::default(),
+            llm: LlmConfig::default(),
+        }
+    }
+}
+
+/// Organization LLM gateway. `master_key_env` names the environment variable that
+/// holds the AES-256-GCM master key; the key itself never appears in this file.
+/// Leaving it unset disables the gateway without affecting any other Hub feature.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LlmConfig {
+    pub master_key_env: String,
+    /// Optional previous master key so a rotation needs no downtime.
+    pub master_key_prev_env: String,
+    pub connect_timeout_seconds: u64,
+    pub stream_idle_timeout_seconds: u64,
+    pub total_timeout_seconds: u64,
+    pub max_body_bytes: usize,
+}
+
+impl Default for LlmConfig {
+    fn default() -> Self {
+        LlmConfig {
+            master_key_env: "HUB_LLM_MASTER_KEY".into(),
+            master_key_prev_env: "HUB_LLM_MASTER_KEY_PREV".into(),
+            connect_timeout_seconds: 10,
+            stream_idle_timeout_seconds: 90,
+            total_timeout_seconds: 600,
+            max_body_bytes: 16 * 1024 * 1024,
+        }
+    }
+}
+
+impl LlmConfig {
+    pub fn settings(&self) -> crate::llm::LlmSettings {
+        crate::llm::LlmSettings {
+            connect_timeout: std::time::Duration::from_secs(self.connect_timeout_seconds),
+            stream_idle_timeout: std::time::Duration::from_secs(self.stream_idle_timeout_seconds),
+            total_timeout: std::time::Duration::from_secs(self.total_timeout_seconds),
+            max_body_bytes: self.max_body_bytes,
         }
     }
 }
@@ -277,6 +318,17 @@ impl Config {
         }
         crate::skills::TrustedKeys::from_base64(&self.skills.trusted_keys)
             .context("[skills] trusted_keys")?;
+        let llm = &self.llm;
+        if llm.connect_timeout_seconds == 0
+            || llm.stream_idle_timeout_seconds == 0
+            || llm.total_timeout_seconds <= llm.stream_idle_timeout_seconds
+            || llm.max_body_bytes < 1024
+        {
+            bail!(
+                "[llm] timeouts must be positive, total_timeout_seconds must exceed \
+                 stream_idle_timeout_seconds, and max_body_bytes must be at least 1 KiB"
+            );
+        }
         Ok(())
     }
 }
