@@ -166,6 +166,8 @@ docker compose exec hub hub-admin llm set-policy eentmzk --member-daily-cny 50 -
 docker compose exec hub hub-admin llm stats eentmzk          # 今日（UTC+8）按人 / 模型用量
 ```
 
+> `deploy/Caddyfile` 与 `deploy/sites/` 是单文件 / 目录 bind mount：在宿主机替换文件后，运行中的 Caddy 容器仍指向旧 inode，必须执行 `docker compose up -d --force-recreate caddy`，并用 `docker exec agenteam-hub-caddy-1 grep -c @llmProxy /etc/caddy/Caddyfile` 复核；否则 Caddy 继续读旧配置（LLM 16MB 专块会静默失效，请求落回 64KB 兜底）。
+
 升级：`git pull && docker compose up -d --build`（数据库迁移在启动时自动执行）。
 
 ### 首次上线自检

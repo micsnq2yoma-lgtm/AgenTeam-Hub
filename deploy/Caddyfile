@@ -17,7 +17,9 @@
 	}
 	@llmProxy {
 		method POST
-		path /v1/orgs/*/llm/*
+		# `path` wildcards stop at `/`; use a regexp so the whole nested route
+		# (/v1/orgs/{slug}/llm/anthropic/v1/messages) is matched.
+		path_regexp "^/v1/orgs/[^/]+/llm/"
 	}
 	# Caddy overwrites X-Forwarded-For from untrusted clients, so the rightmost
 	# entry Hub sees is the real client IP (hub.toml: trust_proxy_headers = true).
