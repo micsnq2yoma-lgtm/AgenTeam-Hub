@@ -185,7 +185,9 @@ async fn skill_policy_and_yank_commands() {
         .publish_version(
             NewVersion {
                 name: "invoice".into(),
+                display_name: None,
                 description: "d".into(),
+                icon_url: None,
                 visibility: Visibility::Team,
                 team_id: Some(hub::teams::FOUNDERS_TEAM_ID),
                 version: VersionRecord {

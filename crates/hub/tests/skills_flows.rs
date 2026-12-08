@@ -531,3 +531,106 @@ async fn only_the_publish_route_accepts_large_bodies() {
     let r = c.publish(publish_body("huge", "1", &huge)).await;
     assert_eq!(r.code(), "invalid_bundle");
 }
+
+#[tokio::test]
+async fn skill_display_name_and_icon_url_metadata_roundtrip_and_compat() {
+    let c = setup().await;
+
+    // 1. Legacy publish without display_name/icon_url omits those fields from JSON.
+    let r = c.publish(publish_body("legacy-skill", "1", b"l1")).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let cat = c.as_user(Method::GET, "/v1/skills", None, &c.member).await;
+    assert_eq!(cat.status, StatusCode::OK);
+    let entry = &cat.body["skills"][0];
+    assert_eq!(entry["name"], "legacy-skill");
+    assert!(entry.get("display_name").is_none(), "{entry:?}");
+    assert!(entry.get("icon_url").is_none(), "{entry:?}");
+
+    // 2. Publish with display_name and icon_data_url alias.
+    let icon_png = format!("data:image/png;base64,{}", STANDARD.encode(b"fake-png"));
+    let mut body = publish_body("eentmzk-pbs", "1.0.0", b"pbs-v1");
+    body["display_name"] = json!("  麻醉科排班系统  ");
+    body["icon_data_url"] = json!(icon_png.clone());
+    let r = c.publish(body).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+
+    let cat = c.as_user(Method::GET, "/v1/skills", None, &c.member).await;
+    let pbs = cat.body["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "eentmzk-pbs")
+        .unwrap();
+    assert_eq!(pbs["display_name"], "麻醉科排班系统");
+    assert_eq!(pbs["icon_url"], icon_png);
+
+    // Admin list also exposes both fields.
+    let admin = c
+        .as_user(Method::GET, "/v1/admin/skills", None, &c.admin)
+        .await;
+    let admin_pbs = admin.body["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "eentmzk-pbs")
+        .unwrap();
+    assert_eq!(admin_pbs["display_name"], "麻醉科排班系统");
+    assert_eq!(admin_pbs["icon_url"], icon_png);
+
+    // 3. New version without display_name/icon_url preserves existing metadata.
+    let r = c
+        .publish(publish_body("eentmzk-pbs", "1.0.1", b"pbs-v2"))
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let cat = c.as_user(Method::GET, "/v1/skills", None, &c.member).await;
+    let pbs = cat.body["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "eentmzk-pbs")
+        .unwrap();
+    assert_eq!(pbs["display_name"], "麻醉科排班系统");
+    assert_eq!(pbs["icon_url"], icon_png);
+
+    // 4. New version with explicit display_name and https icon_url updates them.
+    let mut body = publish_body("eentmzk-pbs", "1.0.2", b"pbs-v3");
+    body["display_name"] = json!("麻醉科智能排班");
+    body["icon_url"] = json!("https://cdn.example.com/eentmzk-pbs.svg");
+    let r = c.publish(body).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{:?}", r.body);
+    let cat = c.as_user(Method::GET, "/v1/skills", None, &c.member).await;
+    let pbs = cat.body["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "eentmzk-pbs")
+        .unwrap();
+    assert_eq!(pbs["display_name"], "麻醉科智能排班");
+    assert_eq!(pbs["icon_url"], "https://cdn.example.com/eentmzk-pbs.svg");
+
+    // 5. Invalid display_name and icon_url values are rejected with 400 invalid_request.
+    for (field, bad_value) in [
+        ("display_name", json!("   ")),
+        ("display_name", json!("x".repeat(65))),
+        ("display_name", json!("bad\nname")),
+        ("icon_url", json!("javascript:alert(1)")),
+        ("icon_url", json!("http://example.com/icon.png")),
+        ("icon_url", json!("data:text/html;base64,PHNjcmlwdD4=")),
+        (
+            "icon_url",
+            json!(format!(
+                "data:image/png;base64,{}",
+                STANDARD.encode(vec![0u8; 49 * 1024])
+            )),
+        ),
+    ] {
+        let mut body = publish_body("bad-meta", "1", b"bad");
+        body[field] = bad_value;
+        let r = c.publish(body).await;
+        assert_eq!(
+            (r.status, r.code()),
+            (StatusCode::BAD_REQUEST, "invalid_request"),
+            "field={field}"
+        );
+    }
+}
