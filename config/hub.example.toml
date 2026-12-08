@@ -93,3 +93,16 @@ max_upload_bytes = 209715200
 max_decoded_seconds = 14400
 max_spool_bytes = 4294967296
 chunk_ms = 43200000
+
+[llm]
+# Organization LLM gateway. Unset master key = gateway disabled (no org models
+# are listed and /v1/orgs/*/llm/* answers 502).
+master_key_env = "HUB_LLM_MASTER_KEY"
+# Optional previous key for a zero-downtime rotation.
+master_key_prev_env = "HUB_LLM_MASTER_KEY_PREV"
+# Upstream budget: connect 10s, SSE frame idle 90s, whole request 600s.
+connect_timeout_seconds = 10
+stream_idle_timeout_seconds = 90
+total_timeout_seconds = 600
+# Must match the Caddy @llmProxy request_body limit.
+max_body_bytes = 16777216

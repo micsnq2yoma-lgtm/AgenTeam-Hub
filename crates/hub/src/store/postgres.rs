@@ -10,6 +10,10 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgRow};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
+use super::llm::{
+    LlmModelRow, LlmOrgCatalog, LlmOrgRef, LlmPolicy, LlmPrices, LlmStore, LlmUpstreamRow,
+    LlmUsageBreakdownRow, LlmUsageRecord, LlmUsageTotals, NewLlmModel, NewLlmUpstream,
+};
 use super::quota::{
     month, transition, Admission, Checkpoint, Limits, QuotaEvent, QuotaStore, Reservation, Usage,
 };
@@ -2303,4 +2307,490 @@ async fn apply_quota_event(
         .await?;
     }
     Ok(())
+}
+
+// ------------------------------------------------------- organization LLM gateway
+
+/// Columns shared by every query that returns a joined model row.
+const LLM_MODEL_COLUMNS: &str = "m.team_id, m.model_id, m.upstream_id, m.display_name, m.vendor, \
+     u.protocol, u.base_url, m.context_window, m.max_output_tokens, m.supports_vision, \
+     m.supports_thinking, m.is_default, m.sort_order, m.price_input_per_1m_micro, \
+     m.price_cache_read_per_1m_micro, m.price_cache_write_per_1m_micro, \
+     m.price_output_per_1m_micro, m.enabled";
+
+fn llm_model_from(row: &PgRow) -> StoreResult<LlmModelRow> {
+    Ok(LlmModelRow {
+        team_id: row.try_get("team_id")?,
+        model_id: row.try_get("model_id")?,
+        upstream_id: row.try_get("upstream_id")?,
+        display_name: row.try_get("display_name")?,
+        vendor: row.try_get("vendor")?,
+        protocol: row.try_get("protocol")?,
+        base_url: row.try_get("base_url")?,
+        context_window: row.try_get("context_window")?,
+        max_output_tokens: row.try_get("max_output_tokens")?,
+        supports_vision: row.try_get("supports_vision")?,
+        supports_thinking: row.try_get("supports_thinking")?,
+        is_default: row.try_get("is_default")?,
+        sort_order: row.try_get("sort_order")?,
+        prices: LlmPrices {
+            input_per_1m_micro: row.try_get("price_input_per_1m_micro")?,
+            cache_read_per_1m_micro: row.try_get("price_cache_read_per_1m_micro")?,
+            cache_write_per_1m_micro: row.try_get("price_cache_write_per_1m_micro")?,
+            output_per_1m_micro: row.try_get("price_output_per_1m_micro")?,
+        },
+        enabled: row.try_get("enabled")?,
+    })
+}
+
+fn llm_upstream_from(row: &PgRow) -> StoreResult<LlmUpstreamRow> {
+    Ok(LlmUpstreamRow {
+        id: row.try_get("id")?,
+        team_id: row.try_get("team_id")?,
+        vendor: row.try_get("vendor")?,
+        protocol: row.try_get("protocol")?,
+        base_url: row.try_get("base_url")?,
+        key_version: row.try_get("key_version")?,
+        key_nonce: row.try_get("key_nonce")?,
+        encrypted_api_key: row.try_get("encrypted_api_key")?,
+        key_hint: row.try_get("key_hint")?,
+        enabled: row.try_get("enabled")?,
+    })
+}
+
+fn llm_totals_from(row: &PgRow) -> StoreResult<LlmUsageTotals> {
+    Ok(LlmUsageTotals {
+        request_count: row.try_get("request_count")?,
+        input_tokens: row.try_get("input_tokens")?,
+        cache_read_tokens: row.try_get("cache_read_tokens")?,
+        cache_write_tokens: row.try_get("cache_write_tokens")?,
+        output_tokens: row.try_get("output_tokens")?,
+        cost_micro_cny: row.try_get("cost_micro_cny")?,
+    })
+}
+
+#[async_trait]
+impl LlmStore for PgStore {
+    async fn llm_put_upstream(&self, upstream: &NewLlmUpstream<'_>) -> StoreResult<Uuid> {
+        let row = sqlx::query(
+            "INSERT INTO team_llm_upstreams
+             (id, team_id, vendor, protocol, base_url, key_version, key_nonce,
+              encrypted_api_key, key_hint, enabled, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, TRUE, NOW(), NOW())
+             ON CONFLICT (team_id, vendor, protocol) DO UPDATE SET
+                 base_url = EXCLUDED.base_url,
+                 key_version = EXCLUDED.key_version,
+                 key_nonce = EXCLUDED.key_nonce,
+                 encrypted_api_key = EXCLUDED.encrypted_api_key,
+                 key_hint = EXCLUDED.key_hint,
+                 enabled = TRUE,
+                 updated_at = NOW()
+             RETURNING id",
+        )
+        .bind(Uuid::new_v4())
+        .bind(upstream.team_id)
+        .bind(upstream.vendor)
+        .bind(upstream.protocol)
+        .bind(upstream.base_url)
+        .bind(upstream.key_version)
+        .bind(upstream.key_nonce)
+        .bind(upstream.encrypted_api_key)
+        .bind(upstream.key_hint)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.try_get("id")?)
+    }
+
+    async fn llm_get_upstream(
+        &self,
+        team_id: Uuid,
+        vendor: &str,
+        protocol: &str,
+    ) -> StoreResult<Option<LlmUpstreamRow>> {
+        sqlx::query(
+            "SELECT id, team_id, vendor, protocol, base_url, key_version, key_nonce,
+                    encrypted_api_key, key_hint, enabled
+             FROM team_llm_upstreams
+             WHERE team_id = $1 AND vendor = $2 AND protocol = $3",
+        )
+        .bind(team_id)
+        .bind(vendor)
+        .bind(protocol)
+        .fetch_optional(&self.pool)
+        .await?
+        .as_ref()
+        .map(llm_upstream_from)
+        .transpose()
+    }
+
+    async fn llm_list_upstreams(&self, team_id: Uuid) -> StoreResult<Vec<LlmUpstreamRow>> {
+        sqlx::query(
+            "SELECT id, team_id, vendor, protocol, base_url, key_version, key_nonce,
+                    encrypted_api_key, key_hint, enabled
+             FROM team_llm_upstreams WHERE team_id = $1 ORDER BY vendor, protocol",
+        )
+        .bind(team_id)
+        .fetch_all(&self.pool)
+        .await?
+        .iter()
+        .map(llm_upstream_from)
+        .collect()
+    }
+
+    async fn llm_put_model(&self, model: &NewLlmModel<'_>) -> StoreResult<()> {
+        let mut tx = self.pool.begin().await?;
+        let upstream_belongs: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM team_llm_upstreams WHERE id = $1 AND team_id = $2)",
+        )
+        .bind(model.upstream_id)
+        .bind(model.team_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        anyhow::ensure!(upstream_belongs, "upstream does not belong to this team");
+        if model.is_default && model.enabled {
+            // Only one default per team (partial unique index); demote the rest.
+            sqlx::query(
+                "UPDATE team_llm_models SET is_default = FALSE
+                 WHERE team_id = $1 AND is_default AND enabled AND model_id <> $2",
+            )
+            .bind(model.team_id)
+            .bind(model.model_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query(
+            "INSERT INTO team_llm_models
+             (team_id, model_id, upstream_id, display_name, vendor, context_window,
+              max_output_tokens, supports_vision, supports_thinking, is_default,
+              price_input_per_1m_micro, price_cache_read_per_1m_micro,
+              price_cache_write_per_1m_micro, price_output_per_1m_micro,
+              sort_order, enabled)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+             ON CONFLICT (team_id, model_id) DO UPDATE SET
+                 upstream_id = EXCLUDED.upstream_id,
+                 display_name = EXCLUDED.display_name,
+                 vendor = EXCLUDED.vendor,
+                 context_window = EXCLUDED.context_window,
+                 max_output_tokens = EXCLUDED.max_output_tokens,
+                 supports_vision = EXCLUDED.supports_vision,
+                 supports_thinking = EXCLUDED.supports_thinking,
+                 is_default = EXCLUDED.is_default,
+                 price_input_per_1m_micro = EXCLUDED.price_input_per_1m_micro,
+                 price_cache_read_per_1m_micro = EXCLUDED.price_cache_read_per_1m_micro,
+                 price_cache_write_per_1m_micro = EXCLUDED.price_cache_write_per_1m_micro,
+                 price_output_per_1m_micro = EXCLUDED.price_output_per_1m_micro,
+                 sort_order = EXCLUDED.sort_order,
+                 enabled = EXCLUDED.enabled",
+        )
+        .bind(model.team_id)
+        .bind(model.model_id)
+        .bind(model.upstream_id)
+        .bind(model.display_name)
+        .bind(model.vendor)
+        .bind(model.context_window)
+        .bind(model.max_output_tokens)
+        .bind(model.supports_vision)
+        .bind(model.supports_thinking)
+        .bind(model.is_default)
+        .bind(model.prices.input_per_1m_micro)
+        .bind(model.prices.cache_read_per_1m_micro)
+        .bind(model.prices.cache_write_per_1m_micro)
+        .bind(model.prices.output_per_1m_micro)
+        .bind(model.sort_order)
+        .bind(model.enabled)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn llm_list_models(&self, team_id: Uuid) -> StoreResult<Vec<LlmModelRow>> {
+        let sql = format!(
+            "SELECT {LLM_MODEL_COLUMNS}
+             FROM team_llm_models m
+             JOIN team_llm_upstreams u ON u.id = m.upstream_id
+             WHERE m.team_id = $1
+             ORDER BY m.sort_order, m.model_id"
+        );
+        sqlx::query(&sql)
+            .bind(team_id)
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(llm_model_from)
+            .collect()
+    }
+
+    async fn llm_get_model(
+        &self,
+        team_id: Uuid,
+        model_id: &str,
+    ) -> StoreResult<Option<LlmModelRow>> {
+        let sql = format!(
+            "SELECT {LLM_MODEL_COLUMNS}
+             FROM team_llm_models m
+             JOIN team_llm_upstreams u ON u.id = m.upstream_id
+             WHERE m.team_id = $1 AND m.model_id = $2 AND m.enabled AND u.enabled"
+        );
+        sqlx::query(&sql)
+            .bind(team_id)
+            .bind(model_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .as_ref()
+            .map(llm_model_from)
+            .transpose()
+    }
+
+    async fn llm_put_policy(
+        &self,
+        team_id: Uuid,
+        policy: &LlmPolicy,
+        now: DateTime<Utc>,
+    ) -> StoreResult<()> {
+        policy.validate()?;
+        sqlx::query(
+            "INSERT INTO team_llm_policies
+             (team_id, member_daily_cap_micro, member_monthly_cap_micro, team_daily_cap_micro,
+              team_monthly_cap_micro, member_max_concurrent, member_rpm_limit,
+              require_device_pop, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+             ON CONFLICT (team_id) DO UPDATE SET
+                 member_daily_cap_micro = EXCLUDED.member_daily_cap_micro,
+                 member_monthly_cap_micro = EXCLUDED.member_monthly_cap_micro,
+                 team_daily_cap_micro = EXCLUDED.team_daily_cap_micro,
+                 team_monthly_cap_micro = EXCLUDED.team_monthly_cap_micro,
+                 member_max_concurrent = EXCLUDED.member_max_concurrent,
+                 member_rpm_limit = EXCLUDED.member_rpm_limit,
+                 require_device_pop = EXCLUDED.require_device_pop,
+                 updated_at = EXCLUDED.updated_at",
+        )
+        .bind(team_id)
+        .bind(policy.member_daily_cap_micro)
+        .bind(policy.member_monthly_cap_micro)
+        .bind(policy.team_daily_cap_micro)
+        .bind(policy.team_monthly_cap_micro)
+        .bind(policy.member_max_concurrent)
+        .bind(policy.member_rpm_limit)
+        .bind(policy.require_device_pop)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn llm_get_policy(&self, team_id: Uuid) -> StoreResult<LlmPolicy> {
+        let row = sqlx::query(
+            "SELECT member_daily_cap_micro, member_monthly_cap_micro, team_daily_cap_micro,
+                    team_monthly_cap_micro, member_max_concurrent, member_rpm_limit,
+                    require_device_pop
+             FROM team_llm_policies WHERE team_id = $1",
+        )
+        .bind(team_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(LlmPolicy::default());
+        };
+        Ok(LlmPolicy {
+            member_daily_cap_micro: row.try_get("member_daily_cap_micro")?,
+            member_monthly_cap_micro: row.try_get("member_monthly_cap_micro")?,
+            team_daily_cap_micro: row.try_get("team_daily_cap_micro")?,
+            team_monthly_cap_micro: row.try_get("team_monthly_cap_micro")?,
+            member_max_concurrent: row.try_get("member_max_concurrent")?,
+            member_rpm_limit: row.try_get("member_rpm_limit")?,
+            require_device_pop: row.try_get("require_device_pop")?,
+        })
+    }
+
+    async fn llm_member_org(&self, user_id: Uuid, slug: &str) -> StoreResult<Option<LlmOrgRef>> {
+        let row = sqlx::query(
+            "SELECT t.id AS team_id, t.slug, t.name, ms.joined_at
+             FROM team_memberships ms
+             JOIN teams t ON t.id = ms.team_id
+             WHERE ms.user_id = $1 AND t.slug = $2 AND t.archived_at IS NULL",
+        )
+        .bind(user_id)
+        .bind(slug)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref()
+            .map(|r| {
+                Ok(LlmOrgRef {
+                    team_id: r.try_get("team_id")?,
+                    slug: r.try_get("slug")?,
+                    name: r.try_get("name")?,
+                    joined_at: r.try_get("joined_at")?,
+                })
+            })
+            .transpose()
+    }
+
+    async fn llm_user_catalog(&self, user_id: Uuid) -> StoreResult<Vec<LlmOrgCatalog>> {
+        let sql = format!(
+            "SELECT t.id AS team_id, t.slug, t.name, ms.joined_at, {LLM_MODEL_COLUMNS}
+             FROM team_memberships ms
+             JOIN teams t ON t.id = ms.team_id
+             JOIN team_llm_models m ON m.team_id = t.id AND m.enabled
+             JOIN team_llm_upstreams u ON u.id = m.upstream_id AND u.enabled
+             WHERE ms.user_id = $1 AND t.archived_at IS NULL
+             ORDER BY ms.joined_at, t.slug, m.sort_order, m.model_id"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(user_id)
+            .fetch_all(&self.pool)
+            .await?;
+        let mut catalogs: Vec<LlmOrgCatalog> = Vec::new();
+        for row in &rows {
+            let team_id: Uuid = row.try_get("team_id")?;
+            if catalogs.last().map(|c| c.org.team_id) != Some(team_id) {
+                catalogs.push(LlmOrgCatalog {
+                    org: LlmOrgRef {
+                        team_id,
+                        slug: row.try_get("slug")?,
+                        name: row.try_get("name")?,
+                        joined_at: row.try_get("joined_at")?,
+                    },
+                    models: Vec::new(),
+                });
+            }
+            if let Some(catalog) = catalogs.last_mut() {
+                catalog.models.push(llm_model_from(row)?);
+            }
+        }
+        Ok(catalogs)
+    }
+
+    async fn llm_usage_totals(
+        &self,
+        team_id: Uuid,
+        user_id: Option<Uuid>,
+        from: NaiveDate,
+        to: NaiveDate,
+    ) -> StoreResult<LlmUsageTotals> {
+        let row = sqlx::query(
+            "SELECT COALESCE(SUM(request_count), 0)::BIGINT AS request_count,
+                    COALESCE(SUM(input_tokens), 0)::BIGINT AS input_tokens,
+                    COALESCE(SUM(cache_read_tokens), 0)::BIGINT AS cache_read_tokens,
+                    COALESCE(SUM(cache_write_tokens), 0)::BIGINT AS cache_write_tokens,
+                    COALESCE(SUM(output_tokens), 0)::BIGINT AS output_tokens,
+                    COALESCE(SUM(cost_micro_cny), 0)::BIGINT AS cost_micro_cny
+             FROM llm_usage_daily
+             WHERE team_id = $1 AND usage_day BETWEEN $3 AND $4
+               AND ($2::UUID IS NULL OR user_id = $2)",
+        )
+        .bind(team_id)
+        .bind(user_id)
+        .bind(from)
+        .bind(to)
+        .fetch_one(&self.pool)
+        .await?;
+        llm_totals_from(&row)
+    }
+
+    async fn llm_usage_breakdown(
+        &self,
+        team_id: Uuid,
+        day: NaiveDate,
+    ) -> StoreResult<Vec<LlmUsageBreakdownRow>> {
+        let rows = sqlx::query(
+            "SELECT user_id, model_id,
+                    COALESCE(SUM(request_count), 0)::BIGINT AS request_count,
+                    COALESCE(SUM(input_tokens), 0)::BIGINT AS input_tokens,
+                    COALESCE(SUM(cache_read_tokens), 0)::BIGINT AS cache_read_tokens,
+                    COALESCE(SUM(cache_write_tokens), 0)::BIGINT AS cache_write_tokens,
+                    COALESCE(SUM(output_tokens), 0)::BIGINT AS output_tokens,
+                    COALESCE(SUM(cost_micro_cny), 0)::BIGINT AS cost_micro_cny
+             FROM llm_usage_daily
+             WHERE team_id = $1 AND usage_day = $2
+             GROUP BY user_id, model_id
+             ORDER BY SUM(cost_micro_cny) DESC, user_id, model_id",
+        )
+        .bind(team_id)
+        .bind(day)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(LlmUsageBreakdownRow {
+                    user_id: row.try_get("user_id")?,
+                    model_id: row.try_get("model_id")?,
+                    totals: llm_totals_from(row)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn llm_record_usage(&self, record: &LlmUsageRecord) -> StoreResult<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO llm_usage_daily
+             (team_id, user_id, usage_day, model_id, request_count, input_tokens,
+              cache_read_tokens, cache_write_tokens, output_tokens, cost_micro_cny, updated_at)
+             VALUES ($1, $2, $3, $4, 1, $5, $6, $7, $8, $9, NOW())
+             ON CONFLICT (team_id, user_id, usage_day, model_id) DO UPDATE SET
+                 request_count = llm_usage_daily.request_count + 1,
+                 input_tokens = llm_usage_daily.input_tokens + EXCLUDED.input_tokens,
+                 cache_read_tokens = llm_usage_daily.cache_read_tokens + EXCLUDED.cache_read_tokens,
+                 cache_write_tokens = llm_usage_daily.cache_write_tokens + EXCLUDED.cache_write_tokens,
+                 output_tokens = llm_usage_daily.output_tokens + EXCLUDED.output_tokens,
+                 cost_micro_cny = llm_usage_daily.cost_micro_cny + EXCLUDED.cost_micro_cny,
+                 updated_at = NOW()",
+        )
+        .bind(record.team_id)
+        .bind(record.user_id)
+        .bind(record.usage_day)
+        .bind(&record.model_id)
+        .bind(record.totals.input_tokens)
+        .bind(record.totals.cache_read_tokens)
+        .bind(record.totals.cache_write_tokens)
+        .bind(record.totals.output_tokens)
+        .bind(record.totals.cost_micro_cny)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO llm_usage_events
+             (id, team_id, user_id, device_id, model_id, settlement_kind, status_code,
+              input_tokens, cache_read_tokens, cache_write_tokens, output_tokens,
+              cost_micro_cny, latency_ms, stream, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW())",
+        )
+        .bind(Uuid::new_v4())
+        .bind(record.team_id)
+        .bind(record.user_id)
+        .bind(record.device_id)
+        .bind(&record.model_id)
+        .bind(record.settlement.as_str())
+        .bind(record.status_code)
+        .bind(record.totals.input_tokens)
+        .bind(record.totals.cache_read_tokens)
+        .bind(record.totals.cache_write_tokens)
+        .bind(record.totals.output_tokens)
+        .bind(record.totals.cost_micro_cny)
+        .bind(record.latency_ms)
+        .bind(record.stream)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn llm_device_pubkey(
+        &self,
+        user_id: Uuid,
+        device_id: Uuid,
+    ) -> StoreResult<Option<Vec<u8>>> {
+        let row = sqlx::query(
+            "SELECT device_pubkey FROM devices
+             WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL",
+        )
+        .bind(device_id)
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(row.try_get::<Option<Vec<u8>>, _>("device_pubkey")?)
+    }
 }

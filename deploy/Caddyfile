@@ -15,6 +15,10 @@
 		method POST
 		path /v1/publish/skills
 	}
+	@llmProxy {
+		method POST
+		path /v1/orgs/*/llm/*
+	}
 	# Caddy overwrites X-Forwarded-For from untrusted clients, so the rightmost
 	# entry Hub sees is the real client IP (hub.toml: trust_proxy_headers = true).
 	handle @speechUpload {
@@ -34,6 +38,20 @@
 			max_size 16MB
 		}
 		reverse_proxy hub:8080
+	}
+	# Organization LLM gateway. Agent prompts routinely carry tool output and
+	# screenshots (hundreds of KB to several MB) and replies stream for minutes,
+	# so this block raises the 64KB default and disables response buffering.
+	handle @llmProxy {
+		request_body {
+			max_size 16MB
+		}
+		reverse_proxy hub:8080 {
+			flush_interval -1
+			transport http {
+				read_timeout 600s
+			}
+		}
 	}
 	handle {
 		request_body {

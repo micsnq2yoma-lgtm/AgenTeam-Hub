@@ -9,6 +9,10 @@ use async_trait::async_trait;
 use chrono::{DateTime, Datelike, Duration, Months, NaiveDate, Utc};
 use uuid::Uuid;
 
+use super::llm::{
+    LlmModelRow, LlmOrgCatalog, LlmOrgRef, LlmPolicy, LlmStore, LlmUpstreamRow,
+    LlmUsageBreakdownRow, LlmUsageRecord, LlmUsageTotals, NewLlmModel, NewLlmUpstream,
+};
 use super::quota::{
     month, transition, Admission, Checkpoint, Limits, QuotaEvent, QuotaStore, Reservation, Usage,
 };
@@ -82,6 +86,12 @@ struct Inner {
     /// Per Skill, oldest first (append order = publish order).
     versions: HashMap<String, Vec<(VersionRecord, Vec<u8>)>>,
     device_skills: HashMap<Uuid, BTreeMap<String, String>>,
+
+    llm_upstreams: Vec<LlmUpstreamRow>,
+    llm_models: Vec<LlmModelRow>,
+    llm_policies: HashMap<Uuid, LlmPolicy>,
+    llm_usage: HashMap<(Uuid, Uuid, NaiveDate, String), LlmUsageTotals>,
+    llm_events: Vec<LlmUsageRecord>,
 }
 
 impl Inner {
@@ -124,6 +134,11 @@ impl Inner {
             skills: BTreeMap::new(),
             versions: HashMap::new(),
             device_skills: HashMap::new(),
+            llm_upstreams: Vec::new(),
+            llm_models: Vec::new(),
+            llm_policies: HashMap::new(),
+            llm_usage: HashMap::new(),
+            llm_events: Vec::new(),
         }
     }
 
@@ -238,6 +253,11 @@ impl MemoryStore {
     /// Test helper: snapshot of all sessions.
     pub fn sessions_snapshot(&self) -> Vec<SessionRecord> {
         self.lock().sessions.values().cloned().collect()
+    }
+
+    /// Test helper: snapshot of settled LLM usage events, in order.
+    pub fn llm_usage_events_snapshot(&self) -> Vec<LlmUsageRecord> {
+        self.lock().llm_events.clone()
     }
 
     /// Test helper: snapshot of a pending email code record.
@@ -1713,5 +1733,297 @@ impl QuotaStore for MemoryStore {
 
     async fn active_job_count(&self, user: Uuid) -> StoreResult<u32> {
         Ok(self.lock().active_jobs_for(user))
+    }
+}
+
+#[async_trait]
+impl LlmStore for MemoryStore {
+    async fn llm_put_upstream(&self, upstream: &NewLlmUpstream<'_>) -> StoreResult<Uuid> {
+        let mut g = self.lock();
+        let id = g
+            .llm_upstreams
+            .iter()
+            .find(|u| {
+                u.team_id == upstream.team_id
+                    && u.vendor == upstream.vendor
+                    && u.protocol == upstream.protocol
+            })
+            .map(|u| u.id)
+            .unwrap_or_else(Uuid::new_v4);
+        g.llm_upstreams.retain(|u| u.id != id);
+        g.llm_upstreams.push(LlmUpstreamRow {
+            id,
+            team_id: upstream.team_id,
+            vendor: upstream.vendor.to_string(),
+            protocol: upstream.protocol.to_string(),
+            base_url: upstream.base_url.to_string(),
+            key_version: upstream.key_version,
+            key_nonce: upstream.key_nonce.to_vec(),
+            encrypted_api_key: upstream.encrypted_api_key.to_vec(),
+            key_hint: upstream.key_hint.to_string(),
+            enabled: true,
+        });
+        Ok(id)
+    }
+
+    async fn llm_get_upstream(
+        &self,
+        team_id: Uuid,
+        vendor: &str,
+        protocol: &str,
+    ) -> StoreResult<Option<LlmUpstreamRow>> {
+        Ok(self
+            .lock()
+            .llm_upstreams
+            .iter()
+            .find(|u| u.team_id == team_id && u.vendor == vendor && u.protocol == protocol)
+            .cloned())
+    }
+
+    async fn llm_list_upstreams(&self, team_id: Uuid) -> StoreResult<Vec<LlmUpstreamRow>> {
+        let mut rows: Vec<LlmUpstreamRow> = self
+            .lock()
+            .llm_upstreams
+            .iter()
+            .filter(|u| u.team_id == team_id)
+            .cloned()
+            .collect();
+        rows.sort_by(|a, b| a.vendor.cmp(&b.vendor).then(a.protocol.cmp(&b.protocol)));
+        Ok(rows)
+    }
+
+    async fn llm_put_model(&self, model: &NewLlmModel<'_>) -> StoreResult<()> {
+        let mut g = self.lock();
+        let upstream = g
+            .llm_upstreams
+            .iter()
+            .find(|u| u.id == model.upstream_id && u.team_id == model.team_id)
+            .ok_or_else(|| anyhow::anyhow!("unknown upstream for team"))?;
+        let row = LlmModelRow {
+            team_id: model.team_id,
+            model_id: model.model_id.to_string(),
+            upstream_id: model.upstream_id,
+            display_name: model.display_name.to_string(),
+            vendor: model.vendor.to_string(),
+            protocol: upstream.protocol.clone(),
+            base_url: upstream.base_url.clone(),
+            context_window: model.context_window,
+            max_output_tokens: model.max_output_tokens,
+            supports_vision: model.supports_vision,
+            supports_thinking: model.supports_thinking,
+            is_default: model.is_default,
+            sort_order: model.sort_order,
+            prices: model.prices,
+            enabled: model.enabled,
+        };
+        g.llm_models
+            .retain(|m| !(m.team_id == model.team_id && m.model_id == model.model_id));
+        if row.is_default && row.enabled {
+            for m in g.llm_models.iter_mut().filter(|m| m.team_id == row.team_id) {
+                m.is_default = false;
+            }
+        }
+        g.llm_models.push(row);
+        Ok(())
+    }
+
+    async fn llm_list_models(&self, team_id: Uuid) -> StoreResult<Vec<LlmModelRow>> {
+        let mut rows: Vec<LlmModelRow> = self
+            .lock()
+            .llm_models
+            .iter()
+            .filter(|m| m.team_id == team_id)
+            .cloned()
+            .collect();
+        rows.sort_by(|a, b| {
+            a.sort_order
+                .cmp(&b.sort_order)
+                .then(a.model_id.cmp(&b.model_id))
+        });
+        Ok(rows)
+    }
+
+    async fn llm_get_model(
+        &self,
+        team_id: Uuid,
+        model_id: &str,
+    ) -> StoreResult<Option<LlmModelRow>> {
+        let g = self.lock();
+        Ok(g.llm_models
+            .iter()
+            .find(|m| m.team_id == team_id && m.model_id == model_id && m.enabled)
+            .filter(|m| {
+                g.llm_upstreams
+                    .iter()
+                    .any(|u| u.id == m.upstream_id && u.enabled)
+            })
+            .cloned())
+    }
+
+    async fn llm_put_policy(
+        &self,
+        team_id: Uuid,
+        policy: &LlmPolicy,
+        _now: DateTime<Utc>,
+    ) -> StoreResult<()> {
+        policy.validate()?;
+        self.lock().llm_policies.insert(team_id, *policy);
+        Ok(())
+    }
+
+    async fn llm_get_policy(&self, team_id: Uuid) -> StoreResult<LlmPolicy> {
+        Ok(self
+            .lock()
+            .llm_policies
+            .get(&team_id)
+            .copied()
+            .unwrap_or_default())
+    }
+
+    async fn llm_member_org(&self, user_id: Uuid, slug: &str) -> StoreResult<Option<LlmOrgRef>> {
+        let g = self.lock();
+        let Some(team) = g
+            .teams
+            .values()
+            .find(|t| t.slug == slug && t.archived_at.is_none())
+        else {
+            return Ok(None);
+        };
+        let Some(membership) = g.team_memberships.get(&(team.id, user_id)) else {
+            return Ok(None);
+        };
+        Ok(Some(LlmOrgRef {
+            team_id: team.id,
+            slug: team.slug.clone(),
+            name: team.name.clone(),
+            joined_at: membership.joined_at,
+        }))
+    }
+
+    async fn llm_user_catalog(&self, user_id: Uuid) -> StoreResult<Vec<LlmOrgCatalog>> {
+        let g = self.lock();
+        let mut memberships: Vec<&TeamMemberRecord> = g
+            .team_memberships
+            .values()
+            .filter(|m| m.user_id == user_id)
+            .collect();
+        memberships.sort_by(|a, b| a.joined_at.cmp(&b.joined_at));
+        let mut out = Vec::new();
+        for m in memberships {
+            let Some(team) = g.teams.get(&m.team_id).filter(|t| t.archived_at.is_none()) else {
+                continue;
+            };
+            let models: Vec<LlmModelRow> = g
+                .llm_models
+                .iter()
+                .filter(|model| {
+                    model.team_id == team.id
+                        && model.enabled
+                        && g.llm_upstreams
+                            .iter()
+                            .any(|u| u.id == model.upstream_id && u.enabled)
+                })
+                .cloned()
+                .collect();
+            if models.is_empty() {
+                continue;
+            }
+            out.push(LlmOrgCatalog {
+                org: LlmOrgRef {
+                    team_id: team.id,
+                    slug: team.slug.clone(),
+                    name: team.name.clone(),
+                    joined_at: m.joined_at,
+                },
+                models,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn llm_usage_totals(
+        &self,
+        team_id: Uuid,
+        user_id: Option<Uuid>,
+        from: NaiveDate,
+        to: NaiveDate,
+    ) -> StoreResult<LlmUsageTotals> {
+        let g = self.lock();
+        let mut total = LlmUsageTotals::default();
+        for ((t, u, day, _), usage) in &g.llm_usage {
+            if *t != team_id || *day < from || *day > to {
+                continue;
+            }
+            if user_id.is_some_and(|want| want != *u) {
+                continue;
+            }
+            total.request_count += usage.request_count;
+            total.input_tokens += usage.input_tokens;
+            total.cache_read_tokens += usage.cache_read_tokens;
+            total.cache_write_tokens += usage.cache_write_tokens;
+            total.output_tokens += usage.output_tokens;
+            total.cost_micro_cny += usage.cost_micro_cny;
+        }
+        Ok(total)
+    }
+
+    async fn llm_usage_breakdown(
+        &self,
+        team_id: Uuid,
+        day: NaiveDate,
+    ) -> StoreResult<Vec<LlmUsageBreakdownRow>> {
+        let g = self.lock();
+        let mut rows: Vec<LlmUsageBreakdownRow> = g
+            .llm_usage
+            .iter()
+            .filter(|((t, _, d, _), _)| *t == team_id && *d == day)
+            .map(|((_, user_id, _, model_id), usage)| LlmUsageBreakdownRow {
+                user_id: *user_id,
+                model_id: model_id.clone(),
+                totals: *usage,
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            b.totals
+                .cost_micro_cny
+                .cmp(&a.totals.cost_micro_cny)
+                .then(a.user_id.cmp(&b.user_id))
+                .then(a.model_id.cmp(&b.model_id))
+        });
+        Ok(rows)
+    }
+
+    async fn llm_record_usage(&self, record: &LlmUsageRecord) -> StoreResult<()> {
+        let mut g = self.lock();
+        let entry = g
+            .llm_usage
+            .entry((
+                record.team_id,
+                record.user_id,
+                record.usage_day,
+                record.model_id.clone(),
+            ))
+            .or_default();
+        entry.request_count += 1;
+        entry.input_tokens += record.totals.input_tokens;
+        entry.cache_read_tokens += record.totals.cache_read_tokens;
+        entry.cache_write_tokens += record.totals.cache_write_tokens;
+        entry.output_tokens += record.totals.output_tokens;
+        entry.cost_micro_cny += record.totals.cost_micro_cny;
+        g.llm_events.push(record.clone());
+        Ok(())
+    }
+
+    async fn llm_device_pubkey(
+        &self,
+        user_id: Uuid,
+        device_id: Uuid,
+    ) -> StoreResult<Option<Vec<u8>>> {
+        Ok(self
+            .lock()
+            .devices
+            .get(&device_id)
+            .filter(|d| d.user_id == user_id && d.revoked_at.is_none())
+            .and_then(|d| d.device_pubkey.clone()))
     }
 }

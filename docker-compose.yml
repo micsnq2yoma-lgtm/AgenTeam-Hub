@@ -36,6 +36,9 @@ services:
       ALIBABA_CLOUD_ACCESS_KEY_SECRET: ${ALIBABA_CLOUD_ACCESS_KEY_SECRET:-}
       HUB_SPEECH_PROVIDER_KEY: ${HUB_SPEECH_PROVIDER_KEY:-}
       HUB_SMTP_PASSWORD: ${HUB_SMTP_PASSWORD:-}
+      # Organization LLM gateway: empty disables it (no org model lists).
+      HUB_LLM_MASTER_KEY: ${HUB_LLM_MASTER_KEY:-}
+      HUB_LLM_MASTER_KEY_PREV: ${HUB_LLM_MASTER_KEY_PREV:-}
       RUST_LOG: ${RUST_LOG:-info}
     volumes:
       - speech_spool:/var/lib/hub/speech-media

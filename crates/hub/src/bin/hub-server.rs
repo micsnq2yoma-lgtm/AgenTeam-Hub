@@ -49,6 +49,7 @@ async fn main() -> anyhow::Result<()> {
         speech_max_active_jobs: Some(cfg.speech.per_user_max_active_jobs),
         skills: services.skills,
         teams: services.teams,
+        llm: services.llm,
         trust_proxy_headers: cfg.trust_proxy_headers,
     });
     let listener = tokio::net::TcpListener::bind(cfg.listen).await?;
