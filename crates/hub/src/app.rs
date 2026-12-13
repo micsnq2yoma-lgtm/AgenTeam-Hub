@@ -11,6 +11,7 @@ use crate::service::AuthService;
 use crate::skills::{SkillsService, TrustedKeys};
 use crate::sms::{AliyunPnvs, AliyunPnvsConfig, DisabledSms, SmsVerifier};
 use crate::store::{PgStore, Store};
+use crate::team_bundles::TeamBundleService;
 use crate::teams::TeamService;
 
 pub async fn connect_store(cfg: &Config) -> anyhow::Result<PgStore> {
@@ -78,6 +79,7 @@ pub struct Services {
     pub speech: Option<Arc<crate::speech::owner::Owner>>,
     pub skills: Arc<SkillsService>,
     pub teams: Arc<TeamService>,
+    pub team_bundles: Arc<TeamBundleService>,
     /// `None` when no master key is configured; the gateway is then disabled.
     pub llm: Option<Arc<crate::llm::LlmGateway>>,
 }
@@ -151,6 +153,7 @@ pub async fn build_services(cfg: &Config) -> anyhow::Result<Services> {
             pepper_bytes.clone(),
         )),
         skills: Arc::new(SkillsService::new(pg, clock.clone(), keys)),
+        team_bundles: Arc::new(TeamBundleService::new(store.clone(), clock.clone())),
         teams: Arc::new(TeamService::new(store, clock, pepper_bytes)),
     })
 }

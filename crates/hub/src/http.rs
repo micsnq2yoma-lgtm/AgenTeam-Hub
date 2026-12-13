@@ -38,6 +38,7 @@ use crate::skills::{
     MAX_PUBLISH_BODY_BYTES,
 };
 use crate::store::quota::Limits;
+use crate::team_bundles::TeamBundleService;
 use crate::teams::{CreateTeamCodeRequest, CreateTeamRequest, JoinTeamRequest, TeamService};
 
 pub const MAX_BODY_BYTES: usize = 16 * 1024;
@@ -47,6 +48,7 @@ pub struct AppState {
     pub svc: Arc<AuthService>,
     pub skills: Arc<SkillsService>,
     pub teams: Arc<TeamService>,
+    pub team_bundles: Arc<TeamBundleService>,
     /// Organization LLM gateway; `None` when no `HUB_LLM_MASTER_KEY` is set.
     pub llm: Option<Arc<crate::llm::LlmGateway>>,
     pub speech: Option<Arc<crate::speech::owner::Owner>>,
@@ -148,6 +150,23 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/speech/usage", get(member_usage))
         .route("/v1/admin/speech/usage/{member}", get(admin_usage))
+        .route(
+            "/v1/orgs/{slug}/team-bundles/{bundle_id}",
+            get(crate::team_bundles::routes::get_bundle_detail)
+                .delete(crate::team_bundles::routes::delete_bundle),
+        )
+        .route(
+            "/v1/orgs/{slug}/team-bundles/{bundle_id}/versions/{version}/archive",
+            get(crate::team_bundles::routes::download_archive),
+        )
+        .route(
+            "/v1/orgs/{slug}/team-bundles/{bundle_id}/versions/{version}/yank",
+            post(crate::team_bundles::routes::yank_version),
+        )
+        .route(
+            "/v1/orgs/{slug}/team-bundles/{bundle_id}/claim",
+            post(crate::team_bundles::routes::claim_bundle),
+        )
         .route("/healthz", get(|| async { "ok" }))
         .fallback(|| async { ApiError::new(ErrorCode::NotFound) })
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -168,6 +187,27 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/orgs/{slug}/llm/anthropic/v1/messages",
             post(crate::llm::messages).layer(DefaultBodyLimit::max(llm_body_limit)),
+        )
+        // Team bundle upload routes opt out of the global 16 KiB / 30s limits and
+        // enforce their own 8 MiB / 60s bounds.
+        .merge(
+            Router::new()
+                .route(
+                    "/v1/orgs/{slug}/team-bundles",
+                    get(crate::team_bundles::routes::list_bundles)
+                        .post(crate::team_bundles::routes::create_bundle),
+                )
+                .route(
+                    "/v1/orgs/{slug}/team-bundles/{bundle_id}/versions",
+                    post(crate::team_bundles::routes::publish_version),
+                )
+                .layer(DefaultBodyLimit::max(
+                    crate::team_bundles::routes::MAX_UPLOAD_BODY_BYTES,
+                ))
+                .layer(TimeoutLayer::with_status_code(
+                    StatusCode::REQUEST_TIMEOUT,
+                    Duration::from_secs(60),
+                )),
         )
         .layer(
             TraceLayer::new_for_http()

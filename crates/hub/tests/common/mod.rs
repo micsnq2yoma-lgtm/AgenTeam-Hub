@@ -24,6 +24,7 @@ use hub::skills::{SkillsService, TrustedKeys};
 use hub::sms::FakeSms;
 use hub::store::quota::Limits;
 use hub::store::{HubStore, MemoryStore, Store};
+use hub::team_bundles::TeamBundleService;
 use hub::teams::TeamService;
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -158,6 +159,7 @@ impl Harness {
         );
         let skills = SkillsService::new(hub_store.clone(), clock.clone(), keys);
         let teams = TeamService::new(store.clone(), clock.clone(), PEPPER.to_vec());
+        let team_bundles = TeamBundleService::new(store.clone(), clock.clone());
         let app = router(AppState {
             svc: Arc::new(svc),
             speech,
@@ -166,6 +168,7 @@ impl Harness {
             speech_max_active_jobs,
             skills: Arc::new(skills),
             teams: Arc::new(teams),
+            team_bundles: Arc::new(team_bundles),
             llm,
             trust_proxy_headers: false,
         });
