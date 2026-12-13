@@ -1376,7 +1376,8 @@ impl Store for MemoryStore {
         g.ip_bans.retain(|_, b| b.banned_until >= now);
         g.tombstones.retain(|_, t| t.expires_at >= now);
         g.team_bundle_pop_nonces.retain(|_, exp| *exp >= now);
-        g.team_bundle_idempotency.retain(|_, row| row.expires_at >= now);
+        g.team_bundle_idempotency
+            .retain(|_, row| row.expires_at >= now);
         let after = g.email_codes.len()
             + g.sessions.len()
             + g.auth_challenges.len()
@@ -2544,7 +2545,11 @@ impl TeamBundleStore for MemoryStore {
                 revision: rev,
             });
         }
-        let rev = g.team_bundles.get(&bundle_id).expect("checked above").revision;
+        let rev = g
+            .team_bundles
+            .get(&bundle_id)
+            .expect("checked above")
+            .revision;
         Ok(YankVersionOutcome::Yanked {
             bundle_id,
             version,
@@ -2648,18 +2653,16 @@ impl TeamBundleStore for MemoryStore {
         actor_grant_id: Uuid,
         now: DateTime<Utc>,
     ) -> StoreResult<()> {
-        self.lock()
-            .team_bundle_events
-            .push(TeamBundleEventRecord {
-                team_id,
-                bundle_id,
-                actor_user_id: Some(actor_user_id),
-                actor_grant_id: Some(actor_grant_id),
-                action: BundleEventAction::Download,
-                version: Some(version),
-                reason: None,
-                created_at: now,
-            });
+        self.lock().team_bundle_events.push(TeamBundleEventRecord {
+            team_id,
+            bundle_id,
+            actor_user_id: Some(actor_user_id),
+            actor_grant_id: Some(actor_grant_id),
+            action: BundleEventAction::Download,
+            version: Some(version),
+            reason: None,
+            created_at: now,
+        });
         Ok(())
     }
 

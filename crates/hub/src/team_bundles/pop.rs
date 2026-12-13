@@ -78,7 +78,10 @@ pub fn verify_ed25519_signature(
 }
 
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    headers.get(name).and_then(|v| v.to_str().ok()).map(str::trim)
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
 }
 
 /// Verify Device PoP headers, Ed25519 signature, and atomically record nonce in DB.
@@ -91,8 +94,9 @@ pub async fn verify_and_consume(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<(), ApiError> {
-    let device_id_str = header_str(headers, HEADER_DEVICE_ID)
-        .ok_or_else(|| ApiError::with_message(ErrorCode::InvalidToken, "missing device id header"))?;
+    let device_id_str = header_str(headers, HEADER_DEVICE_ID).ok_or_else(|| {
+        ApiError::with_message(ErrorCode::InvalidToken, "missing device id header")
+    })?;
     let header_device_id = Uuid::parse_str(device_id_str)
         .map_err(|_| ApiError::with_message(ErrorCode::InvalidToken, "invalid device id header"))?;
     if header_device_id != ctx.device_id {
@@ -102,8 +106,9 @@ pub async fn verify_and_consume(
         ));
     }
 
-    let ts_str = header_str(headers, HEADER_TIMESTAMP)
-        .ok_or_else(|| ApiError::with_message(ErrorCode::InvalidToken, "missing timestamp header"))?;
+    let ts_str = header_str(headers, HEADER_TIMESTAMP).ok_or_else(|| {
+        ApiError::with_message(ErrorCode::InvalidToken, "missing timestamp header")
+    })?;
     let ts: i64 = ts_str
         .parse()
         .map_err(|_| ApiError::with_message(ErrorCode::InvalidToken, "invalid timestamp header"))?;
@@ -125,8 +130,9 @@ pub async fn verify_and_consume(
         ));
     }
 
-    let signature = header_str(headers, HEADER_SIGNATURE)
-        .ok_or_else(|| ApiError::with_message(ErrorCode::InvalidToken, "missing signature header"))?;
+    let signature = header_str(headers, HEADER_SIGNATURE).ok_or_else(|| {
+        ApiError::with_message(ErrorCode::InvalidToken, "missing signature header")
+    })?;
 
     let device = store
         .get_device(ctx.device_id)

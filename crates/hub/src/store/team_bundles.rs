@@ -174,7 +174,10 @@ pub struct CreatedTeamBundle {
 pub enum CreateBundleOutcome {
     Created(CreatedTeamBundle),
     SlugConflict,
-    IdempotencyReplay { status_code: i32, response_json: Value },
+    IdempotencyReplay {
+        status_code: i32,
+        response_json: Value,
+    },
     IdempotencyConflict,
 }
 
@@ -216,7 +219,10 @@ pub enum PublishVersionOutcome {
     NotFound,
     Forbidden,
     RevisionMismatch,
-    IdempotencyReplay { status_code: i32, response_json: Value },
+    IdempotencyReplay {
+        status_code: i32,
+        response_json: Value,
+    },
     IdempotencyConflict,
 }
 
@@ -233,10 +239,7 @@ pub enum YankVersionOutcome {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeleteBundleOutcome {
-    Deleted {
-        bundle_id: Uuid,
-        revision: i64,
-    },
+    Deleted { bundle_id: Uuid, revision: i64 },
     NotFound,
     Forbidden,
 }

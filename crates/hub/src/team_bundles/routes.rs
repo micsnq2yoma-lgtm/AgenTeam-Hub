@@ -138,16 +138,13 @@ async fn check_rate(
     window_secs: i64,
 ) -> Result<(), ApiError> {
     let now = st.team_bundles.clock.now();
-    let hit = st
+    if let Err(retry_after) = st
         .team_bundles
         .store
-        .rate_bucket_hit(bucket, Duration::seconds(window_secs), now)
-        .await?;
-    if hit.hits > limit {
-        return Err(ApiError::retry_after(
-            ErrorCode::RateLimited,
-            hit.retry_after_seconds,
-        ));
+        .rate_bucket_hit(bucket, limit, Duration::seconds(window_secs), now)
+        .await?
+    {
+        return Err(ApiError::retry_after(ErrorCode::RateLimited, retry_after));
     }
     Ok(())
 }
@@ -173,10 +170,7 @@ fn require_idempotency_key(headers: &HeaderMap) -> Result<String, ApiError> {
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .unwrap_or("");
-    if key.is_empty()
-        || key.len() > 128
-        || !key.bytes().all(|b| b.is_ascii_graphic())
-    {
+    if key.is_empty() || key.len() > 128 || !key.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(ApiError::with_message(
             ErrorCode::InvalidRequest,
             "Idempotency-Key header is required (1-128 printable ASCII chars)",
@@ -335,7 +329,8 @@ pub async fn get_bundle_detail(
         "currentVersionYanked": detail.current_version_yanked,
     });
     let mut resp = Json(body).into_response();
-    resp.headers_mut().insert(header::ETAG, etag_header(revision));
+    resp.headers_mut()
+        .insert(header::ETAG, etag_header(revision));
     Ok(resp)
 }
 
@@ -657,7 +652,8 @@ pub async fn yank_version(
                 "revision": revision,
             }))
             .into_response();
-            resp.headers_mut().insert(header::ETAG, etag_header(revision));
+            resp.headers_mut()
+                .insert(header::ETAG, etag_header(revision));
             Ok(resp)
         }
         YankVersionOutcome::NotFound => Err(ApiError::new(ErrorCode::NotFound)),
@@ -785,7 +781,8 @@ pub async fn claim_bundle(
                 "revision": revision,
             }))
             .into_response();
-            resp.headers_mut().insert(header::ETAG, etag_header(revision));
+            resp.headers_mut()
+                .insert(header::ETAG, etag_header(revision));
             Ok(resp)
         }
         ClaimBundleOutcome::NotFound => Err(ApiError::new(ErrorCode::NotFound)),

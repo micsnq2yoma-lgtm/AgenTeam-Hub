@@ -152,8 +152,9 @@ pub fn validate_bundle_zip(archive_bytes: &[u8]) -> Result<ValidatedBundle, Vali
             "missing agenteam-team.json in archive".into(),
         ));
     };
-    let manifest_text = std::str::from_utf8(manifest_raw)
-        .map_err(|_| ValidationError::InvalidBundle("agenteam-team.json must be valid UTF-8".into()))?;
+    let manifest_text = std::str::from_utf8(manifest_raw).map_err(|_| {
+        ValidationError::InvalidBundle("agenteam-team.json must be valid UTF-8".into())
+    })?;
     let manifest_json: Value = serde_json::from_str(manifest_text)
         .map_err(|e| ValidationError::InvalidBundle(format!("invalid manifest JSON: {e}")))?;
     let manifest: BundleManifestV1 = serde_json::from_value(manifest_json.clone())
@@ -235,7 +236,8 @@ pub fn validate_bundle_zip(archive_bytes: &[u8]) -> Result<ValidatedBundle, Vali
         }
 
         // Enforce 4096 B limit on employee IDENTITY.md.
-        if file.path.starts_with("employees/") && file.path.ends_with("/IDENTITY.md")
+        if file.path.starts_with("employees/")
+            && file.path.ends_with("/IDENTITY.md")
             && content.len() > MAX_IDENTITY_MD_BYTES
         {
             return Err(ValidationError::InvalidBundle(format!(
@@ -453,9 +455,7 @@ fn valid_identifier_token(s: &str, min_len: usize, max_len: usize) -> bool {
 }
 
 fn is_lower_sha256_hex(s: &str) -> bool {
-    s.len() == 64
-        && s.bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn has_nested_archive_magic(bytes: &[u8]) -> bool {
@@ -582,7 +582,10 @@ fn matches_hard_denylist(path: &str, segments: &[&str]) -> Option<&'static str> 
     if filename.contains("03-user.md") || filename.contains("user.md") {
         return Some("user_profile");
     }
-    if segments.iter().any(|s| s.to_ascii_lowercase().contains(".bak")) {
+    if segments
+        .iter()
+        .any(|s| s.to_ascii_lowercase().contains(".bak"))
+    {
         return Some("backup_file");
     }
 
@@ -755,7 +758,9 @@ fn contains_database_url_with_password(text: &str) -> bool {
             let start = search_from + rel + scheme.len();
             let tail = &text[start..];
             let end = tail
-                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | '>' | '`' | ','))
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | ')' | '>' | '`' | ',')
+                })
                 .unwrap_or(tail.len());
             let authority_and_path = &tail[..end];
             if let Some(at_pos) = authority_and_path.find('@') {
@@ -874,11 +879,7 @@ fn classify_secret_token(token: &str) -> Option<&'static str> {
         }
     }
     if let Some(rest) = token.strip_prefix("github_pat_") {
-        if rest.len() >= 20
-            && rest
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        {
+        if rest.len() >= 20 && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             return Some("github_token");
         }
     }
@@ -894,11 +895,7 @@ fn classify_secret_token(token: &str) -> Option<&'static str> {
     // Slack tokens
     for prefix in ["xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-"] {
         if let Some(rest) = token.strip_prefix(prefix) {
-            if rest.len() >= 16
-                && rest
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            {
+            if rest.len() >= 16 && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
                 return Some("slack_token");
             }
         }
@@ -1018,7 +1015,10 @@ mod tests {
     fn accepts_clean_bundle_with_pure_md_skill_and_optional_topic() {
         let zip = make_valid_bundle(
             &[
-                (".claude/skills/review/SKILL.md", b"# Review Skill\nSteps..."),
+                (
+                    ".claude/skills/review/SKILL.md",
+                    b"# Review Skill\nSteps...",
+                ),
                 (".claude/skills/review/rules/checklist.md", b"- Check CI"),
                 ("memory/topics/release.md", b"# Release notes"),
             ],

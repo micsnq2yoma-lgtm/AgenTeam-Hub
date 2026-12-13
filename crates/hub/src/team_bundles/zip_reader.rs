@@ -133,10 +133,14 @@ pub fn parse_strict_zip(data: &[u8]) -> Result<ParsedZip, ZipError> {
 
     for _ in 0..entry_count {
         if cursor + 46 > cd_end {
-            return Err(ZipError::Malformed("truncated central directory header".into()));
+            return Err(ZipError::Malformed(
+                "truncated central directory header".into(),
+            ));
         }
         if read_u32(data, cursor)? != SIG_CENTRAL_HEADER {
-            return Err(ZipError::Malformed("invalid central directory signature".into()));
+            return Err(ZipError::Malformed(
+                "invalid central directory signature".into(),
+            ));
         }
         let version_made_by = read_u16(data, cursor + 4)?;
         let flags = read_u16(data, cursor + 8)?;
@@ -241,9 +245,7 @@ pub fn parse_strict_zip(data: &[u8]) -> Result<ParsedZip, ZipError> {
             ));
         }
         if (local_flags & FLAG_DATA_DESCRIPTOR) == 0
-            && (local_crc != expected_crc
-                || local_comp != comp_size
-                || local_uncomp != uncomp_size)
+            && (local_crc != expected_crc || local_comp != comp_size || local_uncomp != uncomp_size)
         {
             return Err(ZipError::Malformed(
                 "local/central size or crc mismatch".into(),
@@ -261,7 +263,9 @@ pub fn parse_strict_zip(data: &[u8]) -> Result<ParsedZip, ZipError> {
             .checked_add(comp_size)
             .ok_or_else(|| ZipError::Malformed("entry data overflow".into()))?;
         if data_end > cd_start {
-            return Err(ZipError::Malformed("entry payload overlaps central directory".into()));
+            return Err(ZipError::Malformed(
+                "entry payload overlaps central directory".into(),
+            ));
         }
         if &data[local_name_start..local_name_end] != name_str.as_bytes() {
             return Err(ZipError::Malformed(
@@ -577,11 +581,9 @@ impl HuffmanTree {
             let count = i32::from(self.counts[len]);
             if code - count < first {
                 let sym_idx = (index + (code - first)) as usize;
-                return self
-                    .symbols
-                    .get(sym_idx)
-                    .copied()
-                    .ok_or_else(|| ZipError::Malformed("huffman symbol index out of range".into()));
+                return self.symbols.get(sym_idx).copied().ok_or_else(|| {
+                    ZipError::Malformed("huffman symbol index out of range".into())
+                });
             }
             index += count;
             first += count;
@@ -870,8 +872,7 @@ mod tests {
     #[test]
     fn inflates_real_fixed_and_dynamic_huffman_deflate_vectors() {
         // Generated via Node.js zlib.deflateRawSync("Hello AgenTeam Deflate!")
-        let short_comp =
-            hex::decode("f348cdc9c957704c4fcd0b494dcc5570494dcb492c49550400").unwrap();
+        let short_comp = hex::decode("f348cdc9c957704c4fcd0b494dcc5570494dcb492c49550400").unwrap();
         let short_expected = b"Hello AgenTeam Deflate!";
         assert_eq!(
             inflate_raw(&short_comp, 1024).unwrap(),
@@ -967,10 +968,8 @@ mod tests {
         ));
 
         // Duplicate entry
-        let dup_zip = build_stored_zip(&[
-            ("agenteam-team.json", b"{}"),
-            ("agenteam-team.json", b"{}"),
-        ]);
+        let dup_zip =
+            build_stored_zip(&[("agenteam-team.json", b"{}"), ("agenteam-team.json", b"{}")]);
         assert!(matches!(
             parse_strict_zip(&dup_zip),
             Err(ZipError::Malformed(_))

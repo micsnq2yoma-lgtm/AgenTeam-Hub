@@ -600,11 +600,12 @@ impl Store for PgStore {
                 .await?;
         }
 
-        let revoked_grants: Vec<Uuid> =
-            sqlx::query_scalar("SELECT grant_id FROM team_memberships WHERE user_id = $1 FOR UPDATE")
-                .bind(user_id)
-                .fetch_all(&mut *tx)
-                .await?;
+        let revoked_grants: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT grant_id FROM team_memberships WHERE user_id = $1 FOR UPDATE",
+        )
+        .bind(user_id)
+        .fetch_all(&mut *tx)
+        .await?;
         for grant_id in revoked_grants {
             freeze_bundles_for_grant_tx(&mut tx, grant_id, Some(user_id), "account_deleted", now)
                 .await?;

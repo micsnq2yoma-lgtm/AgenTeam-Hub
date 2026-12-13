@@ -20,7 +20,9 @@ use hub::crypto::token_digest;
 use hub::service::AuthPolicy;
 use hub::store::team_bundles::{BundleEventAction, BundleStatus};
 use hub::store::{HubStore, MemoryStore, NewTokens, PgStore, Platform, Store};
-use hub::team_bundles::pop::{self, HEADER_DEVICE_ID, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP};
+use hub::team_bundles::pop::{
+    self, HEADER_DEVICE_ID, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP,
+};
 use hub::team_bundles::zip_reader::{build_raw_zip, build_stored_zip, crc32_ieee, RawZipEntry};
 use hub::teams::TeamRole;
 use serde_json::{json, Value};
@@ -202,7 +204,13 @@ async fn signed_raw(
     let resp = h.app.clone().oneshot(req).await.unwrap();
     let status = resp.status();
     let headers = resp.headers().clone();
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes().to_vec();
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .to_vec();
     (status, headers, bytes)
 }
 
@@ -322,7 +330,10 @@ async fn run_full_lifecycle_suite(hub_store: Arc<dyn HubStore>, org_slug: &str) 
     let zip_v1 = build_bundle_zip(
         "agenteam-core",
         "AgenTeam Core Squad",
-        &[(".claude/skills/code-review/SKILL.md", b"# Code Review\nCheck tests.")],
+        &[(
+            ".claude/skills/code-review/SKILL.md",
+            b"# Code Review\nCheck tests.",
+        )],
         false,
     );
     let (st, headers, body) = signed_raw(
@@ -338,7 +349,12 @@ async fn run_full_lifecycle_suite(hub_store: Arc<dyn HubStore>, org_slug: &str) 
         0,
     )
     .await;
-    assert_eq!(st, StatusCode::CREATED, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
     assert_eq!(headers.get("etag").unwrap(), "\"1\"");
     let created = parse_json(&body);
     let bundle_id = Uuid::parse_str(created["bundleId"].as_str().unwrap()).unwrap();
@@ -519,7 +535,12 @@ async fn run_full_lifecycle_suite(hub_store: Arc<dyn HubStore>, org_slug: &str) 
         0,
     )
     .await;
-    assert_eq!(st, StatusCode::CREATED, "{}", String::from_utf8_lossy(&v2_body));
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&v2_body)
+    );
     assert_eq!(v2_headers.get("etag").unwrap(), "\"2\"");
     assert_eq!(parse_json(&v2_body)["version"], 2);
     assert_eq!(parse_json(&v2_body)["revision"], 2);
@@ -587,7 +608,12 @@ async fn run_full_lifecycle_suite(hub_store: Arc<dyn HubStore>, org_slug: &str) 
         0,
     )
     .await;
-    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&claim_body));
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&claim_body)
+    );
     assert_eq!(claim_headers.get("etag").unwrap(), "\"4\"");
     assert_eq!(parse_json(&claim_body)["status"], "active");
     assert_eq!(
@@ -755,7 +781,11 @@ async fn run_full_lifecycle_suite(hub_store: Arc<dyn HubStore>, org_slug: &str) 
     assert_eq!(st_reuse, StatusCode::CREATED);
 
     // Removing bob via admin remove_team_member also atomically freezes bob's active bundle.
-    assert!(h.store.remove_team_member(team.id, bob.user_id).await.unwrap());
+    assert!(h
+        .store
+        .remove_team_member(team.id, bob.user_id)
+        .await
+        .unwrap());
     let (items, _) = h.store.list_team_bundles(team.id, 10, 0).await.unwrap();
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].status, BundleStatus::Frozen);
