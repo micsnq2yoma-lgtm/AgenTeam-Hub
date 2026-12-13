@@ -202,8 +202,18 @@ mod tests {
             "",
             "",
         );
-        assert_eq!(canonical.lines().count(), 8);
-        assert!(!canonical.ends_with('\n'));
+        assert_eq!(canonical.split('\n').count(), 8);
+        let canonical_non_empty = canonical_string(
+            "POST",
+            "/v1/orgs/agenteam-dev/team-bundles",
+            "1797120000",
+            "0123456789abcdef0123456789abcdef",
+            &empty_hash,
+            "\"1\"",
+            "idem-key-1",
+        );
+        assert_eq!(canonical_non_empty.split('\n').count(), 8);
+        assert!(!canonical_non_empty.ends_with('\n'));
         let sig = URL_SAFE_NO_PAD.encode(sk.sign(canonical.as_bytes()).to_bytes());
         assert!(verify_ed25519_signature(
             sk.verifying_key().as_bytes(),
