@@ -190,21 +190,17 @@ pub fn router(state: AppState) -> Router {
         )
         // Team bundle upload routes opt out of the global 16 KiB / 30s limits and
         // enforce their own 8 MiB / 60s bounds.
-        .route(
-            "/v1/orgs/{slug}/team-bundles",
-            get(crate::team_bundles::routes::list_bundles)
-                .post(crate::team_bundles::routes::create_bundle)
-                .layer(DefaultBodyLimit::max(
-                    crate::team_bundles::routes::MAX_UPLOAD_BODY_BYTES,
-                ))
-                .layer(TimeoutLayer::with_status_code(
-                    StatusCode::REQUEST_TIMEOUT,
-                    Duration::from_secs(60),
-                )),
-        )
-        .route(
-            "/v1/orgs/{slug}/team-bundles/{bundle_id}/versions",
-            post(crate::team_bundles::routes::publish_version)
+        .merge(
+            Router::new()
+                .route(
+                    "/v1/orgs/{slug}/team-bundles",
+                    get(crate::team_bundles::routes::list_bundles)
+                        .post(crate::team_bundles::routes::create_bundle),
+                )
+                .route(
+                    "/v1/orgs/{slug}/team-bundles/{bundle_id}/versions",
+                    post(crate::team_bundles::routes::publish_version),
+                )
                 .layer(DefaultBodyLimit::max(
                     crate::team_bundles::routes::MAX_UPLOAD_BODY_BYTES,
                 ))
