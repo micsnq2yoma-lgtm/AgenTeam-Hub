@@ -21,6 +21,10 @@
 		# (/v1/orgs/{slug}/llm/anthropic/v1/messages) is matched.
 		path_regexp "^/v1/orgs/[^/]+/llm/"
 	}
+	@teamBundleUpload {
+		method POST
+		path_regexp "^/v1/orgs/[^/]+/team-bundles(/[^/]+/versions)?$"
+	}
 	# Caddy overwrites X-Forwarded-For from untrusted clients, so the rightmost
 	# entry Hub sees is the real client IP (hub.toml: trust_proxy_headers = true).
 	handle @speechUpload {
@@ -54,6 +58,12 @@
 				read_timeout 600s
 			}
 		}
+	}
+	handle @teamBundleUpload {
+		request_body {
+			max_size 10MB
+		}
+		reverse_proxy hub:8080
 	}
 	handle {
 		request_body {

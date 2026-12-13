@@ -17,6 +17,12 @@ use super::llm::{
 use super::quota::{
     month, transition, Admission, Checkpoint, Limits, QuotaEvent, QuotaStore, Reservation, Usage,
 };
+use super::team_bundles::{
+    BundleEventAction, BundleStatus, ClaimBundleOutcome, CreateBundleOutcome, CreatedTeamBundle,
+    CreatedTeamBundleVersion, DeleteBundleOutcome, NewTeamBundle, NewTeamBundleVersion,
+    PublishVersionOutcome, TeamBundleArchive, TeamBundleDetail, TeamBundleEventRecord,
+    TeamBundleStore, TeamBundleSummary, TeamMemberContext, YankVersionOutcome,
+};
 use super::{
     AvatarMeta, DeleteAccountOutcome, Device, EmailCode, IdentityRecord, Invite, JoinTeamOutcome,
     LeaveTeamOutcome, LoginOutcome, NewAvatar, NewTokens, Platform, Profile, RateHit,
@@ -591,6 +597,16 @@ impl Store for PgStore {
             sqlx::query("DELETE FROM speech_blobs WHERE job_id = ANY($1)")
                 .bind(&speech_job_ids)
                 .execute(&mut *tx)
+                .await?;
+        }
+
+        let revoked_grants: Vec<Uuid> =
+            sqlx::query_scalar("SELECT grant_id FROM team_memberships WHERE user_id = $1 FOR UPDATE")
+                .bind(user_id)
+                .fetch_all(&mut *tx)
+                .await?;
+        for grant_id in revoked_grants {
+            freeze_bundles_for_grant_tx(&mut tx, grant_id, Some(user_id), "account_deleted", now)
                 .await?;
         }
 
@@ -1379,14 +1395,15 @@ impl Store for PgStore {
 
     async fn leave_team(&self, user_id: Uuid, team_id: Uuid) -> StoreResult<LeaveTeamOutcome> {
         let mut tx = self.pool.begin().await?;
-        let role: Option<String> = sqlx::query_scalar(
-            "SELECT role FROM team_memberships WHERE team_id = $1 AND user_id = $2 FOR UPDATE",
+        let row: Option<(String, Uuid)> = sqlx::query_as(
+            "SELECT role, grant_id FROM team_memberships
+             WHERE team_id = $1 AND user_id = $2 FOR UPDATE",
         )
         .bind(team_id)
         .bind(user_id)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some(role) = role else {
+        let Some((role, grant_id)) = row else {
             tx.rollback().await?;
             return Ok(LeaveTeamOutcome::NotMember);
         };
@@ -1408,6 +1425,8 @@ impl Store for PgStore {
             .bind(team_id)
             .bind(user_id)
             .execute(&mut *tx)
+            .await?;
+        freeze_bundles_for_grant_tx(&mut tx, grant_id, Some(user_id), "member_left", Utc::now())
             .await?;
         tx.commit().await?;
         Ok(LeaveTeamOutcome::Left)
@@ -1475,12 +1494,23 @@ impl Store for PgStore {
     }
 
     async fn remove_team_member(&self, team_id: Uuid, user_id: Uuid) -> StoreResult<bool> {
-        let r = sqlx::query("DELETE FROM team_memberships WHERE team_id = $1 AND user_id = $2")
-            .bind(team_id)
-            .bind(user_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(r.rows_affected() == 1)
+        let mut tx = self.pool.begin().await?;
+        let grant_id: Option<Uuid> = sqlx::query_scalar(
+            "DELETE FROM team_memberships
+             WHERE team_id = $1 AND user_id = $2
+             RETURNING grant_id",
+        )
+        .bind(team_id)
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(grant_id) = grant_id else {
+            tx.rollback().await?;
+            return Ok(false);
+        };
+        freeze_bundles_for_grant_tx(&mut tx, grant_id, None, "member_removed", Utc::now()).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn is_team_member(&self, user_id: Uuid, team_id: Uuid) -> StoreResult<bool> {
@@ -1559,7 +1589,17 @@ impl Store for PgStore {
             .execute(&self.pool)
             .await?
             .rows_affected();
-        Ok(a + b + c + d + e + f)
+        let g = sqlx::query("DELETE FROM team_bundle_pop_nonces WHERE expires_at < $1")
+            .bind(now)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        let h = sqlx::query("DELETE FROM team_bundle_idempotency WHERE expires_at < $1")
+            .bind(now)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        Ok(a + b + c + d + e + f + g + h)
     }
 }
 
@@ -2792,5 +2832,907 @@ impl LlmStore for PgStore {
             return Ok(None);
         };
         Ok(row.try_get::<Option<Vec<u8>>, _>("device_pubkey")?)
+    }
+}
+
+async fn freeze_bundles_for_grant_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    grant_id: Uuid,
+    actor_user_id: Option<Uuid>,
+    reason: &str,
+    now: DateTime<Utc>,
+) -> StoreResult<()> {
+    let frozen_rows: Vec<(Uuid, Uuid, i32)> = sqlx::query_as(
+        "UPDATE org_team_bundles
+         SET status = 'frozen', revision = revision + 1, updated_at = $2
+         WHERE owner_grant_id = $1 AND status = 'active'
+         RETURNING id, team_id, current_version",
+    )
+    .bind(grant_id)
+    .bind(now)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    for (bundle_id, team_id, version) in frozen_rows {
+        sqlx::query(
+            "INSERT INTO org_team_bundle_events
+             (team_id, bundle_id, actor_user_id, actor_grant_id, action, version, reason, created_at)
+             VALUES ($1, $2, $3, $4, 'freeze', $5, $6, $7)",
+        )
+        .bind(team_id)
+        .bind(bundle_id)
+        .bind(actor_user_id)
+        .bind(grant_id)
+        .bind(version)
+        .bind(reason)
+        .bind(now)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+fn is_unique_violation(err: &sqlx::Error) -> bool {
+    match err {
+        sqlx::Error::Database(db_err) => db_err.code().as_deref() == Some("23505"),
+        _ => false,
+    }
+}
+
+#[async_trait]
+impl TeamBundleStore for PgStore {
+    async fn consume_team_bundle_pop_nonce(
+        &self,
+        device_id: Uuid,
+        nonce: &str,
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> StoreResult<bool> {
+        let res = sqlx::query(
+            "INSERT INTO team_bundle_pop_nonces (device_id, nonce, expires_at)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (device_id, nonce) DO UPDATE
+               SET expires_at = EXCLUDED.expires_at
+               WHERE team_bundle_pop_nonces.expires_at <= $4",
+        )
+        .bind(device_id)
+        .bind(nonce)
+        .bind(expires_at)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    async fn resolve_team_membership_by_slug(
+        &self,
+        slug: &str,
+        user_id: Uuid,
+    ) -> StoreResult<Option<TeamMemberContext>> {
+        let row = sqlx::query(
+            "SELECT t.id AS team_id, t.slug AS team_slug, m.role, m.grant_id
+             FROM teams t
+             JOIN team_memberships m ON m.team_id = t.id
+             WHERE t.slug = $1 AND t.archived_at IS NULL AND m.user_id = $2",
+        )
+        .bind(slug)
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let role_str: String = row.try_get("role")?;
+        let role = TeamRole::parse(&role_str)
+            .ok_or_else(|| anyhow::anyhow!("bad team role in db: {role_str}"))?;
+        Ok(Some(TeamMemberContext {
+            team_id: row.try_get("team_id")?,
+            team_slug: row.try_get("team_slug")?,
+            user_id,
+            role,
+            grant_id: row.try_get("grant_id")?,
+        }))
+    }
+
+    async fn list_team_bundles(
+        &self,
+        team_id: Uuid,
+        limit: i64,
+        offset: i64,
+    ) -> StoreResult<(Vec<TeamBundleSummary>, i64)> {
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM org_team_bundles
+             WHERE team_id = $1 AND status <> 'deleted'",
+        )
+        .bind(team_id)
+        .fetch_one(&self.pool)
+        .await?;
+
+        let rows = sqlx::query(
+            "SELECT b.id, b.slug, b.title, b.description, b.icon_key,
+                    b.owner_user_id, u.display_name AS owner_name,
+                    b.status, b.current_version, b.revision, b.updated_at
+             FROM org_team_bundles b
+             LEFT JOIN users u ON u.id = b.owner_user_id
+             WHERE b.team_id = $1 AND b.status <> 'deleted'
+             ORDER BY b.updated_at DESC, b.id ASC
+             LIMIT $2 OFFSET $3",
+        )
+        .bind(team_id)
+        .bind(limit.max(0))
+        .bind(offset.max(0))
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut items = Vec::with_capacity(rows.len());
+        for row in rows {
+            let status_str: String = row.try_get("status")?;
+            let status = BundleStatus::parse(&status_str)
+                .ok_or_else(|| anyhow::anyhow!("bad bundle status in db: {status_str}"))?;
+            items.push(TeamBundleSummary {
+                id: row.try_get("id")?,
+                slug: row.try_get("slug")?,
+                title: row.try_get("title")?,
+                description: row.try_get("description")?,
+                icon_key: row.try_get("icon_key")?,
+                owner_user_id: row.try_get("owner_user_id")?,
+                owner_name: row.try_get("owner_name")?,
+                status,
+                current_version: row.try_get("current_version")?,
+                revision: row.try_get("revision")?,
+                updated_at: row.try_get("updated_at")?,
+            });
+        }
+        Ok((items, total))
+    }
+
+    async fn get_team_bundle_detail(
+        &self,
+        team_id: Uuid,
+        bundle_id: Uuid,
+    ) -> StoreResult<Option<TeamBundleDetail>> {
+        let row = sqlx::query(
+            "SELECT b.id, b.slug, b.title, b.description, b.icon_key,
+                    b.owner_user_id, b.owner_grant_id, u.display_name AS owner_name,
+                    b.status, b.current_version, b.revision, b.created_at, b.updated_at,
+                    v.manifest_json, v.manifest_sha256, v.archive_sha256,
+                    v.archive_size, v.unpacked_size, v.file_count,
+                    (v.yanked_at IS NOT NULL) AS current_version_yanked
+             FROM org_team_bundles b
+             JOIN org_team_bundle_versions v
+               ON v.bundle_id = b.id AND v.version = b.current_version
+             LEFT JOIN users u ON u.id = b.owner_user_id
+             WHERE b.team_id = $1 AND b.id = $2 AND b.status <> 'deleted'",
+        )
+        .bind(team_id)
+        .bind(bundle_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let status_str: String = row.try_get("status")?;
+        let status = BundleStatus::parse(&status_str)
+            .ok_or_else(|| anyhow::anyhow!("bad bundle status in db: {status_str}"))?;
+        Ok(Some(TeamBundleDetail {
+            summary: TeamBundleSummary {
+                id: row.try_get("id")?,
+                slug: row.try_get("slug")?,
+                title: row.try_get("title")?,
+                description: row.try_get("description")?,
+                icon_key: row.try_get("icon_key")?,
+                owner_user_id: row.try_get("owner_user_id")?,
+                owner_name: row.try_get("owner_name")?,
+                status,
+                current_version: row.try_get("current_version")?,
+                revision: row.try_get("revision")?,
+                updated_at: row.try_get("updated_at")?,
+            },
+            owner_grant_id: row.try_get("owner_grant_id")?,
+            created_at: row.try_get("created_at")?,
+            manifest_json: row.try_get("manifest_json")?,
+            manifest_sha256: row.try_get("manifest_sha256")?,
+            archive_sha256: row.try_get("archive_sha256")?,
+            archive_size: row.try_get("archive_size")?,
+            unpacked_size: row.try_get("unpacked_size")?,
+            file_count: row.try_get("file_count")?,
+            current_version_yanked: row.try_get("current_version_yanked")?,
+        }))
+    }
+
+    async fn get_team_bundle_archive(
+        &self,
+        team_id: Uuid,
+        bundle_id: Uuid,
+        version: i32,
+    ) -> StoreResult<Option<TeamBundleArchive>> {
+        let row = sqlx::query(
+            "SELECT b.id AS bundle_id, b.status, v.version,
+                    v.manifest_sha256, v.archive_sha256,
+                    (v.yanked_at IS NOT NULL) AS yanked,
+                    p.archive_bytes
+             FROM org_team_bundles b
+             JOIN org_team_bundle_versions v
+               ON v.bundle_id = b.id AND v.version = $3
+             JOIN org_team_bundle_payloads p
+               ON p.version_id = v.id
+             WHERE b.team_id = $1 AND b.id = $2",
+        )
+        .bind(team_id)
+        .bind(bundle_id)
+        .bind(version)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let status_str: String = row.try_get("status")?;
+        let bundle_status = BundleStatus::parse(&status_str)
+            .ok_or_else(|| anyhow::anyhow!("bad bundle status in db: {status_str}"))?;
+        Ok(Some(TeamBundleArchive {
+            bundle_id: row.try_get("bundle_id")?,
+            version: row.try_get("version")?,
+            archive_bytes: row.try_get("archive_bytes")?,
+            manifest_sha256: row.try_get("manifest_sha256")?,
+            archive_sha256: row.try_get("archive_sha256")?,
+            yanked: row.try_get("yanked")?,
+            bundle_status,
+        }))
+    }
+
+    async fn create_team_bundle(&self, input: NewTeamBundle) -> StoreResult<CreateBundleOutcome> {
+        let mut tx = self.pool.begin().await?;
+        let existing_idem = sqlx::query(
+            "SELECT request_sha256, status_code, response_json, expires_at
+             FROM team_bundle_idempotency
+             WHERE team_id = $1 AND actor_user_id = $2
+               AND operation = 'create_bundle' AND idempotency_key = $3
+             FOR UPDATE",
+        )
+        .bind(input.team_id)
+        .bind(input.owner_user_id)
+        .bind(&input.idempotency_key)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(row) = existing_idem {
+            let expires_at: DateTime<Utc> = row.try_get("expires_at")?;
+            if expires_at > input.now {
+                let req_hash: String = row.try_get("request_sha256")?;
+                let status_code: i32 = row.try_get("status_code")?;
+                let response_json: serde_json::Value = row.try_get("response_json")?;
+                tx.rollback().await?;
+                if req_hash == input.idempotency_request_sha256 {
+                    return Ok(CreateBundleOutcome::IdempotencyReplay {
+                        status_code,
+                        response_json,
+                    });
+                }
+                return Ok(CreateBundleOutcome::IdempotencyConflict);
+            }
+        }
+
+        let bundle_id = Uuid::new_v4();
+        let insert_bundle = sqlx::query(
+            "INSERT INTO org_team_bundles
+             (id, team_id, slug, title, description, icon_key,
+              owner_user_id, owner_grant_id, status, current_version, revision,
+              created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'active', 1, 1, $9, $9)",
+        )
+        .bind(bundle_id)
+        .bind(input.team_id)
+        .bind(&input.slug)
+        .bind(&input.title)
+        .bind(&input.description)
+        .bind(&input.icon_key)
+        .bind(input.owner_user_id)
+        .bind(input.owner_grant_id)
+        .bind(input.now)
+        .execute(&mut *tx)
+        .await;
+        if let Err(err) = insert_bundle {
+            if is_unique_violation(&err) {
+                tx.rollback().await?;
+                return Ok(CreateBundleOutcome::SlugConflict);
+            }
+            return Err(err.into());
+        }
+
+        let version_id = Uuid::new_v4();
+        let archive_size = input.archive_bytes.len() as i64;
+        sqlx::query(
+            "INSERT INTO org_team_bundle_versions
+             (id, bundle_id, version, manifest_json, manifest_sha256, archive_sha256,
+              archive_size, unpacked_size, file_count, published_by, published_grant_id,
+              created_at)
+             VALUES ($1, $2, 1, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+        )
+        .bind(version_id)
+        .bind(bundle_id)
+        .bind(&input.manifest_json)
+        .bind(&input.manifest_sha256)
+        .bind(&input.archive_sha256)
+        .bind(archive_size)
+        .bind(input.unpacked_size)
+        .bind(input.file_count)
+        .bind(input.owner_user_id)
+        .bind(input.owner_grant_id)
+        .bind(input.now)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO org_team_bundle_payloads (version_id, archive_bytes)
+             VALUES ($1, $2)",
+        )
+        .bind(version_id)
+        .bind(&input.archive_bytes)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO org_team_bundle_events
+             (team_id, bundle_id, actor_user_id, actor_grant_id, action, version, reason, created_at)
+             VALUES ($1, $2, $3, $4, 'publish', 1, NULL, $5)",
+        )
+        .bind(input.team_id)
+        .bind(bundle_id)
+        .bind(input.owner_user_id)
+        .bind(input.owner_grant_id)
+        .bind(input.now)
+        .execute(&mut *tx)
+        .await?;
+
+        let created = CreatedTeamBundle {
+            bundle_id,
+            slug: input.slug,
+            title: input.title,
+            version: 1,
+            revision: 1,
+            manifest_sha256: input.manifest_sha256,
+            archive_sha256: input.archive_sha256,
+        };
+        let response_json = serde_json::json!({
+            "bundleId": created.bundle_id,
+            "slug": created.slug,
+            "title": created.title,
+            "version": created.version,
+            "revision": created.revision,
+            "manifestSha256": created.manifest_sha256,
+            "archiveSha256": created.archive_sha256,
+        });
+        sqlx::query(
+            "INSERT INTO team_bundle_idempotency
+             (team_id, actor_user_id, operation, idempotency_key,
+              request_sha256, status_code, response_json, expires_at, created_at)
+             VALUES ($1, $2, 'create_bundle', $3, $4, 201, $5, $6, $7)
+             ON CONFLICT (team_id, actor_user_id, operation, idempotency_key) DO UPDATE
+               SET request_sha256 = EXCLUDED.request_sha256,
+                   status_code = EXCLUDED.status_code,
+                   response_json = EXCLUDED.response_json,
+                   expires_at = EXCLUDED.expires_at,
+                   created_at = EXCLUDED.created_at",
+        )
+        .bind(input.team_id)
+        .bind(input.owner_user_id)
+        .bind(&input.idempotency_key)
+        .bind(&input.idempotency_request_sha256)
+        .bind(&response_json)
+        .bind(input.idempotency_expires_at)
+        .bind(input.now)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(CreateBundleOutcome::Created(created))
+    }
+
+    async fn publish_team_bundle_version(
+        &self,
+        input: NewTeamBundleVersion,
+    ) -> StoreResult<PublishVersionOutcome> {
+        let mut tx = self.pool.begin().await?;
+        let op = format!("publish_version:{}", input.bundle_id);
+        let existing_idem = sqlx::query(
+            "SELECT request_sha256, status_code, response_json, expires_at
+             FROM team_bundle_idempotency
+             WHERE team_id = $1 AND actor_user_id = $2
+               AND operation = $3 AND idempotency_key = $4
+             FOR UPDATE",
+        )
+        .bind(input.team_id)
+        .bind(input.actor_user_id)
+        .bind(&op)
+        .bind(&input.idempotency_key)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(row) = existing_idem {
+            let expires_at: DateTime<Utc> = row.try_get("expires_at")?;
+            if expires_at > input.now {
+                let req_hash: String = row.try_get("request_sha256")?;
+                let status_code: i32 = row.try_get("status_code")?;
+                let response_json: serde_json::Value = row.try_get("response_json")?;
+                tx.rollback().await?;
+                if req_hash == input.idempotency_request_sha256 {
+                    return Ok(PublishVersionOutcome::IdempotencyReplay {
+                        status_code,
+                        response_json,
+                    });
+                }
+                return Ok(PublishVersionOutcome::IdempotencyConflict);
+            }
+        }
+
+        let row = sqlx::query(
+            "SELECT owner_user_id, owner_grant_id, status, current_version, revision
+             FROM org_team_bundles
+             WHERE team_id = $1 AND id = $2
+             FOR UPDATE",
+        )
+        .bind(input.team_id)
+        .bind(input.bundle_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            tx.rollback().await?;
+            return Ok(PublishVersionOutcome::NotFound);
+        };
+        let status_str: String = row.try_get("status")?;
+        let status = BundleStatus::parse(&status_str)
+            .ok_or_else(|| anyhow::anyhow!("bad bundle status in db: {status_str}"))?;
+        if status == BundleStatus::Deleted {
+            tx.rollback().await?;
+            return Ok(PublishVersionOutcome::NotFound);
+        }
+        let owner_user_id: Uuid = row.try_get("owner_user_id")?;
+        let owner_grant_id: Uuid = row.try_get("owner_grant_id")?;
+        if status != BundleStatus::Active
+            || owner_user_id != input.actor_user_id
+            || owner_grant_id != input.actor_grant_id
+        {
+            tx.rollback().await?;
+            return Ok(PublishVersionOutcome::Forbidden);
+        }
+        let current_version: i32 = row.try_get("current_version")?;
+        let revision: i64 = row.try_get("revision")?;
+        if revision != input.expected_revision {
+            tx.rollback().await?;
+            return Ok(PublishVersionOutcome::RevisionMismatch);
+        }
+
+        let next_version = current_version + 1;
+        let next_revision = revision + 1;
+        sqlx::query(
+            "UPDATE org_team_bundles
+             SET title = $3, description = $4, icon_key = $5,
+                 current_version = $6, revision = $7, updated_at = $8
+             WHERE id = $1 AND team_id = $2",
+        )
+        .bind(input.bundle_id)
+        .bind(input.team_id)
+        .bind(&input.title)
+        .bind(&input.description)
+        .bind(&input.icon_key)
+        .bind(next_version)
+        .bind(next_revision)
+        .bind(input.now)
+        .execute(&mut *tx)
+        .await?;
+
+        let version_id = Uuid::new_v4();
+        let archive_size = input.archive_bytes.len() as i64;
+        sqlx::query(
+            "INSERT INTO org_team_bundle_versions
+             (id, bundle_id, version, manifest_json, manifest_sha256, archive_sha256,
+              archive_size, unpacked_size, file_count, published_by, published_grant_id,
+              created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+        )
+        .bind(version_id)
+        .bind(input.bundle_id)
+        .bind(next_version)
+        .bind(&input.manifest_json)
+        .bind(&input.manifest_sha256)
+        .bind(&input.archive_sha256)
+        .bind(archive_size)
+        .bind(input.unpacked_size)
+        .bind(input.file_count)
+        .bind(input.actor_user_id)
+        .bind(input.actor_grant_id)
+        .bind(input.now)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO org_team_bundle_payloads (version_id, archive_bytes)
+             VALUES ($1, $2)",
+        )
+        .bind(version_id)
+        .bind(&input.archive_bytes)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO org_team_bundle_events
+             (team_id, bundle_id, actor_user_id, actor_grant_id, action, version, reason, created_at)
+             VALUES ($1, $2, $3, $4, 'publish_version', $5, NULL, $6)",
+        )
+        .bind(input.team_id)
+        .bind(input.bundle_id)
+        .bind(input.actor_user_id)
+        .bind(input.actor_grant_id)
+        .bind(next_version)
+        .bind(input.now)
+        .execute(&mut *tx)
+        .await?;
+
+        let created = CreatedTeamBundleVersion {
+            bundle_id: input.bundle_id,
+            version: next_version,
+            revision: next_revision,
+            manifest_sha256: input.manifest_sha256,
+            archive_sha256: input.archive_sha256,
+        };
+        let response_json = serde_json::json!({
+            "bundleId": created.bundle_id,
+            "version": created.version,
+            "revision": created.revision,
+            "manifestSha256": created.manifest_sha256,
+            "archiveSha256": created.archive_sha256,
+        });
+        sqlx::query(
+            "INSERT INTO team_bundle_idempotency
+             (team_id, actor_user_id, operation, idempotency_key,
+              request_sha256, status_code, response_json, expires_at, created_at)
+             VALUES ($1, $2, $3, $4, $5, 201, $6, $7, $8)
+             ON CONFLICT (team_id, actor_user_id, operation, idempotency_key) DO UPDATE
+               SET request_sha256 = EXCLUDED.request_sha256,
+                   status_code = EXCLUDED.status_code,
+                   response_json = EXCLUDED.response_json,
+                   expires_at = EXCLUDED.expires_at,
+                   created_at = EXCLUDED.created_at",
+        )
+        .bind(input.team_id)
+        .bind(input.actor_user_id)
+        .bind(&op)
+        .bind(&input.idempotency_key)
+        .bind(&input.idempotency_request_sha256)
+        .bind(&response_json)
+        .bind(input.idempotency_expires_at)
+        .bind(input.now)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(PublishVersionOutcome::Published(created))
+    }
+
+    async fn yank_team_bundle_version(
+        &self,
+        team_id: Uuid,
+        bundle_id: Uuid,
+        version: i32,
+        actor_user_id: Uuid,
+        actor_grant_id: Uuid,
+        is_admin: bool,
+        reason: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> StoreResult<YankVersionOutcome> {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query(
+            "SELECT owner_user_id, owner_grant_id, status, revision
+             FROM org_team_bundles
+             WHERE team_id = $1 AND id = $2
+             FOR UPDATE",
+        )
+        .bind(team_id)
+        .bind(bundle_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            tx.rollback().await?;
+            return Ok(YankVersionOutcome::NotFound);
+        };
+        let status_str: String = row.try_get("status")?;
+        let status = BundleStatus::parse(&status_str)
+            .ok_or_else(|| anyhow::anyhow!("bad bundle status in db: {status_str}"))?;
+        if status == BundleStatus::Deleted {
+            tx.rollback().await?;
+            return Ok(YankVersionOutcome::NotFound);
+        }
+        let owner_user_id: Uuid = row.try_get("owner_user_id")?;
+        let owner_grant_id: Uuid = row.try_get("owner_grant_id")?;
+        let is_owner = status == BundleStatus::Active
+            && owner_user_id == actor_user_id
+            && owner_grant_id == actor_grant_id;
+        if !is_admin && !is_owner {
+            tx.rollback().await?;
+            return Ok(YankVersionOutcome::Forbidden);
+        }
+        let revision: i64 = row.try_get("revision")?;
+
+        let ver_row = sqlx::query(
+            "SELECT yanked_at FROM org_team_bundle_versions
+             WHERE bundle_id = $1 AND version = $2
+             FOR UPDATE",
+        )
+        .bind(bundle_id)
+        .bind(version)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(ver_row) = ver_row else {
+            tx.rollback().await?;
+            return Ok(YankVersionOutcome::NotFound);
+        };
+        let already_yanked: Option<DateTime<Utc>> = ver_row.try_get("yanked_at")?;
+        if already_yanked.is_some() {
+            tx.commit().await?;
+            return Ok(YankVersionOutcome::Yanked {
+                bundle_id,
+                version,
+                revision,
+            });
+        }
+
+        let next_revision = revision + 1;
+        sqlx::query(
+            "UPDATE org_team_bundle_versions
+             SET yanked_at = $3, yank_reason = $4
+             WHERE bundle_id = $1 AND version = $2",
+        )
+        .bind(bundle_id)
+        .bind(version)
+        .bind(now)
+        .bind(reason)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "UPDATE org_team_bundles
+             SET revision = $3, updated_at = $4
+             WHERE id = $1 AND team_id = $2",
+        )
+        .bind(bundle_id)
+        .bind(team_id)
+        .bind(next_revision)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO org_team_bundle_events
+             (team_id, bundle_id, actor_user_id, actor_grant_id, action, version, reason, created_at)
+             VALUES ($1, $2, $3, $4, 'yank', $5, $6, $7)",
+        )
+        .bind(team_id)
+        .bind(bundle_id)
+        .bind(actor_user_id)
+        .bind(actor_grant_id)
+        .bind(version)
+        .bind(reason)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(YankVersionOutcome::Yanked {
+            bundle_id,
+            version,
+            revision: next_revision,
+        })
+    }
+
+    async fn delete_team_bundle(
+        &self,
+        team_id: Uuid,
+        bundle_id: Uuid,
+        actor_user_id: Uuid,
+        actor_grant_id: Uuid,
+        is_admin: bool,
+        reason: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> StoreResult<DeleteBundleOutcome> {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query(
+            "SELECT owner_user_id, owner_grant_id, status, current_version, revision
+             FROM org_team_bundles
+             WHERE team_id = $1 AND id = $2
+             FOR UPDATE",
+        )
+        .bind(team_id)
+        .bind(bundle_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            tx.rollback().await?;
+            return Ok(DeleteBundleOutcome::NotFound);
+        };
+        let status_str: String = row.try_get("status")?;
+        let status = BundleStatus::parse(&status_str)
+            .ok_or_else(|| anyhow::anyhow!("bad bundle status in db: {status_str}"))?;
+        if status == BundleStatus::Deleted {
+            tx.rollback().await?;
+            return Ok(DeleteBundleOutcome::NotFound);
+        }
+        let owner_user_id: Uuid = row.try_get("owner_user_id")?;
+        let owner_grant_id: Uuid = row.try_get("owner_grant_id")?;
+        let is_owner = status == BundleStatus::Active
+            && owner_user_id == actor_user_id
+            && owner_grant_id == actor_grant_id;
+        if !is_admin && !is_owner {
+            tx.rollback().await?;
+            return Ok(DeleteBundleOutcome::Forbidden);
+        }
+        let current_version: i32 = row.try_get("current_version")?;
+        let next_revision = row.try_get::<i64, _>("revision")? + 1;
+
+        sqlx::query(
+            "UPDATE org_team_bundles
+             SET status = 'deleted', revision = $3, updated_at = $4
+             WHERE id = $1 AND team_id = $2",
+        )
+        .bind(bundle_id)
+        .bind(team_id)
+        .bind(next_revision)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO org_team_bundle_events
+             (team_id, bundle_id, actor_user_id, actor_grant_id, action, version, reason, created_at)
+             VALUES ($1, $2, $3, $4, 'delete', $5, $6, $7)",
+        )
+        .bind(team_id)
+        .bind(bundle_id)
+        .bind(actor_user_id)
+        .bind(actor_grant_id)
+        .bind(current_version)
+        .bind(reason)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(DeleteBundleOutcome::Deleted {
+            bundle_id,
+            revision: next_revision,
+        })
+    }
+
+    async fn claim_team_bundle(
+        &self,
+        team_id: Uuid,
+        bundle_id: Uuid,
+        actor_user_id: Uuid,
+        actor_grant_id: Uuid,
+        reason: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> StoreResult<ClaimBundleOutcome> {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query(
+            "SELECT status, current_version, revision
+             FROM org_team_bundles
+             WHERE team_id = $1 AND id = $2
+             FOR UPDATE",
+        )
+        .bind(team_id)
+        .bind(bundle_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            tx.rollback().await?;
+            return Ok(ClaimBundleOutcome::NotFound);
+        };
+        let status_str: String = row.try_get("status")?;
+        let status = BundleStatus::parse(&status_str)
+            .ok_or_else(|| anyhow::anyhow!("bad bundle status in db: {status_str}"))?;
+        if status == BundleStatus::Deleted {
+            tx.rollback().await?;
+            return Ok(ClaimBundleOutcome::NotFound);
+        }
+        if status != BundleStatus::Frozen {
+            tx.rollback().await?;
+            return Ok(ClaimBundleOutcome::NotFrozen);
+        }
+        let current_version: i32 = row.try_get("current_version")?;
+        let next_revision = row.try_get::<i64, _>("revision")? + 1;
+
+        sqlx::query(
+            "UPDATE org_team_bundles
+             SET owner_user_id = $3, owner_grant_id = $4, status = 'active',
+                 revision = $5, updated_at = $6
+             WHERE id = $1 AND team_id = $2",
+        )
+        .bind(bundle_id)
+        .bind(team_id)
+        .bind(actor_user_id)
+        .bind(actor_grant_id)
+        .bind(next_revision)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO org_team_bundle_events
+             (team_id, bundle_id, actor_user_id, actor_grant_id, action, version, reason, created_at)
+             VALUES ($1, $2, $3, $4, 'claim', $5, $6, $7)",
+        )
+        .bind(team_id)
+        .bind(bundle_id)
+        .bind(actor_user_id)
+        .bind(actor_grant_id)
+        .bind(current_version)
+        .bind(reason)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(ClaimBundleOutcome::Claimed {
+            bundle_id,
+            owner_user_id: actor_user_id,
+            revision: next_revision,
+        })
+    }
+
+    async fn record_team_bundle_download_event(
+        &self,
+        team_id: Uuid,
+        bundle_id: Uuid,
+        version: i32,
+        actor_user_id: Uuid,
+        actor_grant_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "INSERT INTO org_team_bundle_events
+             (team_id, bundle_id, actor_user_id, actor_grant_id, action, version, reason, created_at)
+             VALUES ($1, $2, $3, $4, 'download', $5, NULL, $6)",
+        )
+        .bind(team_id)
+        .bind(bundle_id)
+        .bind(actor_user_id)
+        .bind(actor_grant_id)
+        .bind(version)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn list_team_bundle_events(
+        &self,
+        team_id: Uuid,
+        bundle_id: Uuid,
+    ) -> StoreResult<Vec<TeamBundleEventRecord>> {
+        let rows = sqlx::query(
+            "SELECT team_id, bundle_id, actor_user_id, actor_grant_id,
+                    action, version, reason, created_at
+             FROM org_team_bundle_events
+             WHERE team_id = $1 AND bundle_id = $2
+             ORDER BY id ASC",
+        )
+        .bind(team_id)
+        .bind(bundle_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let action_str: String = row.try_get("action")?;
+            let action = BundleEventAction::parse(&action_str)
+                .ok_or_else(|| anyhow::anyhow!("bad bundle event action in db: {action_str}"))?;
+            out.push(TeamBundleEventRecord {
+                team_id: row.try_get("team_id")?,
+                bundle_id: row.try_get("bundle_id")?,
+                actor_user_id: row.try_get("actor_user_id")?,
+                actor_grant_id: row.try_get("actor_grant_id")?,
+                action,
+                version: row.try_get("version")?,
+                reason: row.try_get("reason")?,
+                created_at: row.try_get("created_at")?,
+            });
+        }
+        Ok(out)
     }
 }

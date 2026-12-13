@@ -21,6 +21,7 @@ pub mod llm;
 pub mod memory;
 pub mod postgres;
 pub mod quota;
+pub mod team_bundles;
 
 pub use memory::MemoryStore;
 pub use postgres::PgStore;
@@ -282,7 +283,9 @@ pub struct RateHit {
 }
 
 #[async_trait]
-pub trait Store: quota::QuotaStore + blobs::BlobStore + llm::LlmStore + Send + Sync {
+pub trait Store:
+    quota::QuotaStore + blobs::BlobStore + llm::LlmStore + team_bundles::TeamBundleStore + Send + Sync
+{
     // --- invites (admin CLI) ---
     /// Insert, or re-activate a revoked invite bound to `team_id` (defaults to `founders`).
     async fn add_invite_for_team(

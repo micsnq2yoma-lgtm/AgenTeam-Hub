@@ -16,6 +16,12 @@ use super::llm::{
 use super::quota::{
     month, transition, Admission, Checkpoint, Limits, QuotaEvent, QuotaStore, Reservation, Usage,
 };
+use super::team_bundles::{
+    BundleEventAction, BundleStatus, ClaimBundleOutcome, CreateBundleOutcome, CreatedTeamBundle,
+    CreatedTeamBundleVersion, DeleteBundleOutcome, NewTeamBundle, NewTeamBundleVersion,
+    PublishVersionOutcome, TeamBundleArchive, TeamBundleDetail, TeamBundleEventRecord,
+    TeamBundleStore, TeamBundleSummary, TeamMemberContext, YankVersionOutcome,
+};
 use super::{
     AvatarMeta, DeleteAccountOutcome, Device, EmailCode, IdentityRecord, Invite, JoinTeamOutcome,
     LeaveTeamOutcome, LoginOutcome, NewAvatar, NewTokens, Platform, Profile, RateHit,
@@ -56,6 +62,43 @@ struct UsageEntry {
     amount: i64,
 }
 
+#[derive(Clone)]
+struct TeamBundleRow {
+    id: Uuid,
+    team_id: Uuid,
+    slug: String,
+    title: String,
+    description: String,
+    icon_key: String,
+    owner_user_id: Uuid,
+    owner_grant_id: Uuid,
+    status: BundleStatus,
+    current_version: i32,
+    revision: i64,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+#[derive(Clone)]
+struct TeamBundleVersionRow {
+    version: i32,
+    manifest_json: serde_json::Value,
+    manifest_sha256: String,
+    archive_sha256: String,
+    archive_bytes: Vec<u8>,
+    unpacked_size: i64,
+    file_count: i32,
+    yanked_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone)]
+struct TeamBundleIdempotencyRow {
+    request_sha256: String,
+    status_code: i32,
+    response_json: serde_json::Value,
+    expires_at: DateTime<Utc>,
+}
+
 struct Inner {
     users: HashMap<Uuid, User>,
     user_speech_override: HashMap<Uuid, (Option<i32>, Option<i32>)>,
@@ -79,6 +122,13 @@ struct Inner {
     teams: HashMap<Uuid, Team>,
     team_join_codes: Vec<(Vec<u8>, TeamJoinCode)>,
     team_memberships: HashMap<(Uuid, Uuid), TeamMemberRecord>,
+    team_membership_grants: HashMap<(Uuid, Uuid), Uuid>,
+    // Organization team bundles
+    team_bundles: HashMap<Uuid, TeamBundleRow>,
+    team_bundle_versions: HashMap<(Uuid, i32), TeamBundleVersionRow>,
+    team_bundle_events: Vec<TeamBundleEventRecord>,
+    team_bundle_pop_nonces: HashMap<(Uuid, String), DateTime<Utc>>,
+    team_bundle_idempotency: HashMap<(Uuid, Uuid, String, String), TeamBundleIdempotencyRow>,
     // Skills center
     roles: HashMap<Uuid, Role>,
     publisher_tokens: Vec<(Vec<u8>, PublisherToken)>,
@@ -129,6 +179,12 @@ impl Inner {
             teams,
             team_join_codes: Vec::new(),
             team_memberships: HashMap::new(),
+            team_membership_grants: HashMap::new(),
+            team_bundles: HashMap::new(),
+            team_bundle_versions: HashMap::new(),
+            team_bundle_events: Vec::new(),
+            team_bundle_pop_nonces: HashMap::new(),
+            team_bundle_idempotency: HashMap::new(),
             roles: HashMap::new(),
             publisher_tokens: Vec::new(),
             skills: BTreeMap::new(),
@@ -147,6 +203,36 @@ impl Inner {
             if s.device_id == device_id && s.revoked_at.is_none() {
                 s.revoked_at = Some(now);
             }
+        }
+    }
+
+    fn freeze_bundles_for_grant(
+        &mut self,
+        grant_id: Uuid,
+        actor_user_id: Option<Uuid>,
+        reason: &str,
+        now: DateTime<Utc>,
+    ) {
+        let mut frozen: Vec<(Uuid, Uuid, i32)> = Vec::new();
+        for bundle in self.team_bundles.values_mut() {
+            if bundle.owner_grant_id == grant_id && bundle.status == BundleStatus::Active {
+                bundle.status = BundleStatus::Frozen;
+                bundle.revision += 1;
+                bundle.updated_at = now;
+                frozen.push((bundle.team_id, bundle.id, bundle.current_version));
+            }
+        }
+        for (team_id, bundle_id, version) in frozen {
+            self.team_bundle_events.push(TeamBundleEventRecord {
+                team_id,
+                bundle_id,
+                actor_user_id,
+                actor_grant_id: Some(grant_id),
+                action: BundleEventAction::Freeze,
+                version: Some(version),
+                reason: Some(reason.to_string()),
+                created_at: now,
+            });
         }
     }
 
@@ -404,6 +490,9 @@ impl Store for MemoryStore {
                             joined_at: now,
                         },
                     );
+                    g.team_membership_grants
+                        .entry((tid, user.id))
+                        .or_insert_with(Uuid::new_v4);
                 }
             }
         }
@@ -541,6 +630,16 @@ impl Store for MemoryStore {
             .map(|d| d.id)
             .collect();
 
+        let revoked_grants: Vec<Uuid> = g
+            .team_membership_grants
+            .iter()
+            .filter(|((_, u), _)| *u == user_id)
+            .map(|(_, grant_id)| *grant_id)
+            .collect();
+        for grant_id in revoked_grants {
+            g.freeze_bundles_for_grant(grant_id, Some(user_id), "account_deleted", now);
+        }
+
         g.users.remove(&user_id);
         g.user_speech_override.remove(&user_id);
         g.identities.retain(|_, r| r.user_id != user_id);
@@ -550,6 +649,7 @@ impl Store for MemoryStore {
         g.avatars.remove(&user_id);
         g.roles.remove(&user_id);
         g.team_memberships.retain(|(_, u), _| *u != user_id);
+        g.team_membership_grants.retain(|(_, u), _| *u != user_id);
         g.device_skills.retain(|d, _| !user_device_ids.contains(d));
         g.jobs.retain(|(u, _), _| *u != user_id);
         g.speech_usage.retain(|(u, _), _| *u != user_id);
@@ -1116,6 +1216,8 @@ impl Store for MemoryStore {
                 joined_at: now,
             },
         );
+        g.team_membership_grants
+            .insert((team_id, user_id), Uuid::new_v4());
         Ok(JoinTeamOutcome::Joined(TeamMembershipSummary {
             id: team.id,
             slug: team.slug,
@@ -1143,6 +1245,9 @@ impl Store for MemoryStore {
             }
         }
         g.team_memberships.remove(&(team_id, user_id));
+        if let Some(grant_id) = g.team_membership_grants.remove(&(team_id, user_id)) {
+            g.freeze_bundles_for_grant(grant_id, Some(user_id), "member_left", Utc::now());
+        }
         Ok(LeaveTeamOutcome::Left)
     }
 
@@ -1207,15 +1312,19 @@ impl Store for MemoryStore {
                 joined_via_code_id: None,
                 joined_at: now,
             });
+        g.team_membership_grants
+            .entry((team_id, user_id))
+            .or_insert_with(Uuid::new_v4);
         Ok(true)
     }
 
     async fn remove_team_member(&self, team_id: Uuid, user_id: Uuid) -> StoreResult<bool> {
-        Ok(self
-            .lock()
-            .team_memberships
-            .remove(&(team_id, user_id))
-            .is_some())
+        let mut g = self.lock();
+        let removed = g.team_memberships.remove(&(team_id, user_id)).is_some();
+        if let Some(grant_id) = g.team_membership_grants.remove(&(team_id, user_id)) {
+            g.freeze_bundles_for_grant(grant_id, None, "member_removed", Utc::now());
+        }
+        Ok(removed)
     }
 
     async fn is_team_member(&self, user_id: Uuid, team_id: Uuid) -> StoreResult<bool> {
@@ -1256,7 +1365,9 @@ impl Store for MemoryStore {
             + g.auth_challenges.len()
             + g.rate_buckets.len()
             + g.ip_bans.len()
-            + g.tombstones.len();
+            + g.tombstones.len()
+            + g.team_bundle_pop_nonces.len()
+            + g.team_bundle_idempotency.len();
         g.email_codes.retain(|_, c| c.expires_at >= now);
         let cutoff = now - chrono::Duration::days(7);
         g.sessions.retain(|_, s| s.refresh_expires_at >= cutoff);
@@ -1264,12 +1375,16 @@ impl Store for MemoryStore {
         g.rate_buckets.retain(|_, b| b.expires_at >= now);
         g.ip_bans.retain(|_, b| b.banned_until >= now);
         g.tombstones.retain(|_, t| t.expires_at >= now);
+        g.team_bundle_pop_nonces.retain(|_, exp| *exp >= now);
+        g.team_bundle_idempotency.retain(|_, row| row.expires_at >= now);
         let after = g.email_codes.len()
             + g.sessions.len()
             + g.auth_challenges.len()
             + g.rate_buckets.len()
             + g.ip_bans.len()
-            + g.tombstones.len();
+            + g.tombstones.len()
+            + g.team_bundle_pop_nonces.len()
+            + g.team_bundle_idempotency.len();
         Ok((before - after) as u64)
     }
 }
@@ -2025,5 +2140,539 @@ impl LlmStore for MemoryStore {
             .get(&device_id)
             .filter(|d| d.user_id == user_id && d.revoked_at.is_none())
             .and_then(|d| d.device_pubkey.clone()))
+    }
+}
+
+#[async_trait]
+impl TeamBundleStore for MemoryStore {
+    async fn consume_team_bundle_pop_nonce(
+        &self,
+        device_id: Uuid,
+        nonce: &str,
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> StoreResult<bool> {
+        let mut g = self.lock();
+        let key = (device_id, nonce.to_string());
+        if let Some(existing_exp) = g.team_bundle_pop_nonces.get(&key) {
+            if *existing_exp > now {
+                return Ok(false);
+            }
+        }
+        g.team_bundle_pop_nonces.insert(key, expires_at);
+        Ok(true)
+    }
+
+    async fn resolve_team_membership_by_slug(
+        &self,
+        slug: &str,
+        user_id: Uuid,
+    ) -> StoreResult<Option<TeamMemberContext>> {
+        let g = self.lock();
+        let Some(team) = g
+            .teams
+            .values()
+            .find(|t| t.slug == slug && t.archived_at.is_none())
+        else {
+            return Ok(None);
+        };
+        let Some(member) = g.team_memberships.get(&(team.id, user_id)) else {
+            return Ok(None);
+        };
+        let Some(grant_id) = g.team_membership_grants.get(&(team.id, user_id)).copied() else {
+            return Ok(None);
+        };
+        Ok(Some(TeamMemberContext {
+            team_id: team.id,
+            team_slug: team.slug.clone(),
+            user_id,
+            role: member.role,
+            grant_id,
+        }))
+    }
+
+    async fn list_team_bundles(
+        &self,
+        team_id: Uuid,
+        limit: i64,
+        offset: i64,
+    ) -> StoreResult<(Vec<TeamBundleSummary>, i64)> {
+        let g = self.lock();
+        let mut rows: Vec<&TeamBundleRow> = g
+            .team_bundles
+            .values()
+            .filter(|b| b.team_id == team_id && b.status != BundleStatus::Deleted)
+            .collect();
+        rows.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
+        let total = rows.len() as i64;
+        let start = offset.max(0) as usize;
+        let count = limit.max(0) as usize;
+        let items = rows
+            .into_iter()
+            .skip(start)
+            .take(count)
+            .map(|b| TeamBundleSummary {
+                id: b.id,
+                slug: b.slug.clone(),
+                title: b.title.clone(),
+                description: b.description.clone(),
+                icon_key: b.icon_key.clone(),
+                owner_user_id: b.owner_user_id,
+                owner_name: g.display_names.get(&b.owner_user_id).cloned(),
+                status: b.status,
+                current_version: b.current_version,
+                revision: b.revision,
+                updated_at: b.updated_at,
+            })
+            .collect();
+        Ok((items, total))
+    }
+
+    async fn get_team_bundle_detail(
+        &self,
+        team_id: Uuid,
+        bundle_id: Uuid,
+    ) -> StoreResult<Option<TeamBundleDetail>> {
+        let g = self.lock();
+        let Some(b) = g.team_bundles.get(&bundle_id) else {
+            return Ok(None);
+        };
+        if b.team_id != team_id || b.status == BundleStatus::Deleted {
+            return Ok(None);
+        }
+        let Some(v) = g.team_bundle_versions.get(&(b.id, b.current_version)) else {
+            return Ok(None);
+        };
+        Ok(Some(TeamBundleDetail {
+            summary: TeamBundleSummary {
+                id: b.id,
+                slug: b.slug.clone(),
+                title: b.title.clone(),
+                description: b.description.clone(),
+                icon_key: b.icon_key.clone(),
+                owner_user_id: b.owner_user_id,
+                owner_name: g.display_names.get(&b.owner_user_id).cloned(),
+                status: b.status,
+                current_version: b.current_version,
+                revision: b.revision,
+                updated_at: b.updated_at,
+            },
+            owner_grant_id: b.owner_grant_id,
+            created_at: b.created_at,
+            manifest_json: v.manifest_json.clone(),
+            manifest_sha256: v.manifest_sha256.clone(),
+            archive_sha256: v.archive_sha256.clone(),
+            archive_size: v.archive_bytes.len() as i64,
+            unpacked_size: v.unpacked_size,
+            file_count: v.file_count,
+            current_version_yanked: v.yanked_at.is_some(),
+        }))
+    }
+
+    async fn get_team_bundle_archive(
+        &self,
+        team_id: Uuid,
+        bundle_id: Uuid,
+        version: i32,
+    ) -> StoreResult<Option<TeamBundleArchive>> {
+        let g = self.lock();
+        let Some(b) = g.team_bundles.get(&bundle_id) else {
+            return Ok(None);
+        };
+        if b.team_id != team_id {
+            return Ok(None);
+        }
+        let Some(v) = g.team_bundle_versions.get(&(bundle_id, version)) else {
+            return Ok(None);
+        };
+        Ok(Some(TeamBundleArchive {
+            bundle_id: b.id,
+            version: v.version,
+            archive_bytes: v.archive_bytes.clone(),
+            manifest_sha256: v.manifest_sha256.clone(),
+            archive_sha256: v.archive_sha256.clone(),
+            yanked: v.yanked_at.is_some(),
+            bundle_status: b.status,
+        }))
+    }
+
+    async fn create_team_bundle(&self, input: NewTeamBundle) -> StoreResult<CreateBundleOutcome> {
+        let mut g = self.lock();
+        let idem_key = (
+            input.team_id,
+            input.owner_user_id,
+            "create_bundle".to_string(),
+            input.idempotency_key.clone(),
+        );
+        if let Some(prev) = g.team_bundle_idempotency.get(&idem_key) {
+            if prev.expires_at > input.now {
+                if prev.request_sha256 == input.idempotency_request_sha256 {
+                    return Ok(CreateBundleOutcome::IdempotencyReplay {
+                        status_code: prev.status_code,
+                        response_json: prev.response_json.clone(),
+                    });
+                }
+                return Ok(CreateBundleOutcome::IdempotencyConflict);
+            }
+        }
+
+        let slug_taken = g.team_bundles.values().any(|b| {
+            b.team_id == input.team_id && b.slug == input.slug && b.status != BundleStatus::Deleted
+        });
+        if slug_taken {
+            return Ok(CreateBundleOutcome::SlugConflict);
+        }
+
+        let bundle_id = Uuid::new_v4();
+        g.team_bundles.insert(
+            bundle_id,
+            TeamBundleRow {
+                id: bundle_id,
+                team_id: input.team_id,
+                slug: input.slug.clone(),
+                title: input.title.clone(),
+                description: input.description,
+                icon_key: input.icon_key,
+                owner_user_id: input.owner_user_id,
+                owner_grant_id: input.owner_grant_id,
+                status: BundleStatus::Active,
+                current_version: 1,
+                revision: 1,
+                created_at: input.now,
+                updated_at: input.now,
+            },
+        );
+        g.team_bundle_versions.insert(
+            (bundle_id, 1),
+            TeamBundleVersionRow {
+                version: 1,
+                manifest_json: input.manifest_json,
+                manifest_sha256: input.manifest_sha256.clone(),
+                archive_sha256: input.archive_sha256.clone(),
+                archive_bytes: input.archive_bytes,
+                unpacked_size: input.unpacked_size,
+                file_count: input.file_count,
+                yanked_at: None,
+            },
+        );
+        g.team_bundle_events.push(TeamBundleEventRecord {
+            team_id: input.team_id,
+            bundle_id,
+            actor_user_id: Some(input.owner_user_id),
+            actor_grant_id: Some(input.owner_grant_id),
+            action: BundleEventAction::Publish,
+            version: Some(1),
+            reason: None,
+            created_at: input.now,
+        });
+
+        let created = CreatedTeamBundle {
+            bundle_id,
+            slug: input.slug,
+            title: input.title,
+            version: 1,
+            revision: 1,
+            manifest_sha256: input.manifest_sha256,
+            archive_sha256: input.archive_sha256,
+        };
+        let response_json = serde_json::json!({
+            "bundleId": created.bundle_id,
+            "slug": created.slug,
+            "title": created.title,
+            "version": created.version,
+            "revision": created.revision,
+            "manifestSha256": created.manifest_sha256,
+            "archiveSha256": created.archive_sha256,
+        });
+        g.team_bundle_idempotency.insert(
+            idem_key,
+            TeamBundleIdempotencyRow {
+                request_sha256: input.idempotency_request_sha256,
+                status_code: 201,
+                response_json,
+                expires_at: input.idempotency_expires_at,
+            },
+        );
+        Ok(CreateBundleOutcome::Created(created))
+    }
+
+    async fn publish_team_bundle_version(
+        &self,
+        input: NewTeamBundleVersion,
+    ) -> StoreResult<PublishVersionOutcome> {
+        let mut g = self.lock();
+        let op = format!("publish_version:{}", input.bundle_id);
+        let idem_key = (
+            input.team_id,
+            input.actor_user_id,
+            op,
+            input.idempotency_key.clone(),
+        );
+        if let Some(prev) = g.team_bundle_idempotency.get(&idem_key) {
+            if prev.expires_at > input.now {
+                if prev.request_sha256 == input.idempotency_request_sha256 {
+                    return Ok(PublishVersionOutcome::IdempotencyReplay {
+                        status_code: prev.status_code,
+                        response_json: prev.response_json.clone(),
+                    });
+                }
+                return Ok(PublishVersionOutcome::IdempotencyConflict);
+            }
+        }
+
+        let Some(bundle) = g.team_bundles.get_mut(&input.bundle_id) else {
+            return Ok(PublishVersionOutcome::NotFound);
+        };
+        if bundle.team_id != input.team_id || bundle.status == BundleStatus::Deleted {
+            return Ok(PublishVersionOutcome::NotFound);
+        }
+        if bundle.status != BundleStatus::Active
+            || bundle.owner_user_id != input.actor_user_id
+            || bundle.owner_grant_id != input.actor_grant_id
+        {
+            return Ok(PublishVersionOutcome::Forbidden);
+        }
+        if bundle.revision != input.expected_revision {
+            return Ok(PublishVersionOutcome::RevisionMismatch);
+        }
+
+        let next_version = bundle.current_version + 1;
+        let next_revision = bundle.revision + 1;
+        bundle.title = input.title;
+        bundle.description = input.description;
+        bundle.icon_key = input.icon_key;
+        bundle.current_version = next_version;
+        bundle.revision = next_revision;
+        bundle.updated_at = input.now;
+
+        g.team_bundle_versions.insert(
+            (input.bundle_id, next_version),
+            TeamBundleVersionRow {
+                version: next_version,
+                manifest_json: input.manifest_json,
+                manifest_sha256: input.manifest_sha256.clone(),
+                archive_sha256: input.archive_sha256.clone(),
+                archive_bytes: input.archive_bytes,
+                unpacked_size: input.unpacked_size,
+                file_count: input.file_count,
+                yanked_at: None,
+            },
+        );
+        g.team_bundle_events.push(TeamBundleEventRecord {
+            team_id: input.team_id,
+            bundle_id: input.bundle_id,
+            actor_user_id: Some(input.actor_user_id),
+            actor_grant_id: Some(input.actor_grant_id),
+            action: BundleEventAction::PublishVersion,
+            version: Some(next_version),
+            reason: None,
+            created_at: input.now,
+        });
+
+        let created = CreatedTeamBundleVersion {
+            bundle_id: input.bundle_id,
+            version: next_version,
+            revision: next_revision,
+            manifest_sha256: input.manifest_sha256,
+            archive_sha256: input.archive_sha256,
+        };
+        let response_json = serde_json::json!({
+            "bundleId": created.bundle_id,
+            "version": created.version,
+            "revision": created.revision,
+            "manifestSha256": created.manifest_sha256,
+            "archiveSha256": created.archive_sha256,
+        });
+        g.team_bundle_idempotency.insert(
+            idem_key,
+            TeamBundleIdempotencyRow {
+                request_sha256: input.idempotency_request_sha256,
+                status_code: 201,
+                response_json,
+                expires_at: input.idempotency_expires_at,
+            },
+        );
+        Ok(PublishVersionOutcome::Published(created))
+    }
+
+    async fn yank_team_bundle_version(
+        &self,
+        team_id: Uuid,
+        bundle_id: Uuid,
+        version: i32,
+        actor_user_id: Uuid,
+        actor_grant_id: Uuid,
+        is_admin: bool,
+        reason: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> StoreResult<YankVersionOutcome> {
+        let mut g = self.lock();
+        let Some(bundle) = g.team_bundles.get(&bundle_id) else {
+            return Ok(YankVersionOutcome::NotFound);
+        };
+        if bundle.team_id != team_id || bundle.status == BundleStatus::Deleted {
+            return Ok(YankVersionOutcome::NotFound);
+        }
+        let is_owner = bundle.status == BundleStatus::Active
+            && bundle.owner_user_id == actor_user_id
+            && bundle.owner_grant_id == actor_grant_id;
+        if !is_admin && !is_owner {
+            return Ok(YankVersionOutcome::Forbidden);
+        }
+        let Some(ver) = g.team_bundle_versions.get_mut(&(bundle_id, version)) else {
+            return Ok(YankVersionOutcome::NotFound);
+        };
+        if ver.yanked_at.is_none() {
+            ver.yanked_at = Some(now);
+            let bundle = g.team_bundles.get_mut(&bundle_id).expect("checked above");
+            bundle.revision += 1;
+            bundle.updated_at = now;
+            let rev = bundle.revision;
+            g.team_bundle_events.push(TeamBundleEventRecord {
+                team_id,
+                bundle_id,
+                actor_user_id: Some(actor_user_id),
+                actor_grant_id: Some(actor_grant_id),
+                action: BundleEventAction::Yank,
+                version: Some(version),
+                reason: reason.map(ToOwned::to_owned),
+                created_at: now,
+            });
+            return Ok(YankVersionOutcome::Yanked {
+                bundle_id,
+                version,
+                revision: rev,
+            });
+        }
+        let rev = g.team_bundles.get(&bundle_id).expect("checked above").revision;
+        Ok(YankVersionOutcome::Yanked {
+            bundle_id,
+            version,
+            revision: rev,
+        })
+    }
+
+    async fn delete_team_bundle(
+        &self,
+        team_id: Uuid,
+        bundle_id: Uuid,
+        actor_user_id: Uuid,
+        actor_grant_id: Uuid,
+        is_admin: bool,
+        reason: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> StoreResult<DeleteBundleOutcome> {
+        let mut g = self.lock();
+        let Some(bundle) = g.team_bundles.get_mut(&bundle_id) else {
+            return Ok(DeleteBundleOutcome::NotFound);
+        };
+        if bundle.team_id != team_id || bundle.status == BundleStatus::Deleted {
+            return Ok(DeleteBundleOutcome::NotFound);
+        }
+        let is_owner = bundle.status == BundleStatus::Active
+            && bundle.owner_user_id == actor_user_id
+            && bundle.owner_grant_id == actor_grant_id;
+        if !is_admin && !is_owner {
+            return Ok(DeleteBundleOutcome::Forbidden);
+        }
+        bundle.status = BundleStatus::Deleted;
+        bundle.revision += 1;
+        bundle.updated_at = now;
+        let rev = bundle.revision;
+        let ver = bundle.current_version;
+        g.team_bundle_events.push(TeamBundleEventRecord {
+            team_id,
+            bundle_id,
+            actor_user_id: Some(actor_user_id),
+            actor_grant_id: Some(actor_grant_id),
+            action: BundleEventAction::Delete,
+            version: Some(ver),
+            reason: reason.map(ToOwned::to_owned),
+            created_at: now,
+        });
+        Ok(DeleteBundleOutcome::Deleted {
+            bundle_id,
+            revision: rev,
+        })
+    }
+
+    async fn claim_team_bundle(
+        &self,
+        team_id: Uuid,
+        bundle_id: Uuid,
+        actor_user_id: Uuid,
+        actor_grant_id: Uuid,
+        reason: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> StoreResult<ClaimBundleOutcome> {
+        let mut g = self.lock();
+        let Some(bundle) = g.team_bundles.get_mut(&bundle_id) else {
+            return Ok(ClaimBundleOutcome::NotFound);
+        };
+        if bundle.team_id != team_id || bundle.status == BundleStatus::Deleted {
+            return Ok(ClaimBundleOutcome::NotFound);
+        }
+        if bundle.status != BundleStatus::Frozen {
+            return Ok(ClaimBundleOutcome::NotFrozen);
+        }
+        bundle.owner_user_id = actor_user_id;
+        bundle.owner_grant_id = actor_grant_id;
+        bundle.status = BundleStatus::Active;
+        bundle.revision += 1;
+        bundle.updated_at = now;
+        let rev = bundle.revision;
+        let ver = bundle.current_version;
+        g.team_bundle_events.push(TeamBundleEventRecord {
+            team_id,
+            bundle_id,
+            actor_user_id: Some(actor_user_id),
+            actor_grant_id: Some(actor_grant_id),
+            action: BundleEventAction::Claim,
+            version: Some(ver),
+            reason: reason.map(ToOwned::to_owned),
+            created_at: now,
+        });
+        Ok(ClaimBundleOutcome::Claimed {
+            bundle_id,
+            owner_user_id: actor_user_id,
+            revision: rev,
+        })
+    }
+
+    async fn record_team_bundle_download_event(
+        &self,
+        team_id: Uuid,
+        bundle_id: Uuid,
+        version: i32,
+        actor_user_id: Uuid,
+        actor_grant_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> StoreResult<()> {
+        self.lock()
+            .team_bundle_events
+            .push(TeamBundleEventRecord {
+                team_id,
+                bundle_id,
+                actor_user_id: Some(actor_user_id),
+                actor_grant_id: Some(actor_grant_id),
+                action: BundleEventAction::Download,
+                version: Some(version),
+                reason: None,
+                created_at: now,
+            });
+        Ok(())
+    }
+
+    async fn list_team_bundle_events(
+        &self,
+        team_id: Uuid,
+        bundle_id: Uuid,
+    ) -> StoreResult<Vec<TeamBundleEventRecord>> {
+        let g = self.lock();
+        Ok(g.team_bundle_events
+            .iter()
+            .filter(|e| e.team_id == team_id && e.bundle_id == bundle_id)
+            .cloned()
+            .collect())
     }
 }

@@ -43,6 +43,9 @@ pub enum ErrorCode {
     InvalidBundle,
     InvalidSignature,
     VersionExists,
+    Conflict,
+    PreconditionFailed,
+    UnprocessableEntity,
 }
 
 impl ErrorCode {
@@ -67,7 +70,9 @@ impl ErrorCode {
                 StatusCode::FORBIDDEN
             }
             VersionYanked => StatusCode::GONE,
-            VersionExists | AlreadyTeamMember | SoleTeamOwner => StatusCode::CONFLICT,
+            VersionExists | AlreadyTeamMember | SoleTeamOwner | Conflict => StatusCode::CONFLICT,
+            PreconditionFailed => StatusCode::PRECONDITION_FAILED,
+            UnprocessableEntity => StatusCode::UNPROCESSABLE_ENTITY,
             InvalidToken | RefreshTokenReused => StatusCode::UNAUTHORIZED,
             JobNotFound | SkillNotFound | NotFound => StatusCode::NOT_FOUND,
             PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
@@ -113,6 +118,9 @@ impl ErrorCode {
             InvalidBundle => "bundle is not valid base64, too large, or does not match sha256",
             InvalidSignature => "unknown signing key or the signature does not verify",
             VersionExists => "this version was already published with different contents",
+            Conflict => "request conflicts with existing resource state",
+            PreconditionFailed => "precondition failed; refresh and retry with latest etag",
+            UnprocessableEntity => "bundle failed validation or security policy checks",
         }
     }
 }
