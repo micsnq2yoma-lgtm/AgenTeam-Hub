@@ -407,18 +407,34 @@ fn read_u32(data: &[u8], offset: usize) -> Result<u32, ZipError> {
 
 // ---------------------------------------------------------------------- CRC-32
 
-/// Standard IEEE 802.3 CRC-32 used by ZIP.
-pub fn crc32_ieee(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in bytes {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
+const fn make_crc32_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
             if (crc & 1) != 0 {
                 crc = (crc >> 1) ^ 0xEDB8_8320;
             } else {
                 crc >>= 1;
             }
+            bit += 1;
         }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
+
+const CRC32_TABLE: [u32; 256] = make_crc32_table();
+
+/// Standard IEEE 802.3 CRC-32 used by ZIP and RFC 1952 GZIP.
+pub fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
+        crc = (crc >> 8) ^ CRC32_TABLE[idx];
     }
     !crc
 }
@@ -492,6 +508,12 @@ impl<'a> BitReader<'a> {
         let drop_bits = self.bit_count % 8;
         self.bit_buf >>= drop_bits;
         self.bit_count -= drop_bits;
+    }
+
+    fn bytes_consumed_aligned(&mut self) -> usize {
+        self.align_to_byte();
+        let buffered_bytes = usize::from(self.bit_count / 8);
+        self.pos - buffered_bytes
     }
 
     fn read_aligned_u16(&mut self) -> Result<u16, ZipError> {
@@ -680,6 +702,16 @@ fn read_dynamic_trees(reader: &mut BitReader<'_>) -> Result<(HuffmanTree, Huffma
 /// Inflate a raw RFC 1951 DEFLATE stream while strictly enforcing `max_output`
 /// on every emitted byte.
 pub fn inflate_raw(input: &[u8], max_output: usize) -> Result<Vec<u8>, ZipError> {
+    inflate_raw_with_consumed(input, max_output).map(|(out, _)| out)
+}
+
+/// Inflate a raw RFC 1951 DEFLATE stream while strictly enforcing `max_output`,
+/// returning both the decompressed bytes and the exact byte-aligned count of
+/// input bytes consumed by the DEFLATE stream (for RFC 1952 GZIP trailers).
+pub fn inflate_raw_with_consumed(
+    input: &[u8],
+    max_output: usize,
+) -> Result<(Vec<u8>, usize), ZipError> {
     let mut reader = BitReader::new(input);
     let mut out = Vec::new();
 
@@ -760,7 +792,8 @@ pub fn inflate_raw(input: &[u8], max_output: usize) -> Result<Vec<u8>, ZipError>
         }
     }
 
-    Ok(out)
+    let consumed = reader.bytes_consumed_aligned();
+    Ok((out, consumed))
 }
 
 // --------------------------------------------------- Test / Builder Utilities

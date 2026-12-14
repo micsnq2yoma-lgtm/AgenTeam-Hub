@@ -15,6 +15,7 @@
 //!   ceilings are checked before every upstream call.
 
 pub mod error;
+pub mod gzip;
 pub mod pop;
 pub mod proxy;
 pub mod routes;

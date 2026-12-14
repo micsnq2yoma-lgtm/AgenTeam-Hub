@@ -1,5 +1,12 @@
 {
 	email {$ACME_EMAIL}
+	servers {
+		timeouts {
+			# Allow slow/weak-network clients up to 180s to upload multi-MB
+			# gzipped LLM prompts and media without cutting off HTTP/2 streams.
+			read_body 180s
+		}
+	}
 }
 
 {$HUB_DOMAIN} {
@@ -55,6 +62,9 @@
 		reverse_proxy hub:8080 {
 			flush_interval -1
 			transport http {
+				dial_timeout 15s
+				write_timeout 180s
+				response_header_timeout 180s
 				read_timeout 600s
 			}
 		}
