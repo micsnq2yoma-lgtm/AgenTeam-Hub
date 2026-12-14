@@ -365,7 +365,9 @@ fn signed_raw_request(
     if let Some(encoding) = content_encoding {
         builder = builder.header("content-encoding", encoding);
     }
-    builder.body(Body::from(wire_bytes)).expect("request builds")
+    builder
+        .body(Body::from(wire_bytes))
+        .expect("request builds")
 }
 
 fn stream_body(stream: bool) -> String {
@@ -740,7 +742,12 @@ async fn corrupt_gzip_with_valid_pop_returns_400() {
         Some("gzip"),
     );
     let bad_resp = ctx.h.raw(bad_req, IP).await;
-    assert_eq!(bad_resp.status, StatusCode::BAD_REQUEST, "{:?}", bad_resp.body);
+    assert_eq!(
+        bad_resp.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        bad_resp.body
+    );
     assert_eq!(bad_resp.code(), "invalid_request");
 
     // 2) Valid gzip structure with corrupted CRC32 trailer and valid PoP signature.
@@ -749,7 +756,12 @@ async fn corrupt_gzip_with_valid_pop_returns_400() {
     bad_crc[crc_pos] ^= 0xFF;
     let crc_req = signed_raw_request(&ctx, bad_crc, "nonce-corrupt-crc-2222", Some("gzip"));
     let crc_resp = ctx.h.raw(crc_req, IP).await;
-    assert_eq!(crc_resp.status, StatusCode::BAD_REQUEST, "{:?}", crc_resp.body);
+    assert_eq!(
+        crc_resp.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        crc_resp.body
+    );
     assert_eq!(crc_resp.code(), "invalid_request");
     assert!(ctx.upstream.last_request().is_none(), "upstream not called");
 }
@@ -767,7 +779,12 @@ async fn gzip_bomb_over_16mib_with_valid_pop_returns_413_without_oom() {
 
     let req = signed_raw_request(&ctx, bomb, "nonce-gzip-bomb-111111", Some("gzip"));
     let resp = ctx.h.raw(req, IP).await;
-    assert_eq!(resp.status, StatusCode::PAYLOAD_TOO_LARGE, "{:?}", resp.body);
+    assert_eq!(
+        resp.status,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "{:?}",
+        resp.body
+    );
     assert_eq!(resp.code(), "payload_too_large");
     assert!(ctx.upstream.last_request().is_none(), "upstream not called");
 }

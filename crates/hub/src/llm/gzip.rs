@@ -58,12 +58,12 @@ pub fn gunzip_bounded(input: &[u8], max_output: usize) -> Result<Vec<u8>, GzipEr
             .ok_or(GzipError::TooLarge)?;
 
         let (member_out, consumed) =
-            inflate_raw_with_consumed(&input[header_end..], remaining_budget).map_err(
-                |err| match err {
+            inflate_raw_with_consumed(&input[header_end..], remaining_budget).map_err(|err| {
+                match err {
                     ZipError::UnpackedTooLarge => GzipError::TooLarge,
                     _ => GzipError::Invalid("corrupt deflate stream"),
-                },
-            )?;
+                }
+            })?;
 
         let trailer_start = header_end
             .checked_add(consumed)
@@ -191,7 +191,18 @@ mod tests {
         } else {
             0
         };
-        let header = [GZIP_ID1, GZIP_ID2, GZIP_METHOD_DEFLATE, flags, 0, 0, 0, 0, 0, 3];
+        let header = [
+            GZIP_ID1,
+            GZIP_ID2,
+            GZIP_METHOD_DEFLATE,
+            flags,
+            0,
+            0,
+            0,
+            0,
+            0,
+            3,
+        ];
         out.extend_from_slice(&header);
         if with_optional_headers {
             out.extend_from_slice(&2u16.to_le_bytes());
@@ -265,12 +276,18 @@ mod tests {
         ));
 
         // Truncated trailer
-        assert!(matches!(gunzip_bounded(&valid[..len - 2], 4096), Err(GzipError::Invalid(_))));
+        assert!(matches!(
+            gunzip_bounded(&valid[..len - 2], 4096),
+            Err(GzipError::Invalid(_))
+        ));
 
         // Trailing garbage bytes after valid member
         let mut trailing = valid.clone();
         trailing.extend_from_slice(b"junk");
-        assert!(matches!(gunzip_bounded(&trailing, 4096), Err(GzipError::Invalid(_))));
+        assert!(matches!(
+            gunzip_bounded(&trailing, 4096),
+            Err(GzipError::Invalid(_))
+        ));
 
         // Reserved flag bit set
         let mut bad_flags = valid.clone();
@@ -305,6 +322,9 @@ mod tests {
             bomb.extend_from_slice(&block);
         }
         assert!(bomb.len() < 32 * 1024);
-        assert_eq!(gunzip_bounded(&bomb, 16 * 1024 * 1024), Err(GzipError::TooLarge));
+        assert_eq!(
+            gunzip_bounded(&bomb, 16 * 1024 * 1024),
+            Err(GzipError::TooLarge)
+        );
     }
 }
