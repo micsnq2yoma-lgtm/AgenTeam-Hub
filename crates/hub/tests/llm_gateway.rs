@@ -74,6 +74,8 @@ enum Mode {
 
 struct Seen {
     authorization: Option<String>,
+    content_encoding: Option<String>,
+    content_length: Option<String>,
     hub_headers: usize,
     body: String,
 }
@@ -123,6 +125,15 @@ impl Upstream {
             .last()
             .map(|s| (s.authorization.clone(), s.hub_headers, s.body.clone()))
     }
+
+    fn last_encoding_and_length(&self) -> Option<(Option<String>, Option<String>)> {
+        self.state
+            .seen
+            .lock()
+            .expect("seen lock")
+            .last()
+            .map(|s| (s.content_encoding.clone(), s.content_length.clone()))
+    }
 }
 
 async fn handle(State(state): State<UpstreamState>, headers: HeaderMap, body: Bytes) -> Response {
@@ -133,6 +144,14 @@ async fn handle(State(state): State<UpstreamState>, headers: HeaderMap, body: By
     state.seen.lock().expect("seen lock").push(Seen {
         authorization: headers
             .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string),
+        content_encoding: headers
+            .get("content-encoding")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string),
+        content_length: headers
+            .get("content-length")
             .and_then(|v| v.to_str().ok())
             .map(str::to_string),
         hub_headers,
@@ -315,8 +334,17 @@ async fn setup(policy: Option<LlmPolicy>) -> Ctx {
 }
 
 fn signed_request(ctx: &Ctx, body: &str, nonce: &str) -> Request<Body> {
+    signed_raw_request(ctx, body.as_bytes().to_vec(), nonce, None)
+}
+
+fn signed_raw_request(
+    ctx: &Ctx,
+    wire_bytes: Vec<u8>,
+    nonce: &str,
+    content_encoding: Option<&str>,
+) -> Request<Body> {
     let timestamp = ctx.gateway.clock().now().timestamp();
-    let digest = pop::body_sha256(body.as_bytes());
+    let digest = pop::body_sha256(&wire_bytes);
     let canonical = pop::canonical_string(
         "POST",
         MESSAGES_PATH,
@@ -325,7 +353,7 @@ fn signed_request(ctx: &Ctx, body: &str, nonce: &str) -> Request<Body> {
         &digest,
     );
     let signature = URL_SAFE_NO_PAD.encode(ctx.signing.sign(canonical.as_bytes()).to_bytes());
-    Request::builder()
+    let mut builder = Request::builder()
         .method(Method::POST)
         .uri(MESSAGES_PATH)
         .header("authorization", format!("Bearer {}", ctx.access))
@@ -333,8 +361,12 @@ fn signed_request(ctx: &Ctx, body: &str, nonce: &str) -> Request<Body> {
         .header("x-hub-timestamp", timestamp.to_string())
         .header("x-hub-nonce", nonce)
         .header("x-hub-body-sha256", digest)
-        .header("x-hub-device-sig", signature)
-        .body(Body::from(body.to_string()))
+        .header("x-hub-device-sig", signature);
+    if let Some(encoding) = content_encoding {
+        builder = builder.header("content-encoding", encoding);
+    }
+    builder
+        .body(Body::from(wire_bytes))
         .expect("request builds")
 }
 
@@ -609,4 +641,185 @@ async fn disconnecting_mid_stream_settles_a_conservative_estimate() {
     // were already forwarded are converted into a conservative output estimate.
     assert!(event.totals.output_tokens > 0);
     assert!(event.totals.cost_micro_cny > 0);
+}
+
+/// Real RFC 1952 gzip generated via Node.js `zlib.gzipSync` for:
+/// `{"model":"deepseek-chat","max_tokens":1024,"stream":false,"messages":[{"role":"user","content":"hello "...x80}]}`
+const GZIP_NON_STREAM_HEX: &str = "1f8b080000000000000aedc4410ac2400c05d0ab94bf1e41c555ae2222a1fd5a686622930842e9dd7b0fe95bbc15d5271a0413f90972398db3260aaafe9ee90b5b402ee7ebad20b2532be4a5162ca88cd03703725fd1dd08c137d851307a4bb68460a6990fc7ff3ab6c7b603220504cf44020000";
+
+/// Real RFC 1952 gzip generated via Node.js `zlib.gzipSync(Buffer.alloc(65536, 0x41))`
+/// (64 KiB of `'A'` compressed to 97 bytes).
+const GZIP_BLOCK_64K_HEX: &str = "1f8b080000000000020aedc181000000008020b6fda516a90a0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000006a80069ba000000100";
+
+#[tokio::test]
+async fn gzip_request_verifies_wire_pop_decompresses_and_strips_content_encoding() {
+    let ctx = setup(None).await;
+    ctx.upstream.set_mode(Mode::Json);
+
+    let wire_bytes = hex::decode(GZIP_NON_STREAM_HEX).expect("valid hex");
+    let expected_json = format!(
+        "{{\"model\":\"deepseek-chat\",\"max_tokens\":1024,\"stream\":false,\"messages\":[{{\"role\":\"user\",\"content\":\"{}\"}}]}}",
+        "hello ".repeat(80)
+    );
+
+    let req = signed_raw_request(&ctx, wire_bytes, "nonce-gzip-ok-11111111", Some(" GZIP "));
+    let resp = ctx.h.raw(req, IP).await;
+    assert_eq!(resp.status, StatusCode::OK, "{:?}", resp.body);
+    assert_eq!(resp.body["id"], "msg_1");
+
+    let (authorization, hub_headers, forwarded) =
+        ctx.upstream.last_request().expect("upstream called");
+    assert_eq!(authorization.as_deref(), Some("Bearer sk-upstream-secret"));
+    assert_eq!(hub_headers, 0);
+    assert_eq!(
+        forwarded, expected_json,
+        "upstream must receive exact decompressed JSON"
+    );
+
+    let (upstream_encoding, upstream_length) = ctx
+        .upstream
+        .last_encoding_and_length()
+        .expect("upstream headers captured");
+    assert!(
+        upstream_encoding.is_none(),
+        "Content-Encoding must be stripped before forwarding upstream"
+    );
+    let expected_len = expected_json.len().to_string();
+    assert_eq!(
+        upstream_length.as_deref(),
+        Some(expected_len.as_str()),
+        "Content-Length must match decompressed JSON byte length"
+    );
+
+    // Explicit `identity` encoding must also pass through untouched.
+    let plain = stream_body(false);
+    let id_req = signed_raw_request(
+        &ctx,
+        plain.as_bytes().to_vec(),
+        "nonce-identity-222222",
+        Some("identity"),
+    );
+    let id_resp = ctx.h.raw(id_req, IP).await;
+    assert_eq!(id_resp.status, StatusCode::OK, "{:?}", id_resp.body);
+}
+
+#[tokio::test]
+async fn tampered_gzip_bytes_are_rejected_before_decompression() {
+    let ctx = setup(None).await;
+    let wire_bytes = hex::decode(GZIP_NON_STREAM_HEX).expect("valid hex");
+    let mut req = signed_raw_request(&ctx, wire_bytes, "nonce-tamper-gzip-1111", Some("gzip"));
+    // Replace body with invalid non-gzip bytes after signing; PoP verification
+    // runs on wire bytes FIRST so it must fail with device_pop_invalid (403)
+    // rather than reaching gzip decompression (400).
+    *req.body_mut() = Body::from(b"corrupt-tampered-bytes".to_vec());
+    let resp = ctx.h.raw(req, IP).await;
+    assert_eq!(resp.status, StatusCode::FORBIDDEN, "{:?}", resp.body);
+    assert_eq!(resp.code(), "device_pop_invalid");
+    assert!(ctx.upstream.last_request().is_none(), "upstream not called");
+
+    // Unauthenticated gzip request must be rejected with 401 before touching body.
+    let unauthed = Request::builder()
+        .method(Method::POST)
+        .uri(MESSAGES_PATH)
+        .header("content-type", "application/json")
+        .header("content-encoding", "gzip")
+        .body(Body::from(b"not-valid-gzip".to_vec()))
+        .expect("request builds");
+    let unauthed_resp = ctx.h.raw(unauthed, IP).await;
+    assert_eq!(unauthed_resp.status, StatusCode::UNAUTHORIZED);
+    assert!(ctx.upstream.last_request().is_none(), "upstream not called");
+}
+
+#[tokio::test]
+async fn corrupt_gzip_with_valid_pop_returns_400() {
+    let ctx = setup(None).await;
+
+    // 1) Completely malformed bytes with valid PoP signature.
+    let bad_req = signed_raw_request(
+        &ctx,
+        b"definitely-not-gzip-data".to_vec(),
+        "nonce-corrupt-gzip-111",
+        Some("gzip"),
+    );
+    let bad_resp = ctx.h.raw(bad_req, IP).await;
+    assert_eq!(
+        bad_resp.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        bad_resp.body
+    );
+    assert_eq!(bad_resp.code(), "invalid_request");
+
+    // 2) Valid gzip structure with corrupted CRC32 trailer and valid PoP signature.
+    let mut bad_crc = hex::decode(GZIP_NON_STREAM_HEX).expect("valid hex");
+    let crc_pos = bad_crc.len() - 8;
+    bad_crc[crc_pos] ^= 0xFF;
+    let crc_req = signed_raw_request(&ctx, bad_crc, "nonce-corrupt-crc-2222", Some("gzip"));
+    let crc_resp = ctx.h.raw(crc_req, IP).await;
+    assert_eq!(
+        crc_resp.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        crc_resp.body
+    );
+    assert_eq!(crc_resp.code(), "invalid_request");
+    assert!(ctx.upstream.last_request().is_none(), "upstream not called");
+}
+
+#[tokio::test]
+async fn gzip_bomb_over_16mib_with_valid_pop_returns_413_without_oom() {
+    let ctx = setup(None).await;
+    let block = hex::decode(GZIP_BLOCK_64K_HEX).expect("valid hex");
+    // 257 * 64 KiB = 16 MiB + 64 KiB decompressed from ~25 KiB wire bytes.
+    let mut bomb = Vec::with_capacity(block.len() * 257);
+    for _ in 0..257 {
+        bomb.extend_from_slice(&block);
+    }
+    assert!(bomb.len() < 32 * 1024);
+
+    let req = signed_raw_request(&ctx, bomb, "nonce-gzip-bomb-111111", Some("gzip"));
+    let resp = ctx.h.raw(req, IP).await;
+    assert_eq!(
+        resp.status,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "{:?}",
+        resp.body
+    );
+    assert_eq!(resp.code(), "payload_too_large");
+    assert!(ctx.upstream.last_request().is_none(), "upstream not called");
+}
+
+#[tokio::test]
+async fn unsupported_content_encoding_returns_415() {
+    let ctx = setup(None).await;
+    let body = stream_body(false);
+
+    for (encoding, nonce) in [
+        ("br", "nonce-unsupported-br-1"),
+        ("gzip, gzip", "nonce-unsupported-dbl2"),
+    ] {
+        let req = signed_raw_request(&ctx, body.as_bytes().to_vec(), nonce, Some(encoding));
+        let resp = ctx.h.raw(req, IP).await;
+        assert_eq!(
+            resp.status,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "encoding={encoding} body={:?}",
+            resp.body
+        );
+        assert_eq!(resp.code(), "unsupported_media_type");
+    }
+    assert!(ctx.upstream.last_request().is_none(), "upstream not called");
+}
+
+#[test]
+fn caddyfile_hardens_llm_proxy_timeouts_and_keeps_default_64kb_limit() {
+    let caddyfile = include_str!("../../../deploy/Caddyfile");
+    assert!(caddyfile.contains("read_body 180s"));
+    assert!(caddyfile.contains("dial_timeout 15s"));
+    assert!(caddyfile.contains("write_timeout 180s"));
+    assert!(caddyfile.contains("response_header_timeout 180s"));
+    assert!(caddyfile.contains("read_timeout 600s"));
+    assert!(caddyfile.contains("flush_interval -1"));
+    assert!(caddyfile.contains("max_size 16MB"));
+    assert!(caddyfile.contains("max_size 64KB"));
 }

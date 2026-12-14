@@ -29,6 +29,7 @@ use crate::store::llm::{LlmPrices, LlmUsageRecord, LlmUsageTotals, SettlementKin
 use crate::store::Store;
 
 use super::error::LlmError;
+use super::gzip::{self, GzipError};
 use super::pop::{self, PopHeaders};
 use super::runtime::{AdmissionError, StreamPermit};
 use super::service::{shanghai_day, LlmGateway};
@@ -78,6 +79,11 @@ pub async fn forward(
         policy.require_device_pop,
     )
     .await?;
+
+    // Decompress only AFTER PoP verification succeeds on the raw wire bytes so
+    // unauthenticated callers can never trigger decompression work or gzip-bomb
+    // probing.
+    let body = decode_request_body(headers, body, gateway.settings().max_body_bytes)?;
 
     let probe: MessagesProbe = serde_json::from_slice(&body)
         .map_err(|_| LlmError::invalid_request("Request body must be a JSON object"))?;
@@ -241,6 +247,45 @@ fn is_event_stream(response: &reqwest::Response) -> bool {
 
 fn client_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+/// Inspect `Content-Encoding` and, when `gzip`, inflate the verified wire bytes
+/// under the gateway's strict decoded-size ceiling (`16 MiB` by default).
+///
+/// Missing or `identity` encodings pass through untouched (zero copy) to remain
+/// 100% compatible with older clients. Any unknown or multi-layer encoding is
+/// rejected with `415 Unsupported Media Type`.
+fn decode_request_body(
+    headers: &HeaderMap,
+    wire_body: Bytes,
+    max_decoded_bytes: usize,
+) -> Result<Bytes, LlmError> {
+    let mut encodings = Vec::new();
+    for raw in headers.get_all(header::CONTENT_ENCODING) {
+        let value = raw
+            .to_str()
+            .map_err(|_| LlmError::unsupported_media_type())?;
+        for part in value.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                encodings.push(trimmed.to_ascii_lowercase());
+            }
+        }
+    }
+
+    match encodings.as_slice() {
+        [] => Ok(wire_body),
+        [enc] if enc == "identity" => Ok(wire_body),
+        [enc] if enc == "gzip" => {
+            let decoded =
+                gzip::gunzip_bounded(&wire_body, max_decoded_bytes).map_err(|err| match err {
+                    GzipError::TooLarge => LlmError::payload_too_large(),
+                    GzipError::Invalid(_) => LlmError::invalid_request("Invalid gzip request body"),
+                })?;
+            Ok(Bytes::from(decoded))
+        }
+        _ => Err(LlmError::unsupported_media_type()),
+    }
 }
 
 // ------------------------------------------------------------------------ PoP

@@ -41,6 +41,22 @@ impl LlmError {
         LlmError::new(StatusCode::BAD_REQUEST, "invalid_request", message)
     }
 
+    pub fn payload_too_large() -> Self {
+        LlmError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            "Request body exceeds the 16 MiB limit",
+        )
+    }
+
+    pub fn unsupported_media_type() -> Self {
+        LlmError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_media_type",
+            "Unsupported Content-Encoding; only gzip and identity are supported",
+        )
+    }
+
     pub fn not_a_member() -> Self {
         LlmError::new(
             StatusCode::FORBIDDEN,
@@ -141,7 +157,7 @@ struct ErrorInner<'a> {
 
 fn anthropic_type(status: StatusCode) -> &'static str {
     match status.as_u16() {
-        400 | 413 | 422 => "invalid_request_error",
+        400 | 413 | 415 | 422 => "invalid_request_error",
         401 => "authentication_error",
         403 => "permission_error",
         404 => "not_found_error",
