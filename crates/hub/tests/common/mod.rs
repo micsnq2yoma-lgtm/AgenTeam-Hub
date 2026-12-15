@@ -16,6 +16,7 @@ use hub::challenge::{
     device_pop_message, solve_pow, target_sha256_hex, ChallengeKind, ChallengePurpose,
 };
 use hub::clock::ManualClock;
+use hub::desktop_updates::{DesktopUpdatesConfig, DesktopUpdatesService};
 use hub::http::{router, AppState};
 use hub::identity::Identifier;
 use hub::mail::FakeMail;
@@ -133,6 +134,30 @@ impl Harness {
         )
     }
 
+    /// Harness with custom desktop-updates (ISS-023) configuration.
+    pub fn with_desktop_updates(
+        hub_store: Arc<dyn HubStore>,
+        policy: AuthPolicy,
+        desktop_updates: DesktopUpdatesConfig,
+    ) -> Self {
+        Self::build(
+            hub_store,
+            policy,
+            TrustedKeys::default(),
+            None,
+            hub::config::SpeechConfig {
+                daily_minutes: 60,
+                monthly_minutes: 300,
+                ..Default::default()
+            }
+            .limits(),
+            hub::config::SpeechConfig::default().global_limits(),
+            Some(hub::config::SpeechConfig::default().per_user_max_active_jobs),
+            None,
+            desktop_updates,
+        )
+    }
+
     /// Same harness with an organization LLM gateway mounted.
     #[allow(clippy::too_many_arguments)]
     pub fn with_speech_limits_and_llm(
@@ -144,6 +169,31 @@ impl Harness {
         speech_global_limits: Option<Limits>,
         speech_max_active_jobs: Option<u32>,
         llm: Option<Arc<hub::llm::LlmGateway>>,
+    ) -> Self {
+        Self::build(
+            hub_store,
+            policy,
+            keys,
+            speech,
+            speech_limits,
+            speech_global_limits,
+            speech_max_active_jobs,
+            llm,
+            DesktopUpdatesConfig::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        hub_store: Arc<dyn HubStore>,
+        policy: AuthPolicy,
+        keys: TrustedKeys,
+        speech: Option<Arc<hub::speech::owner::Owner>>,
+        speech_limits: Limits,
+        speech_global_limits: Option<Limits>,
+        speech_max_active_jobs: Option<u32>,
+        llm: Option<Arc<hub::llm::LlmGateway>>,
+        desktop_updates: DesktopUpdatesConfig,
     ) -> Self {
         let store: Arc<dyn Store> = hub_store.clone();
         let sms = Arc::new(FakeSms::new());
@@ -160,6 +210,8 @@ impl Harness {
         let skills = SkillsService::new(hub_store.clone(), clock.clone(), keys);
         let teams = TeamService::new(store.clone(), clock.clone(), PEPPER.to_vec());
         let team_bundles = TeamBundleService::new(store.clone(), clock.clone());
+        let desktop_updates =
+            DesktopUpdatesService::new(store.clone(), clock.clone(), desktop_updates);
         let app = router(AppState {
             svc: Arc::new(svc),
             speech,
@@ -169,6 +221,7 @@ impl Harness {
             skills: Arc::new(skills),
             teams: Arc::new(teams),
             team_bundles: Arc::new(team_bundles),
+            desktop_updates: Arc::new(desktop_updates),
             llm,
             trust_proxy_headers: false,
         });

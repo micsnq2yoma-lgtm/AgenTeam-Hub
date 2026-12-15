@@ -50,6 +50,7 @@ async fn main() -> anyhow::Result<()> {
         skills: services.skills,
         teams: services.teams,
         team_bundles: services.team_bundles,
+        desktop_updates: services.desktop_updates,
         llm: services.llm,
         trust_proxy_headers: cfg.trust_proxy_headers,
     });
