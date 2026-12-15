@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use super::desktop_updates::{
     ActivateReleaseOutcome, BetaChannelHead, BetaRelease, BetaReleaseStatus, DesktopUpdateStore,
-    PromoteReleaseOutcome, RevokeReleaseOutcome,
+    InsertBetaReleaseOutcome, PromoteReleaseOutcome, RevokeReleaseOutcome,
 };
 use super::llm::{
     LlmModelRow, LlmOrgCatalog, LlmOrgRef, LlmPolicy, LlmStore, LlmUpstreamRow,
@@ -2713,19 +2713,27 @@ impl DesktopUpdateStore for MemoryStore {
         Ok(true)
     }
 
-    async fn insert_beta_release(&self, release: BetaRelease) -> StoreResult<bool> {
+    async fn insert_beta_release(
+        &self,
+        release: BetaRelease,
+    ) -> StoreResult<InsertBetaReleaseOutcome> {
         let mut g = self.lock();
-        if g.beta_releases.contains_key(&release.release_id) {
-            return Ok(false);
-        }
-        if g.beta_releases
+        if let Some(existing) = g
+            .beta_releases
             .values()
-            .any(|r| r.target == release.target && r.version == release.version)
+            .find(|r| r.target == release.target && r.version == release.version)
         {
-            return Ok(false);
+            return Ok(if existing.status == BetaReleaseStatus::Revoked {
+                InsertBetaReleaseOutcome::TombstoneConflict
+            } else {
+                InsertBetaReleaseOutcome::VersionConflict
+            });
+        }
+        if g.beta_releases.contains_key(&release.release_id) {
+            return Ok(InsertBetaReleaseOutcome::VersionConflict);
         }
         g.beta_releases.insert(release.release_id.clone(), release);
-        Ok(true)
+        Ok(InsertBetaReleaseOutcome::Inserted)
     }
 
     async fn get_beta_release(&self, release_id: &str) -> StoreResult<Option<BetaRelease>> {
@@ -2814,6 +2822,10 @@ impl DesktopUpdateStore for MemoryStore {
                 .map(|h| h.generation)
                 .unwrap_or(1)
         });
+        let active_release_id = g
+            .beta_channel_heads
+            .get(&target)
+            .and_then(|h| h.active_release_id.clone());
         let release = g
             .beta_releases
             .get(release_id)
@@ -2822,6 +2834,7 @@ impl DesktopUpdateStore for MemoryStore {
         Ok(RevokeReleaseOutcome::Revoked {
             release: Box::new(release),
             generation,
+            active_release_id,
         })
     }
 

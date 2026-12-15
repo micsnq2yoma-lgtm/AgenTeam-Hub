@@ -201,7 +201,18 @@ fn replace_header(headers: &mut Vec<(String, String)>, name: &str, value: &str) 
 }
 
 fn fresh_nonce() -> String {
-    format!("nonce-{}", Uuid::new_v4().simple())
+    Uuid::new_v4().simple().to_string()
+}
+
+fn assert_desktop_error(resp: &TestResp, status: StatusCode, code: &str) {
+    assert_eq!(resp.status, status, "body: {}", resp.text());
+    assert!(is_no_store(resp));
+    assert_eq!(resp.json["error"], code, "body: {}", resp.text());
+    assert!(
+        !resp.json["message"].as_str().unwrap_or_default().is_empty(),
+        "missing message: {}",
+        resp.text()
+    );
 }
 
 /// Perform a properly signed and purpose-bound PoP request.
@@ -309,7 +320,17 @@ async fn run_full_suite(hub_store: Arc<dyn HubStore>, org_slug: &str, base_major
     let now = h.clock.now();
     let run_id = Uuid::new_v4().simple().to_string();
     let short = &run_id[..10];
-    let rel = |label: &str| format!("rel-{short}-{label}");
+    let rel = |label: &str| {
+        let clean: String = label
+            .chars()
+            .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            .collect();
+        let mut suffix = format!("{short}{clean}");
+        while suffix.len() < 16 {
+            suffix.push('0');
+        }
+        format!("rel_{suffix}")
+    };
     let v = |minor: u32, patch: u32| format!("{base_major}.{minor}.{patch}");
     let target = "windows-x86_64";
     let mac_target = "darwin-aarch64";
@@ -325,8 +346,7 @@ async fn run_full_suite(hub_store: Arc<dyn HubStore>, org_slug: &str, base_major
         None,
     )
     .await;
-    assert_eq!(resp.status, StatusCode::UNAUTHORIZED);
-    assert!(is_no_store(&resp));
+    assert_desktop_error(&resp, StatusCode::UNAUTHORIZED, "ADMIN_UNAUTHORIZED");
     let resp = admin_call(
         &h,
         Method::POST,
@@ -335,7 +355,7 @@ async fn run_full_suite(hub_store: Arc<dyn HubStore>, org_slug: &str, base_major
         Some("wrong-admin-token"),
     )
     .await;
-    assert_eq!(resp.status, StatusCode::UNAUTHORIZED);
+    assert_desktop_error(&resp, StatusCode::UNAUTHORIZED, "ADMIN_UNAUTHORIZED");
     let resp = admin_call(
         &h,
         Method::POST,
@@ -344,8 +364,7 @@ async fn run_full_suite(hub_store: Arc<dyn HubStore>, org_slug: &str, base_major
         Some("pt_publisher_token_must_never_work"),
     )
     .await;
-    assert_eq!(resp.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(resp.json["error"], "PUBLISHER_TOKEN_NOT_ALLOWED");
+    assert_desktop_error(&resp, StatusCode::UNAUTHORIZED, "ADMIN_UNAUTHORIZED");
 
     // Disabled control plane (no configured admin token) returns uniform 503.
     {
@@ -363,7 +382,11 @@ async fn run_full_suite(hub_store: Arc<dyn HubStore>, org_slug: &str, base_major
             None,
         )
         .await;
-        assert_eq!(resp.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_desktop_error(
+            &resp,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ADMIN_NOT_CONFIGURED",
+        );
         let resp = admin_call(
             &disabled,
             Method::POST,
@@ -372,10 +395,13 @@ async fn run_full_suite(hub_store: Arc<dyn HubStore>, org_slug: &str, base_major
             Some("anything"),
         )
         .await;
-        assert_eq!(resp.status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(resp.json["error"], "ADMIN_DISABLED");
+        assert_desktop_error(
+            &resp,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ADMIN_NOT_CONFIGURED",
+        );
     }
-    // Misconfigured `pt_` admin token is treated as disabled, never accepted.
+    // Misconfigured `pt_` admin token is never accepted (uniform 401).
     {
         let mut cfg = test_config();
         cfg.admin_token = Some("pt_should_be_rejected".to_string());
@@ -389,7 +415,7 @@ async fn run_full_suite(hub_store: Arc<dyn HubStore>, org_slug: &str, base_major
             Some("pt_should_be_rejected"),
         )
         .await;
-        assert_eq!(resp.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_desktop_error(&resp, StatusCode::UNAUTHORIZED, "ADMIN_UNAUTHORIZED");
     }
 
     // ------------------------------------------------------ candidate validation
@@ -399,42 +425,79 @@ async fn run_full_suite(hub_store: Arc<dyn HubStore>, org_slug: &str, base_major
         target,
     );
     let resp = create_candidate(&h, bad.clone()).await;
-    assert_eq!(resp.status, StatusCode::BAD_REQUEST);
-    assert_eq!(resp.json["error"], "INVALID_VERSION");
+    assert_desktop_error(&resp, StatusCode::BAD_REQUEST, "INVALID_REQUEST");
     bad = candidate_json(&rel("bad-version2"), &format!("0{base_major}.0.2"), target);
     let resp = create_candidate(&h, bad).await;
-    assert_eq!(resp.status, StatusCode::BAD_REQUEST);
-    assert_eq!(resp.json["error"], "INVALID_VERSION");
+    assert_desktop_error(&resp, StatusCode::BAD_REQUEST, "INVALID_REQUEST");
+
+    // release_id must be strictly `rel_[a-z0-9]{16,48}`.
+    for bad_id in [
+        "rel_short".to_string(),
+        format!("rel_{}", "a".repeat(49)),
+        format!("rel_{}", "A".repeat(16)),
+        format!("rel-{}", "a".repeat(16)),
+        format!("rel_{}-abc", "a".repeat(12)),
+        "rel_0123456789ABCDEF".to_string(),
+    ] {
+        let bad = candidate_json(&bad_id, &v(0, 2), target);
+        let resp = create_candidate(&h, bad).await;
+        assert_desktop_error(&resp, StatusCode::BAD_REQUEST, "INVALID_REQUEST");
+    }
+    let mut missing_id = candidate_json(&rel("missing-id"), &v(0, 2), target);
+    missing_id.as_object_mut().unwrap().remove("release_id");
+    let resp = create_candidate(&h, missing_id).await;
+    assert_desktop_error(&resp, StatusCode::BAD_REQUEST, "INVALID_REQUEST");
 
     let mut bad = candidate_json(&rel("bad-sha"), &v(0, 2), target);
     bad["sha256"] = json!("AB".repeat(32));
     let resp = create_candidate(&h, bad).await;
-    assert_eq!(resp.status, StatusCode::BAD_REQUEST);
-    assert_eq!(resp.json["error"], "INVALID_SHA256");
+    assert_desktop_error(&resp, StatusCode::BAD_REQUEST, "INVALID_REQUEST");
 
     let mut bad = candidate_json(&rel("bad-target"), &v(0, 2), "linux-x86_64");
     let resp = create_candidate(&h, bad.clone()).await;
-    assert_eq!(resp.status, StatusCode::BAD_REQUEST);
-    assert_eq!(resp.json["error"], "INVALID_TARGET");
+    assert_desktop_error(&resp, StatusCode::BAD_REQUEST, "INVALID_REQUEST");
     bad["target"] = json!(target);
 
     let mut bad_size = candidate_json(&rel("bad-size"), &v(0, 2), target);
     bad_size["size_bytes"] = json!(0);
     let resp = create_candidate(&h, bad_size).await;
-    assert_eq!(resp.status, StatusCode::BAD_REQUEST);
-    assert_eq!(resp.json["error"], "INVALID_SIZE");
+    assert_desktop_error(&resp, StatusCode::BAD_REQUEST, "INVALID_REQUEST");
 
     let mut bad_sig = candidate_json(&rel("bad-sig"), &v(0, 2), target);
     bad_sig["signature"] = json!("   ");
     let resp = create_candidate(&h, bad_sig).await;
-    assert_eq!(resp.status, StatusCode::BAD_REQUEST);
-    assert_eq!(resp.json["error"], "INVALID_SIGNATURE");
+    assert_desktop_error(&resp, StatusCode::BAD_REQUEST, "INVALID_REQUEST");
 
-    let mut bad_key = candidate_json(&rel("bad-key"), &v(0, 2), target);
-    bad_key["artifact_key"] = json!("candidates/../escape.exe");
-    let resp = create_candidate(&h, bad_key).await;
-    assert_eq!(resp.status, StatusCode::BAD_REQUEST);
-    assert_eq!(resp.json["error"], "INVALID_ARTIFACT_KEY");
+    // artifact_key must be prefix-bound to release_id/target/sha256 with
+    // exactly one safe filename segment.
+    let key_rel = rel("bad-key");
+    let key_sha = "ab".repeat(32);
+    let bad_keys = [
+        "candidates/../escape.exe".to_string(),
+        format!("other/{key_rel}/{target}/{key_sha}/setup.exe"),
+        format!(
+            "candidates/{}/{target}/{key_sha}/setup.exe",
+            rel("otherrel")
+        ),
+        format!("candidates/{key_rel}/darwin-aarch64/{key_sha}/setup.exe"),
+        format!(
+            "candidates/{key_rel}/{target}/{}/setup.exe",
+            "cd".repeat(32)
+        ),
+        format!("candidates/{key_rel}/{target}/{key_sha}/"),
+        format!("candidates/{key_rel}/{target}/{key_sha}/sub/setup.exe"),
+        format!("candidates/{key_rel}/{target}/{key_sha}/../setup.exe"),
+        format!("candidates/{key_rel}/{target}/{key_sha}/.."),
+        format!("candidates/{key_rel}/{target}/{key_sha}/."),
+        format!("candidates/{key_rel}/{target}/{key_sha}/bad\\name.exe"),
+        format!("candidates/{key_rel}/{target}/{key_sha}/bad\nname.exe"),
+    ];
+    for artifact_key in bad_keys {
+        let mut body = candidate_json(&key_rel, &v(0, 2), target);
+        body["artifact_key"] = json!(artifact_key);
+        let resp = create_candidate(&h, body).await;
+        assert_desktop_error(&resp, StatusCode::BAD_REQUEST, "INVALID_REQUEST");
+    }
 
     // Successful create (STAGED) + duplicate target/version conflict.
     let rel_1 = rel("0816");
@@ -444,8 +507,7 @@ async fn run_full_suite(hub_store: Arc<dyn HubStore>, org_slug: &str, base_major
     assert_eq!(resp.json["status"], "STAGED");
     assert_eq!(resp.json["release_id"], rel_1);
     let resp = create_candidate(&h, candidate_json(&rel("0816-dup"), &version_1, target)).await;
-    assert_eq!(resp.status, StatusCode::CONFLICT);
-    assert_eq!(resp.json["error"], "RELEASE_CONFLICT");
+    assert_desktop_error(&resp, StatusCode::CONFLICT, "VERSION_CONFLICT");
     // Same version on another target is allowed.
     let rel_mac = rel("0816-mac");
     let resp = create_candidate(&h, candidate_json(&rel_mac, &version_1, mac_target)).await;
@@ -486,7 +548,7 @@ async fn run_full_suite(hub_store: Arc<dyn HubStore>, org_slug: &str, base_major
     assert_eq!(resp.status, StatusCode::OK);
     assert_eq!(resp.json["eligible"], false);
 
-    // Wrong purpose header, wrong POP version, tampered signature.
+    // Wrong purpose header, wrong POP version, tampered signature, strict formats.
     let mut headers = build_pop_headers(
         &h,
         &member,
@@ -499,7 +561,7 @@ async fn run_full_suite(hub_store: Arc<dyn HubStore>, org_slug: &str, base_major
     );
     replace_header(&mut headers, HEADER_PURPOSE, "beta-check");
     let resp = raw_send(&h, Method::GET, eligibility_path, headers, vec![]).await;
-    assert_eq!(resp.status, StatusCode::UNAUTHORIZED);
+    assert_desktop_error(&resp, StatusCode::UNAUTHORIZED, "POP_INVALID");
 
     let mut headers = build_pop_headers(
         &h,
@@ -513,7 +575,7 @@ async fn run_full_suite(hub_store: Arc<dyn HubStore>, org_slug: &str, base_major
     );
     replace_header(&mut headers, HEADER_POP_VERSION, "AT-UPD-POP-2");
     let resp = raw_send(&h, Method::GET, eligibility_path, headers, vec![]).await;
-    assert_eq!(resp.status, StatusCode::UNAUTHORIZED);
+    assert_desktop_error(&resp, StatusCode::UNAUTHORIZED, "POP_INVALID");
 
     let mut headers = build_pop_headers(
         &h,
@@ -535,7 +597,43 @@ async fn run_full_suite(hub_store: Arc<dyn HubStore>, org_slug: &str, base_major
     sig.push(if last == 'A' { 'B' } else { 'A' });
     replace_header(&mut headers, HEADER_SIGNATURE, &sig);
     let resp = raw_send(&h, Method::GET, eligibility_path, headers, vec![]).await;
-    assert_eq!(resp.status, StatusCode::UNAUTHORIZED);
+    assert_desktop_error(&resp, StatusCode::UNAUTHORIZED, "POP_INVALID");
+
+    // Padded Base64url signature is rejected.
+    let mut headers = build_pop_headers(
+        &h,
+        &member,
+        "GET",
+        eligibility_path,
+        &[],
+        "eligibility",
+        0,
+        &fresh_nonce(),
+    );
+    let sig = headers
+        .iter()
+        .find(|(k, _)| k == HEADER_SIGNATURE)
+        .unwrap()
+        .1
+        .clone();
+    replace_header(&mut headers, HEADER_SIGNATURE, &format!("{sig}=="));
+    let resp = raw_send(&h, Method::GET, eligibility_path, headers, vec![]).await;
+    assert_desktop_error(&resp, StatusCode::UNAUTHORIZED, "POP_INVALID");
+
+    // Missing PoP header after valid Bearer -> uniform POP_INVALID.
+    let mut headers = build_pop_headers(
+        &h,
+        &member,
+        "GET",
+        eligibility_path,
+        &[],
+        "eligibility",
+        0,
+        &fresh_nonce(),
+    );
+    headers.retain(|(k, _)| !k.eq_ignore_ascii_case(HEADER_SIGNATURE));
+    let resp = raw_send(&h, Method::GET, eligibility_path, headers, vec![]).await;
+    assert_desktop_error(&resp, StatusCode::UNAUTHORIZED, "POP_INVALID");
 
     // Timestamp skew: ±300 accepted at boundary, ±301 rejected.
     for offset in [-300_i64, 300_i64] {
@@ -564,10 +662,10 @@ async fn run_full_suite(hub_store: Arc<dyn HubStore>, org_slug: &str, base_major
             &fresh_nonce(),
         );
         let resp = raw_send(&h, Method::GET, eligibility_path, headers, vec![]).await;
-        assert_eq!(resp.status, StatusCode::UNAUTHORIZED, "offset {offset}");
+        assert_desktop_error(&resp, StatusCode::UNAUTHORIZED, "POP_INVALID");
     }
 
-    // Nonce replay rejected; 129-char nonce rejected.
+    // Nonce replay rejected; strict `^[0-9a-f]{16,64}$` nonce enforced.
     let replay_nonce = fresh_nonce();
     let headers = build_pop_headers(
         &h,
@@ -582,21 +680,28 @@ async fn run_full_suite(hub_store: Arc<dyn HubStore>, org_slug: &str, base_major
     let resp = raw_send(&h, Method::GET, eligibility_path, headers.clone(), vec![]).await;
     assert_eq!(resp.status, StatusCode::OK);
     let resp = raw_send(&h, Method::GET, eligibility_path, headers, vec![]).await;
-    assert_eq!(resp.status, StatusCode::UNAUTHORIZED);
+    assert_desktop_error(&resp, StatusCode::UNAUTHORIZED, "POP_INVALID");
 
-    let long_nonce = "a".repeat(129);
-    let headers = build_pop_headers(
-        &h,
-        &member,
-        "GET",
-        eligibility_path,
-        &[],
-        "eligibility",
-        0,
-        &long_nonce,
-    );
-    let resp = raw_send(&h, Method::GET, eligibility_path, headers, vec![]).await;
-    assert_eq!(resp.status, StatusCode::UNAUTHORIZED);
+    for bad_nonce in [
+        "a".repeat(65),
+        "a".repeat(15),
+        format!("nonce-{}", Uuid::new_v4().simple()),
+        "0123456789ABCDEF".to_string(),
+        "0123456789abcdeZ".to_string(),
+    ] {
+        let headers = build_pop_headers(
+            &h,
+            &member,
+            "GET",
+            eligibility_path,
+            &[],
+            "eligibility",
+            0,
+            &bad_nonce,
+        );
+        let resp = raw_send(&h, Method::GET, eligibility_path, headers, vec![]).await;
+        assert_desktop_error(&resp, StatusCode::UNAUTHORIZED, "POP_INVALID");
+    }
 
     // Device belonging to another user rejected even with valid member token.
     let mut headers = build_pop_headers(
@@ -615,9 +720,9 @@ async fn run_full_suite(hub_store: Arc<dyn HubStore>, org_slug: &str, base_major
         &nonmember.device_id.to_string(),
     );
     let resp = raw_send(&h, Method::GET, eligibility_path, headers, vec![]).await;
-    assert_eq!(resp.status, StatusCode::UNAUTHORIZED);
+    assert_desktop_error(&resp, StatusCode::UNAUTHORIZED, "POP_INVALID");
 
-    // Revoked device rejected immediately.
+    // Revoked device revokes its sessions, so Bearer parsing fails first.
     let revoked_actor = make_actor(&h, &format!("revoked-{org_slug}@example.com"), 13).await;
     h.store
         .revoke_device(revoked_actor.device_id, now)
@@ -632,7 +737,7 @@ async fn run_full_suite(hub_store: Arc<dyn HubStore>, org_slug: &str, base_major
         "eligibility",
     )
     .await;
-    assert_eq!(resp.status, StatusCode::UNAUTHORIZED);
+    assert_desktop_error(&resp, StatusCode::UNAUTHORIZED, "UNAUTHORIZED");
 
     // Device without Ed25519 pubkey rejected.
     let no_key_actor = make_actor(&h, &format!("nokey-{org_slug}@example.com"), 14).await;
@@ -679,16 +784,14 @@ async fn run_full_suite(hub_store: Arc<dyn HubStore>, org_slug: &str, base_major
         "eligibility",
     )
     .await;
-    assert_eq!(resp.status, StatusCode::UNAUTHORIZED);
-
-    // --------------------------------------------------- beta latest & presign
+    assert_desktop_error(&resp, StatusCode::UNAUTHORIZED, "POP_INVALID");
     let latest_path = format!("/v1/desktop-updates/beta/latest/{target}");
     // Empty head -> 204 with no-store.
     let resp = signed_call(&h, &member, Method::GET, &latest_path, None, "beta-check").await;
     assert_eq!(resp.status, StatusCode::NO_CONTENT);
     assert!(is_no_store(&resp));
 
-    // Non-member -> 403 exact body.
+    // Non-member -> 403 with message.
     let resp = signed_call(
         &h,
         &nonmember,
@@ -698,14 +801,12 @@ async fn run_full_suite(hub_store: Arc<dyn HubStore>, org_slug: &str, base_major
         "beta-check",
     )
     .await;
-    assert_eq!(resp.status, StatusCode::FORBIDDEN);
-    assert_eq!(resp.json, json!({ "error": "BETA_NOT_ELIGIBLE" }));
-    assert!(is_no_store(&resp));
+    assert_desktop_error(&resp, StatusCode::FORBIDDEN, "BETA_NOT_ELIGIBLE");
 
-    // Unknown target -> 404.
+    // Unknown target -> 404 INVALID_TARGET.
     let unknown_path = "/v1/desktop-updates/beta/latest/linux-x86_64";
     let resp = signed_call(&h, &member, Method::GET, unknown_path, None, "beta-check").await;
-    assert_eq!(resp.status, StatusCode::NOT_FOUND);
+    assert_desktop_error(&resp, StatusCode::NOT_FOUND, "INVALID_TARGET");
 
     // PoP path tampering: signature covers path without query, request adds query.
     let body_bytes = Vec::new();
@@ -721,7 +822,7 @@ async fn run_full_suite(hub_store: Arc<dyn HubStore>, org_slug: &str, base_major
     );
     let tampered_path = format!("{latest_path}?current_version=0.0.1");
     let resp = raw_send(&h, Method::GET, &tampered_path, headers, body_bytes).await;
-    assert_eq!(resp.status, StatusCode::UNAUTHORIZED);
+    assert_desktop_error(&resp, StatusCode::UNAUTHORIZED, "POP_INVALID");
 
     // Activate candidate -> latest returns Tauri-compatible payload.
     let resp = admin_call(
@@ -735,6 +836,7 @@ async fn run_full_suite(hub_store: Arc<dyn HubStore>, org_slug: &str, base_major
     assert_eq!(resp.status, StatusCode::OK, "{}", resp.text());
     assert_eq!(resp.json["status"], "ACTIVE");
     assert_eq!(resp.json["generation"], 1);
+    assert_eq!(resp.json["active_release_id"], rel_1);
 
     let resp = signed_call(&h, &member, Method::GET, &latest_path, None, "beta-check").await;
     assert_eq!(resp.status, StatusCode::OK, "{}", resp.text());
@@ -783,11 +885,10 @@ async fn run_full_suite(hub_store: Arc<dyn HubStore>, org_slug: &str, base_major
     assert_eq!(resp.status, StatusCode::OK);
     let invalid = format!("{latest_path}?current_version={version_1}-beta.1");
     let resp = signed_call(&h, &member, Method::GET, &invalid, None, "beta-check").await;
-    assert_eq!(resp.status, StatusCode::BAD_REQUEST);
-    assert_eq!(resp.json["error"], "INVALID_CURRENT_VERSION");
+    assert_desktop_error(&resp, StatusCode::BAD_REQUEST, "INVALID_VERSION");
     let dup = format!("{latest_path}?current_version={version_1}&current_version={version_1}");
     let resp = signed_call(&h, &member, Method::GET, &dup, None, "beta-check").await;
-    assert_eq!(resp.status, StatusCode::BAD_REQUEST);
+    assert_desktop_error(&resp, StatusCode::BAD_REQUEST, "INVALID_REQUEST");
 
     // ----------------------------------------------------- authorize-install
     let authz_path = "/v1/desktop-updates/beta/authorize-install";
@@ -813,7 +914,93 @@ async fn run_full_suite(hub_store: Arc<dyn HubStore>, org_slug: &str, base_major
     assert_eq!(resp.json["version"], version_1);
     assert_eq!(resp.json["generation"], 1);
 
-    // Non-member gets 403 before any release lookup.
+    // §3.1 validation order: Bearer/PoP (401) -> body validation (400) ->
+    // membership (403) -> lookup (404) -> revoked (410) -> state (409).
+    let invalid_bodies = [
+        {
+            let mut b = authz_body.clone();
+            b["release_id"] = json!("bad-release-id");
+            b
+        },
+        {
+            let mut b = authz_body.clone();
+            b["target"] = json!("linux-x86_64");
+            b
+        },
+        {
+            let mut b = authz_body.clone();
+            b["version"] = json!(format!("{version_1}-beta.1"));
+            b
+        },
+        {
+            let mut b = authz_body.clone();
+            b["sha256"] = json!("AB".repeat(32));
+            b
+        },
+        {
+            let mut b = authz_body.clone();
+            b.as_object_mut().unwrap().remove("sha256");
+            b
+        },
+    ];
+    for invalid_body in &invalid_bodies {
+        let resp = signed_call(
+            &h,
+            &member,
+            Method::POST,
+            authz_path,
+            Some(invalid_body.clone()),
+            "authorize-install",
+        )
+        .await;
+        assert_desktop_error(&resp, StatusCode::BAD_REQUEST, "INVALID_REQUEST");
+        // Validation (400) runs before membership check (403).
+        let resp = signed_call(
+            &h,
+            &nonmember,
+            Method::POST,
+            authz_path,
+            Some(invalid_body.clone()),
+            "authorize-install",
+        )
+        .await;
+        assert_desktop_error(&resp, StatusCode::BAD_REQUEST, "INVALID_REQUEST");
+    }
+
+    // Malformed JSON with valid PoP -> 400 INVALID_REQUEST.
+    {
+        let malformed = br#"{"release_id":"#;
+        let headers = build_pop_headers(
+            &h,
+            &member,
+            "POST",
+            authz_path,
+            malformed,
+            "authorize-install",
+            0,
+            &fresh_nonce(),
+        );
+        let resp = raw_send(&h, Method::POST, authz_path, headers, malformed.to_vec()).await;
+        assert_desktop_error(&resp, StatusCode::BAD_REQUEST, "INVALID_REQUEST");
+    }
+
+    // Non-member gets 403 before release lookup, even for a missing release.
+    let missing = json!({
+        "release_id": rel("does-not-exist"),
+        "target": target,
+        "version": version_1,
+        "sha256": "ab".repeat(32),
+    });
+    let resp = signed_call(
+        &h,
+        &nonmember,
+        Method::POST,
+        authz_path,
+        Some(missing.clone()),
+        "authorize-install",
+    )
+    .await;
+    assert_desktop_error(&resp, StatusCode::FORBIDDEN, "BETA_NOT_ELIGIBLE");
     let resp = signed_call(
         &h,
         &nonmember,
@@ -823,16 +1010,20 @@ async fn run_full_suite(hub_store: Arc<dyn HubStore>, org_slug: &str, base_major
         "authorize-install",
     )
     .await;
-    assert_eq!(resp.status, StatusCode::FORBIDDEN);
-    assert_eq!(resp.json, json!({ "error": "BETA_NOT_ELIGIBLE" }));
+    assert_desktop_error(&resp, StatusCode::FORBIDDEN, "BETA_NOT_ELIGIBLE");
+    let resp = signed_call(
+        &h,
+        &member,
+        Method::POST,
+        authz_path,
+        Some(missing),
+        "authorize-install",
+    )
+    .await;
+    assert_desktop_error(&resp, StatusCode::NOT_FOUND, "RELEASE_NOT_FOUND");
 
     // Wrong purpose header/signature purpose.
-    let bad_purpose = json!({
-        "release_id": rel_1,
-        "target": target,
-        "version": version_1,
-        "sha256": "ab".repeat(32),
-    });
+    let bad_purpose = authz_body.clone();
     let body_bytes = serde_json::to_vec(&bad_purpose).unwrap();
     let headers = build_pop_headers(
         &h,
@@ -845,7 +1036,7 @@ async fn run_full_suite(hub_store: Arc<dyn HubStore>, org_slug: &str, base_major
         &fresh_nonce(),
     );
     let resp = raw_send(&h, Method::POST, authz_path, headers, body_bytes.clone()).await;
-    assert_eq!(resp.status, StatusCode::UNAUTHORIZED);
+    assert_desktop_error(&resp, StatusCode::UNAUTHORIZED, "POP_INVALID");
 
     // Tampered body with a signature made for the original body.
     let headers = build_pop_headers(
@@ -862,9 +1053,9 @@ async fn run_full_suite(hub_store: Arc<dyn HubStore>, org_slug: &str, base_major
     tampered["version"] = json!(v(9, 9));
     let tampered_bytes = serde_json::to_vec(&tampered).unwrap();
     let resp = raw_send(&h, Method::POST, authz_path, headers, tampered_bytes).await;
-    assert_eq!(resp.status, StatusCode::UNAUTHORIZED);
+    assert_desktop_error(&resp, StatusCode::UNAUTHORIZED, "POP_INVALID");
 
-    // Metadata mismatch -> 409.
+    // Metadata mismatch -> 409 RELEASE_STATE_CONFLICT.
     let mut mismatch = authz_body.clone();
     mismatch["sha256"] = json!("cd".repeat(32));
     let resp = signed_call(
@@ -876,8 +1067,7 @@ async fn run_full_suite(hub_store: Arc<dyn HubStore>, org_slug: &str, base_major
         "authorize-install",
     )
     .await;
-    assert_eq!(resp.status, StatusCode::CONFLICT);
-    assert_eq!(resp.json["error"], "RELEASE_MISMATCH");
+    assert_desktop_error(&resp, StatusCode::CONFLICT, "RELEASE_STATE_CONFLICT");
 
     let mut mismatch = authz_body.clone();
     mismatch["version"] = json!(v(9, 9));
@@ -890,27 +1080,9 @@ async fn run_full_suite(hub_store: Arc<dyn HubStore>, org_slug: &str, base_major
         "authorize-install",
     )
     .await;
-    assert_eq!(resp.status, StatusCode::CONFLICT);
+    assert_desktop_error(&resp, StatusCode::CONFLICT, "RELEASE_STATE_CONFLICT");
 
-    let missing = json!({
-        "release_id": rel("does-not-exist"),
-        "target": target,
-        "version": version_1,
-        "sha256": "ab".repeat(32),
-    });
-    let resp = signed_call(
-        &h,
-        &member,
-        Method::POST,
-        authz_path,
-        Some(missing),
-        "authorize-install",
-    )
-    .await;
-    assert_eq!(resp.status, StatusCode::NOT_FOUND);
-    assert_eq!(resp.json["error"], "RELEASE_NOT_FOUND");
-
-    // Staged (not activated) candidate -> 409.
+    // Staged (not activated) candidate -> 409 RELEASE_STATE_CONFLICT.
     let rel_staged = rel("staged");
     let version_staged = v(1, 0);
     let resp = create_candidate(&h, candidate_json(&rel_staged, &version_staged, target)).await;
@@ -930,10 +1102,23 @@ async fn run_full_suite(hub_store: Arc<dyn HubStore>, org_slug: &str, base_major
         "authorize-install",
     )
     .await;
-    assert_eq!(resp.status, StatusCode::CONFLICT);
-    assert_eq!(resp.json["error"], "RELEASE_NOT_ACTIVE");
+    assert_desktop_error(&resp, StatusCode::CONFLICT, "RELEASE_STATE_CONFLICT");
 
     // ------------------------------------------------ revoke tombstone & 410
+    // Revoking a non-head candidate keeps the current head and generation.
+    let resp = admin_call(
+        &h,
+        Method::POST,
+        &format!("/v1/desktop-updates/admin/candidates/{rel_staged}/revoke"),
+        None,
+        Some(ADMIN_TOKEN),
+    )
+    .await;
+    assert_eq!(resp.status, StatusCode::OK, "{}", resp.text());
+    assert_eq!(resp.json["status"], "REVOKED");
+    assert_eq!(resp.json["generation"], 1);
+    assert_eq!(resp.json["active_release_id"], rel_1);
+
     let resp = admin_call(
         &h,
         Method::POST,
@@ -945,7 +1130,22 @@ async fn run_full_suite(hub_store: Arc<dyn HubStore>, org_slug: &str, base_major
     assert_eq!(resp.status, StatusCode::OK, "{}", resp.text());
     assert_eq!(resp.json["status"], "REVOKED");
     assert_eq!(resp.json["generation"], 2);
+    assert!(resp.json["active_release_id"].is_null());
     assert_eq!(resp.json["revoked_reason"], "bad signature");
+
+    // Repeated revoke is idempotent: no extra generation bump.
+    let resp = admin_call(
+        &h,
+        Method::POST,
+        &format!("/v1/desktop-updates/admin/candidates/{rel_1}/revoke"),
+        None,
+        Some(ADMIN_TOKEN),
+    )
+    .await;
+    assert_eq!(resp.status, StatusCode::OK, "{}", resp.text());
+    assert_eq!(resp.json["status"], "REVOKED");
+    assert_eq!(resp.json["generation"], 2);
+    assert!(resp.json["active_release_id"].is_null());
 
     // Head cleared -> 204.
     let resp = signed_call(&h, &member, Method::GET, &latest_path, None, "beta-check").await;
@@ -961,9 +1161,7 @@ async fn run_full_suite(hub_store: Arc<dyn HubStore>, org_slug: &str, base_major
         "authorize-install",
     )
     .await;
-    assert_eq!(resp.status, StatusCode::GONE);
-    assert!(is_no_store(&resp));
-    assert_eq!(resp.json["error"], "RELEASE_REVOKED");
+    assert_desktop_error(&resp, StatusCode::GONE, "RELEASE_REVOKED");
     assert_eq!(resp.json["message"], "此版本已撤回");
     assert_eq!(resp.json["release_id"], rel_1);
 
@@ -989,7 +1187,7 @@ async fn run_full_suite(hub_store: Arc<dyn HubStore>, org_slug: &str, base_major
     assert_eq!(resp.status, StatusCode::CONFLICT);
     assert_eq!(resp.json["error"], "RELEASE_REVOKED");
     let resp = create_candidate(&h, candidate_json(&rel("0816-reuse"), &version_1, target)).await;
-    assert_eq!(resp.status, StatusCode::CONFLICT);
+    assert_desktop_error(&resp, StatusCode::CONFLICT, "TOMBSTONE_CONFLICT");
     // Unknown candidate admin actions -> 404.
     let resp = admin_call(
         &h,
@@ -1043,8 +1241,7 @@ async fn run_full_suite(hub_store: Arc<dyn HubStore>, org_slug: &str, base_major
     .await;
     assert_eq!(resp.status, StatusCode::OK);
     assert_eq!(resp.json["generation"], 3);
-
-    // ------------------------------------------------------------ promote
+    assert_eq!(resp.json["active_release_id"], rel_2);
     let resp = admin_call(
         &h,
         Method::POST,
@@ -1081,9 +1278,8 @@ async fn run_full_suite(hub_store: Arc<dyn HubStore>, org_slug: &str, base_major
         Some(ADMIN_TOKEN),
     )
     .await;
-    assert_eq!(resp.status, StatusCode::CONFLICT);
-    assert_eq!(resp.json["error"], "VERSION_NOT_MONOTONIC");
-    assert_eq!(resp.json["existing_max"], version_2);
+    assert_desktop_error(&resp, StatusCode::CONFLICT, "VERSION_NOT_MONOTONIC");
+    assert!(resp.json.get("existing_max").is_none());
 
     // Monotonicity is per target: darwin promotion is independent.
     let rel_mac_new = rel("mac-0818");
@@ -1141,8 +1337,7 @@ async fn run_full_suite(hub_store: Arc<dyn HubStore>, org_slug: &str, base_major
     assert_eq!(resp.status, StatusCode::OK);
     assert_eq!(resp.json["eligible"], false);
     let resp = signed_call(&h, &member, Method::GET, &latest_path, None, "beta-check").await;
-    assert_eq!(resp.status, StatusCode::FORBIDDEN);
-    assert_eq!(resp.json, json!({ "error": "BETA_NOT_ELIGIBLE" }));
+    assert_desktop_error(&resp, StatusCode::FORBIDDEN, "BETA_NOT_ELIGIBLE");
 }
 
 #[tokio::test]
@@ -1202,7 +1397,7 @@ async fn presigned_urls_secrets_and_tokens_never_reach_logs() {
     let (h, _team_id, member, _nonmember) =
         setup_harness(Arc::new(MemoryStore::new()), "agenteam-dev", config).await;
 
-    let rel = "rel-log-flow";
+    let rel = "rel_logflow0123456789";
     let resp = admin_call(
         &h,
         Method::POST,

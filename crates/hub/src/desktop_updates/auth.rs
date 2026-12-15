@@ -15,7 +15,7 @@
 //! ```
 
 use axum::http::{header, HeaderMap};
-use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use chrono::Duration;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
@@ -38,7 +38,8 @@ pub const MAX_CLOCK_SKEW_SECONDS: i64 = 300;
 /// Nonce retention window (2x clock skew so a nonce cannot be replayed while
 /// its timestamp is still within the accepted window).
 pub const NONCE_TTL_SECONDS: i64 = 600;
-pub const MAX_NONCE_LEN: usize = 128;
+pub const MIN_NONCE_LEN: usize = 16;
+pub const MAX_NONCE_LEN: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PopPurpose {
@@ -86,7 +87,28 @@ pub fn body_sha256_hex(body: &[u8]) -> String {
 }
 
 pub fn valid_nonce(nonce: &str) -> bool {
-    !nonce.is_empty() && nonce.len() <= MAX_NONCE_LEN && nonce.bytes().all(|b| b.is_ascii_graphic())
+    (MIN_NONCE_LEN..=MAX_NONCE_LEN).contains(&nonce.len())
+        && nonce
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Strict unpadded Base64url decoding for a 64-byte Ed25519 signature.
+/// Padding (`=`) and standard Base64 (`+`, `/`) are rejected.
+fn decode_signature(signature_b64url: &str) -> Option<Vec<u8>> {
+    if signature_b64url.is_empty() || signature_b64url.contains('=') {
+        return None;
+    }
+    let raw = URL_SAFE_NO_PAD.decode(signature_b64url).ok()?;
+    (raw.len() == 64).then_some(raw)
+}
+
+/// Decimal Unix seconds with no `+`, fractional part, or whitespace.
+fn parse_timestamp(raw: &str) -> Option<i64> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<i64>().ok()
 }
 
 pub fn verify_ed25519_signature(
@@ -100,11 +122,7 @@ pub fn verify_ed25519_signature(
     let Ok(key) = VerifyingKey::from_bytes(&key_bytes) else {
         return false;
     };
-    let trimmed = signature_b64url.trim();
-    let Ok(raw) = URL_SAFE_NO_PAD
-        .decode(trimmed)
-        .or_else(|_| URL_SAFE.decode(trimmed))
-    else {
+    let Some(raw) = decode_signature(signature_b64url) else {
         return false;
     };
     let Ok(sig) = Signature::from_slice(&raw) else {
@@ -114,10 +132,7 @@ pub fn verify_ed25519_signature(
 }
 
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    headers
-        .get(name)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
+    headers.get(name).and_then(|v| v.to_str().ok())
 }
 
 fn bearer_token(headers: &HeaderMap) -> Option<&str> {
@@ -147,43 +162,46 @@ pub async fn authenticate_request(
         .await
         .map_err(|_| DesktopError::unauthorized())?;
 
-    let version = header_str(headers, HEADER_POP_VERSION).ok_or_else(DesktopError::unauthorized)?;
+    // Step 2: all PoP headers present and syntactically valid. Every PoP
+    // failure is reported uniformly as 401 POP_INVALID.
+    let version = header_str(headers, HEADER_POP_VERSION).ok_or_else(DesktopError::pop_invalid)?;
     if version != POP_DOMAIN {
-        return Err(DesktopError::unauthorized());
+        return Err(DesktopError::pop_invalid());
     }
 
-    let purpose_raw = header_str(headers, HEADER_PURPOSE).ok_or_else(DesktopError::unauthorized)?;
-    let purpose = PopPurpose::parse(purpose_raw).ok_or_else(DesktopError::unauthorized)?;
+    let purpose_raw = header_str(headers, HEADER_PURPOSE).ok_or_else(DesktopError::pop_invalid)?;
+    let purpose = PopPurpose::parse(purpose_raw).ok_or_else(DesktopError::pop_invalid)?;
     if purpose != expected_purpose {
-        return Err(DesktopError::unauthorized());
+        return Err(DesktopError::pop_invalid());
     }
 
     let device_id_raw =
-        header_str(headers, HEADER_DEVICE_ID).ok_or_else(DesktopError::unauthorized)?;
-    let device_id = Uuid::parse_str(device_id_raw).map_err(|_| DesktopError::unauthorized())?;
+        header_str(headers, HEADER_DEVICE_ID).ok_or_else(DesktopError::pop_invalid)?;
+    let device_id = Uuid::parse_str(device_id_raw).map_err(|_| DesktopError::pop_invalid())?;
 
     let timestamp_raw =
-        header_str(headers, HEADER_TIMESTAMP).ok_or_else(DesktopError::unauthorized)?;
-    let timestamp: i64 = timestamp_raw
-        .parse()
-        .map_err(|_| DesktopError::unauthorized())?;
+        header_str(headers, HEADER_TIMESTAMP).ok_or_else(DesktopError::pop_invalid)?;
+    let timestamp = parse_timestamp(timestamp_raw).ok_or_else(DesktopError::pop_invalid)?;
+
+    let nonce = header_str(headers, HEADER_NONCE).ok_or_else(DesktopError::pop_invalid)?;
+    if !valid_nonce(nonce) {
+        return Err(DesktopError::pop_invalid());
+    }
+
+    let signature = header_str(headers, HEADER_SIGNATURE).ok_or_else(DesktopError::pop_invalid)?;
+    if decode_signature(signature).is_none() {
+        return Err(DesktopError::pop_invalid());
+    }
+
+    // Step 3: timestamp window.
     let now = service.clock.now();
     let now_ts = now.timestamp();
     if timestamp < now_ts - MAX_CLOCK_SKEW_SECONDS || timestamp > now_ts + MAX_CLOCK_SKEW_SECONDS {
-        return Err(DesktopError::unauthorized());
+        return Err(DesktopError::pop_invalid());
     }
 
-    let nonce = header_str(headers, HEADER_NONCE).ok_or_else(DesktopError::unauthorized)?;
-    if !valid_nonce(nonce) {
-        return Err(DesktopError::unauthorized());
-    }
-
-    let signature = header_str(headers, HEADER_SIGNATURE)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(DesktopError::unauthorized)?;
-
-    // Real-time device check: registered, belongs to the authenticated user,
-    // not revoked, and carries an Ed25519 public key.
+    // Step 4: real-time device check: registered, belongs to the
+    // authenticated user, not revoked, and carries an Ed25519 public key.
     let device = service
         .store
         .get_device(device_id)
@@ -191,11 +209,12 @@ pub async fn authenticate_request(
         .map_err(DesktopError::from_store_error)?;
     let device = device
         .filter(|d| d.user_id == ctx.user_id && d.revoked_at.is_none())
-        .ok_or_else(DesktopError::unauthorized)?;
+        .ok_or_else(DesktopError::pop_invalid)?;
     let Some(pubkey) = device.device_pubkey.as_deref() else {
-        return Err(DesktopError::unauthorized());
+        return Err(DesktopError::pop_invalid());
     };
 
+    // Step 5: verify Ed25519 signature over the canonical 8-line string.
     let body_hash = body_sha256_hex(body);
     let canonical = canonical_string(
         method_upper,
@@ -207,9 +226,10 @@ pub async fn authenticate_request(
         purpose.as_str(),
     );
     if !verify_ed25519_signature(pubkey, &canonical, signature) {
-        return Err(DesktopError::unauthorized());
+        return Err(DesktopError::pop_invalid());
     }
 
+    // Step 6: atomic nonce consumption (replay/concurrency protection).
     let expires_at = now + Duration::seconds(NONCE_TTL_SECONDS);
     let fresh = service
         .store
@@ -217,7 +237,7 @@ pub async fn authenticate_request(
         .await
         .map_err(DesktopError::from_store_error)?;
     if !fresh {
-        return Err(DesktopError::unauthorized());
+        return Err(DesktopError::pop_invalid());
     }
     Ok(ctx)
 }
@@ -252,7 +272,7 @@ mod tests {
             "GET",
             "/v1/desktop-updates/beta/latest/windows-x86_64?current_version=0.8.15",
             "1800000000",
-            "nonce-0123456789abcdef",
+            "0123456789abcdef",
             &empty,
             "11111111-1111-4111-8111-111111111111",
             "beta-check",
@@ -261,7 +281,7 @@ mod tests {
         assert!(!canonical.ends_with('\n'));
         assert_eq!(
             canonical,
-            "AT-UPD-POP-1\nGET\n/v1/desktop-updates/beta/latest/windows-x86_64?current_version=0.8.15\n1800000000\nnonce-0123456789abcdef\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n11111111-1111-4111-8111-111111111111\nbeta-check"
+            "AT-UPD-POP-1\nGET\n/v1/desktop-updates/beta/latest/windows-x86_64?current_version=0.8.15\n1800000000\n0123456789abcdef\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n11111111-1111-4111-8111-111111111111\nbeta-check"
         );
     }
 
@@ -272,7 +292,7 @@ mod tests {
             "POST",
             "/v1/desktop-updates/beta/authorize-install",
             "1800000000",
-            "nonce-abc",
+            "0123456789abcdef",
             &body_sha256_hex(br#"{"release_id":"rel-1"}"#),
             "11111111-1111-4111-8111-111111111111",
             "authorize-install",
@@ -292,10 +312,13 @@ mod tests {
 
     #[test]
     fn nonce_and_purpose_validation() {
-        assert!(valid_nonce("nonce-123"));
+        assert!(valid_nonce("0123456789abcdef"));
         assert!(valid_nonce(&"a".repeat(MAX_NONCE_LEN)));
         assert!(!valid_nonce(""));
+        assert!(!valid_nonce("0123456789abcde"));
         assert!(!valid_nonce(&"a".repeat(MAX_NONCE_LEN + 1)));
+        assert!(!valid_nonce("0123456789ABCDEF"));
+        assert!(!valid_nonce("nonce-0123456789abcdef"));
         assert!(!valid_nonce("has space"));
         assert!(!valid_nonce("line\nbreak"));
         assert_eq!(
@@ -308,5 +331,116 @@ mod tests {
             Some(PopPurpose::AuthorizeInstall)
         );
         assert_eq!(PopPurpose::parse("admin"), None);
+    }
+
+    // RFC 8032 test vector 1 seed; test-only fixture, never used in production.
+    const VECTOR_SEED_HEX: &str =
+        "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+    const VECTOR_PUBKEY_HEX: &str =
+        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+    const VECTOR_PUBKEY_B64URL: &str = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo";
+
+    fn vector_signing_key() -> SigningKey {
+        let seed: [u8; 32] = hex::decode(VECTOR_SEED_HEX).unwrap().try_into().unwrap();
+        let sk = SigningKey::from_bytes(&seed);
+        assert_eq!(
+            hex::encode(sk.verifying_key().as_bytes()),
+            VECTOR_PUBKEY_HEX
+        );
+        assert_eq!(
+            URL_SAFE_NO_PAD.encode(sk.verifying_key().as_bytes()),
+            VECTOR_PUBKEY_B64URL
+        );
+        sk
+    }
+
+    #[test]
+    fn contract_vector_v1_beta_check_matches_byte_for_byte() {
+        let sk = vector_signing_key();
+        let canonical = canonical_string(
+            "GET",
+            "/v1/desktop-updates/beta/latest/windows-x86_64?current_version=0.8.14",
+            "1797310800",
+            "0123456789abcdef0123456789abcdef",
+            &body_sha256_hex(b""),
+            "11111111-2222-4333-8444-555555555555",
+            "beta-check",
+        );
+        assert_eq!(canonical.len(), 243);
+        assert_eq!(canonical.split('\n').count(), 8);
+        assert!(!canonical.ends_with('\n'));
+        let sig = URL_SAFE_NO_PAD.encode(sk.sign(canonical.as_bytes()).to_bytes());
+        assert_eq!(
+            sig,
+            "nEJtKBOVMglp2zG7Rs6mL4EK_DuXyB1UPhRF__ky5wcrZjNTIR9iJZsahT1u-LpfCKpVsdrBoyG0gCyiwW9FCQ"
+        );
+        let vk = sk.verifying_key();
+        assert!(verify_ed25519_signature(vk.as_bytes(), &canonical, &sig));
+        // Padded Base64url signatures are rejected.
+        assert!(!verify_ed25519_signature(
+            vk.as_bytes(),
+            &canonical,
+            &format!("{sig}==")
+        ));
+        // Tampered query string fails verification.
+        let tampered = canonical_string(
+            "GET",
+            "/v1/desktop-updates/beta/latest/windows-x86_64?current_version=0.8.15",
+            "1797310800",
+            "0123456789abcdef0123456789abcdef",
+            &body_sha256_hex(b""),
+            "11111111-2222-4333-8444-555555555555",
+            "beta-check",
+        );
+        assert_ne!(tampered, canonical);
+        assert!(!verify_ed25519_signature(vk.as_bytes(), &tampered, &sig));
+        // Non-hex nonce fails validation.
+        assert!(!valid_nonce("nonce-not-hex-0000"));
+        assert!(!valid_nonce("0123456789abcdef0123456789abcdeZ"));
+    }
+
+    #[test]
+    fn contract_vector_v2_authorize_install_matches_byte_for_byte() {
+        let sk = vector_signing_key();
+        let body = br#"{"release_id":"rel_01j9z3k4m5n6p7q8r9s0t1u2v3","target":"windows-x86_64","version":"0.8.16","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#;
+        assert_eq!(body.len(), 168);
+        let body_hash = body_sha256_hex(body);
+        assert_eq!(
+            body_hash,
+            "ff01053e2353fcf491adf9e6f3a51fca2d5977c7893530d74dc636f7c6815080"
+        );
+        let canonical = canonical_string(
+            "POST",
+            "/v1/desktop-updates/beta/authorize-install",
+            "1797310805",
+            "fedcba9876543210fedcba9876543210",
+            &body_hash,
+            "11111111-2222-4333-8444-555555555555",
+            "authorize-install",
+        );
+        assert_eq!(canonical.len(), 224);
+        assert_eq!(canonical.split('\n').count(), 8);
+        assert!(!canonical.ends_with('\n'));
+        let sig = URL_SAFE_NO_PAD.encode(sk.sign(canonical.as_bytes()).to_bytes());
+        assert_eq!(
+            sig,
+            "GT2Jf372kTm7jJ8F-_ftE0ABotcU3F1MrIJjHrlZqWvFVL6KbDweM1FAJ8EIAvPsy7AziTyUYgPSrQNSv5EABQ"
+        );
+        let expected_hex = "193d897f7ef69139bb8c9f05fbf7ed134001a2d714dc5d4cac82631eb959a96bc554be8a6c3c1e33514027c10802f3eccbb033893c946203d2ad0352bf910005";
+        let raw = URL_SAFE_NO_PAD.decode(&sig).unwrap();
+        assert_eq!(hex::encode(&raw), expected_hex);
+        let vk = sk.verifying_key();
+        assert!(verify_ed25519_signature(vk.as_bytes(), &canonical, &sig));
+        assert!(!verify_ed25519_signature(
+            vk.as_bytes(),
+            &canonical,
+            &format!("{sig}=")
+        ));
+        // A signature missing its last character fails.
+        assert!(!verify_ed25519_signature(
+            vk.as_bytes(),
+            &canonical,
+            &sig[..sig.len() - 1]
+        ));
     }
 }

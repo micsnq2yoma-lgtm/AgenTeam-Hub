@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use super::desktop_updates::{
     ActivateReleaseOutcome, BetaChannelHead, BetaRelease, BetaReleaseStatus, DesktopUpdateStore,
-    PromoteReleaseOutcome, RevokeReleaseOutcome,
+    InsertBetaReleaseOutcome, PromoteReleaseOutcome, RevokeReleaseOutcome,
 };
 use super::llm::{
     LlmModelRow, LlmOrgCatalog, LlmOrgRef, LlmPolicy, LlmPrices, LlmStore, LlmUpstreamRow,
@@ -3799,7 +3799,10 @@ impl DesktopUpdateStore for PgStore {
         Ok(res.rows_affected() == 1)
     }
 
-    async fn insert_beta_release(&self, release: BetaRelease) -> StoreResult<bool> {
+    async fn insert_beta_release(
+        &self,
+        release: BetaRelease,
+    ) -> StoreResult<InsertBetaReleaseOutcome> {
         let res = sqlx::query(
             "INSERT INTO beta_releases
              (release_id, version, target, artifact_key, sha256, size_bytes, signature,
@@ -3822,7 +3825,21 @@ impl DesktopUpdateStore for PgStore {
         .bind(release.updated_at)
         .execute(&self.pool)
         .await?;
-        Ok(res.rows_affected() == 1)
+        if res.rows_affected() == 1 {
+            return Ok(InsertBetaReleaseOutcome::Inserted);
+        }
+        let existing_status: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM beta_releases WHERE target = $1 AND version = $2",
+        )
+        .bind(&release.target)
+        .bind(&release.version)
+        .fetch_optional(&self.pool)
+        .await?;
+        if existing_status.as_deref() == Some("REVOKED") {
+            Ok(InsertBetaReleaseOutcome::TombstoneConflict)
+        } else {
+            Ok(InsertBetaReleaseOutcome::VersionConflict)
+        }
     }
 
     async fn get_beta_release(&self, release_id: &str) -> StoreResult<Option<BetaRelease>> {
@@ -3960,20 +3977,30 @@ impl DesktopUpdateStore for PgStore {
         .bind(release_id)
         .fetch_optional(&mut *tx)
         .await?;
-        let generation: i64 = match cleared {
-            Some(head_row) => head_row.try_get("generation")?,
-            None => sqlx::query_scalar::<_, i64>(
-                "SELECT generation FROM beta_channel_heads WHERE target = $1",
-            )
-            .bind(&release.target)
-            .fetch_optional(&mut *tx)
-            .await?
-            .unwrap_or(1),
+        let (generation, active_release_id): (i64, Option<String>) = match cleared {
+            Some(head_row) => (head_row.try_get("generation")?, None),
+            None => {
+                let row = sqlx::query(
+                    "SELECT generation, active_release_id
+                     FROM beta_channel_heads WHERE target = $1",
+                )
+                .bind(&release.target)
+                .fetch_optional(&mut *tx)
+                .await?;
+                match row {
+                    Some(head_row) => (
+                        head_row.try_get("generation")?,
+                        head_row.try_get("active_release_id")?,
+                    ),
+                    None => (1, None),
+                }
+            }
         };
         tx.commit().await?;
         Ok(RevokeReleaseOutcome::Revoked {
             release: Box::new(release),
             generation,
+            active_release_id,
         })
     }
 

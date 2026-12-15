@@ -71,6 +71,17 @@ pub struct BetaChannelHead {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InsertBetaReleaseOutcome {
+    Inserted,
+    /// Same `(target, version)` already exists with a non-REVOKED status
+    /// (including duplicate registration or a `release_id` collision).
+    VersionConflict,
+    /// Same `(target, version)` already exists as a permanent REVOKED
+    /// tombstone and can never be reused.
+    TombstoneConflict,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ActivateReleaseOutcome {
     Activated {
         release: Box<BetaRelease>,
@@ -85,6 +96,7 @@ pub enum RevokeReleaseOutcome {
     Revoked {
         release: Box<BetaRelease>,
         generation: i64,
+        active_release_id: Option<String>,
     },
     NotFound,
 }
@@ -109,9 +121,13 @@ pub trait DesktopUpdateStore: Send + Sync {
         now: DateTime<Utc>,
     ) -> StoreResult<bool>;
 
-    /// Insert a new `STAGED` candidate. Returns `false` on `release_id` or
-    /// `(target, version)` conflict (including REVOKED tombstones).
-    async fn insert_beta_release(&self, release: BetaRelease) -> StoreResult<bool>;
+    /// Insert a new `STAGED` candidate, distinguishing a live
+    /// `(target, version)`/`release_id` conflict from a permanent REVOKED
+    /// tombstone.
+    async fn insert_beta_release(
+        &self,
+        release: BetaRelease,
+    ) -> StoreResult<InsertBetaReleaseOutcome>;
 
     async fn get_beta_release(&self, release_id: &str) -> StoreResult<Option<BetaRelease>>;
 

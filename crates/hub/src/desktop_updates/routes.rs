@@ -7,6 +7,12 @@
 
 use std::collections::BTreeMap;
 
+use crate::crypto::ct_eq;
+use crate::http::AppState;
+use crate::store::desktop_updates::{
+    ActivateReleaseOutcome, BetaRelease, BetaReleaseStatus, InsertBetaReleaseOutcome,
+    PromoteReleaseOutcome, RevokeReleaseOutcome,
+};
 use axum::body::Bytes;
 use axum::extract::{OriginalUri, Path, State};
 use axum::http::{header as http_header, HeaderMap, StatusCode};
@@ -14,14 +20,6 @@ use axum::response::Response;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use uuid::Uuid;
-
-use crate::crypto::ct_eq;
-use crate::http::AppState;
-use crate::store::desktop_updates::{
-    ActivateReleaseOutcome, BetaRelease, BetaReleaseStatus, PromoteReleaseOutcome,
-    RevokeReleaseOutcome,
-};
 
 use super::auth::{self, PopPurpose};
 use super::presign::presign_get;
@@ -120,13 +118,13 @@ fn parse_current_version(uri: &OriginalUri) -> Result<Option<String>, DesktopErr
         if key == "current_version" {
             if current.is_some() {
                 return Err(DesktopError::bad_request(
-                    "INVALID_QUERY",
+                    "INVALID_REQUEST",
                     "duplicate current_version",
                 ));
             }
             if value.is_empty() {
                 return Err(DesktopError::bad_request(
-                    "INVALID_CURRENT_VERSION",
+                    "INVALID_VERSION",
                     "current_version must be a strict MAJOR.MINOR.PATCH version",
                 ));
             }
@@ -148,7 +146,7 @@ pub async fn beta_latest(
 
     if !is_supported_target(&target) {
         return Err(DesktopError::not_found(
-            "TARGET_NOT_FOUND",
+            "INVALID_TARGET",
             "unknown desktop target",
         ));
     }
@@ -160,7 +158,7 @@ pub async fn beta_latest(
     let current_version = match current {
         Some(raw) => Some(parse_strict_version(&raw).ok_or_else(|| {
             DesktopError::bad_request(
-                "INVALID_CURRENT_VERSION",
+                "INVALID_VERSION",
                 "current_version must be a strict MAJOR.MINOR.PATCH version",
             )
         })?),
@@ -279,12 +277,22 @@ pub async fn authorize_install(
     )
     .await?;
 
+    let request: AuthorizeInstallRequest = serde_json::from_slice(&body)
+        .map_err(|_| DesktopError::bad_request("INVALID_REQUEST", "invalid JSON body"))?;
+    if !valid_release_id(&request.release_id)
+        || !is_supported_target(&request.target)
+        || parse_strict_version(&request.version).is_none()
+        || !valid_sha256(&request.sha256)
+    {
+        return Err(DesktopError::bad_request(
+            "INVALID_REQUEST",
+            "invalid release metadata",
+        ));
+    }
+
     if !auth::is_active_beta_member(&st.desktop_updates, ctx.user_id).await? {
         return Err(DesktopError::beta_not_eligible());
     }
-
-    let request: AuthorizeInstallRequest = serde_json::from_slice(&body)
-        .map_err(|_| DesktopError::bad_request("INVALID_REQUEST", "invalid JSON body"))?;
 
     let release = st
         .desktop_updates
@@ -306,7 +314,7 @@ pub async fn authorize_install(
         BetaReleaseStatus::Active | BetaReleaseStatus::Promoted
     ) {
         return Err(DesktopError::conflict(
-            "RELEASE_NOT_ACTIVE",
+            "RELEASE_STATE_CONFLICT",
             "release candidate is not active",
         ));
     }
@@ -315,7 +323,7 @@ pub async fn authorize_install(
         || release.sha256 != request.sha256
     {
         return Err(DesktopError::conflict(
-            "RELEASE_MISMATCH",
+            "RELEASE_STATE_CONFLICT",
             "release metadata does not match the active candidate",
         ));
     }
@@ -342,20 +350,15 @@ pub async fn authorize_install(
 // ------------------------------------------------------------------ admin auth
 
 fn require_admin(st: &AppState, headers: &HeaderMap) -> Result<(), DesktopError> {
-    let Some(configured) = st.desktop_updates.config.admin_token.as_deref() else {
-        return Err(DesktopError::service_unavailable(
-            "ADMIN_DISABLED",
-            "release control plane is disabled",
-        ));
+    let Some(configured) = st
+        .desktop_updates
+        .config
+        .admin_token
+        .as_deref()
+        .filter(|t| !t.is_empty())
+    else {
+        return Err(DesktopError::admin_not_configured());
     };
-    // Never accept a Skills publisher token, even if misconfigured as the
-    // admin secret; treat such configuration as disabled.
-    if configured.is_empty() || configured.starts_with("pt_") {
-        return Err(DesktopError::service_unavailable(
-            "ADMIN_DISABLED",
-            "release control plane is disabled",
-        ));
-    }
     let Some(token) = headers
         .get(http_header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -363,17 +366,15 @@ fn require_admin(st: &AppState, headers: &HeaderMap) -> Result<(), DesktopError>
         .map(str::trim)
         .filter(|t| !t.is_empty())
     else {
-        return Err(DesktopError::unauthorized());
+        return Err(DesktopError::admin_unauthorized());
     };
-    if token.starts_with("pt_") {
-        return Err(DesktopError::new(
-            StatusCode::UNAUTHORIZED,
-            "PUBLISHER_TOKEN_NOT_ALLOWED",
-            "publisher tokens are not accepted for release administration",
-        ));
+    // Never accept a Skills publisher token, even if one was misconfigured as
+    // the admin secret: every failure is a uniform 401 ADMIN_UNAUTHORIZED.
+    if token.starts_with("pt_") || configured.starts_with("pt_") {
+        return Err(DesktopError::admin_unauthorized());
     }
     if !ct_eq(token.as_bytes(), configured.as_bytes()) {
-        return Err(DesktopError::unauthorized());
+        return Err(DesktopError::admin_unauthorized());
     }
     Ok(())
 }
@@ -383,8 +384,7 @@ fn require_admin(st: &AppState, headers: &HeaderMap) -> Result<(), DesktopError>
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CreateCandidateRequest {
-    #[serde(default)]
-    release_id: Option<String>,
+    release_id: String,
     version: String,
     target: String,
     artifact_key: String,
@@ -398,12 +398,15 @@ struct CreateCandidateRequest {
     source_sha: String,
 }
 
+/// Immutable candidate identifier: `^rel_[a-z0-9]{16,48}$`.
 fn valid_release_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 128
-        && id
+    let Some(rest) = id.strip_prefix("rel_") else {
+        return false;
+    };
+    (16..=48).contains(&rest.len())
+        && rest
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase())
 }
 
 fn valid_sha256(value: &str) -> bool {
@@ -413,17 +416,23 @@ fn valid_sha256(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn valid_artifact_key(key: &str) -> bool {
-    if key.is_empty()
-        || key.len() > 1024
-        || key.starts_with('/')
-        || key.ends_with('/')
-        || key.bytes().any(|b| b.is_ascii_control())
-    {
+/// `artifact_key` must be exactly
+/// `candidates/{release_id}/{target}/{sha256}/{artifact_filename}` with a
+/// single safe filename segment after the bound prefix.
+fn valid_artifact_key(key: &str, release_id: &str, target: &str, sha256: &str) -> bool {
+    if key.is_empty() || key.len() > 1024 || key.bytes().any(|b| b.is_ascii_control()) {
         return false;
     }
-    key.split('/')
-        .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+    let prefix = format!("candidates/{release_id}/{target}/{sha256}/");
+    let Some(filename) = key.strip_prefix(&prefix) else {
+        return false;
+    };
+    !filename.is_empty()
+        && filename.len() <= 255
+        && filename != "."
+        && !filename.contains('/')
+        && !filename.contains('\\')
+        && !filename.contains("..")
 }
 
 fn valid_source_sha(value: &str) -> bool {
@@ -438,7 +447,7 @@ fn parse_pub_date(
         None => Ok(fallback),
         Some(raw) => DateTime::parse_from_rfc3339(raw)
             .map(|dt| dt.with_timezone(&Utc))
-            .map_err(|_| DesktopError::bad_request("INVALID_PUB_DATE", "invalid pub_date")),
+            .map_err(|_| DesktopError::bad_request("INVALID_REQUEST", "invalid pub_date")),
     }
 }
 
@@ -452,70 +461,72 @@ pub async fn admin_create_candidate(
     let request: CreateCandidateRequest = serde_json::from_slice(&body)
         .map_err(|_| DesktopError::bad_request("INVALID_REQUEST", "invalid JSON body"))?;
 
+    if !valid_release_id(&request.release_id) {
+        return Err(DesktopError::bad_request(
+            "INVALID_REQUEST",
+            "release_id must match rel_[a-z0-9]{16,48}",
+        ));
+    }
     if parse_strict_version(&request.version).is_none() {
         return Err(DesktopError::bad_request(
-            "INVALID_VERSION",
+            "INVALID_REQUEST",
             "version must be a strict MAJOR.MINOR.PATCH version",
         ));
     }
     if !valid_sha256(&request.sha256) {
         return Err(DesktopError::bad_request(
-            "INVALID_SHA256",
+            "INVALID_REQUEST",
             "sha256 must be 64 lowercase hex characters",
         ));
     }
     if !is_supported_target(&request.target) {
         return Err(DesktopError::bad_request(
-            "INVALID_TARGET",
+            "INVALID_REQUEST",
             "unsupported desktop target",
         ));
     }
     if request.size_bytes <= 0 {
         return Err(DesktopError::bad_request(
-            "INVALID_SIZE",
+            "INVALID_REQUEST",
             "size_bytes must be positive",
         ));
     }
     let signature = request.signature;
     if signature.trim().is_empty() || signature.len() > 16 * 1024 {
         return Err(DesktopError::bad_request(
-            "INVALID_SIGNATURE",
+            "INVALID_REQUEST",
             "signature must be non-empty",
         ));
     }
-    if !valid_artifact_key(&request.artifact_key) {
+    if !valid_artifact_key(
+        &request.artifact_key,
+        &request.release_id,
+        &request.target,
+        &request.sha256,
+    ) {
         return Err(DesktopError::bad_request(
-            "INVALID_ARTIFACT_KEY",
-            "invalid artifact_key",
+            "INVALID_REQUEST",
+            "artifact_key must match candidates/<release_id>/<target>/<sha256>/<filename>",
         ));
     }
     if !valid_source_sha(&request.source_sha) {
         return Err(DesktopError::bad_request(
-            "INVALID_SOURCE_SHA",
+            "INVALID_REQUEST",
             "invalid source_sha",
         ));
     }
     let notes = request.notes.unwrap_or_default();
     if notes.len() > 64 * 1024 {
-        return Err(DesktopError::bad_request("INVALID_NOTES", "notes too long"));
+        return Err(DesktopError::bad_request(
+            "INVALID_REQUEST",
+            "notes too long",
+        ));
     }
-    let release_id = match request.release_id {
-        Some(id) => {
-            if !valid_release_id(&id) {
-                return Err(DesktopError::bad_request(
-                    "INVALID_RELEASE_ID",
-                    "invalid release_id",
-                ));
-            }
-            id
-        }
-        None => format!("rel_{}", Uuid::new_v4().simple()),
-    };
 
     let now = st.desktop_updates.clock.now();
     let pub_date = parse_pub_date(request.pub_date.as_deref(), now)?;
     let release = BetaRelease {
-        release_id,
+        release_id: request.release_id,
         version: request.version,
         target: request.target,
         artifact_key: request.artifact_key,
@@ -540,13 +551,17 @@ pub async fn admin_create_candidate(
         .insert_beta_release(release.clone())
         .await
         .map_err(DesktopError::from_store_error)?;
-    if !inserted {
-        return Err(DesktopError::conflict(
-            "RELEASE_CONFLICT",
-            "release_id or target/version already exists",
-        ));
+    match inserted {
+        InsertBetaReleaseOutcome::Inserted => Ok(no_store_json(StatusCode::CREATED, &release)),
+        InsertBetaReleaseOutcome::TombstoneConflict => Err(DesktopError::conflict(
+            "TOMBSTONE_CONFLICT",
+            "target/version is a permanently revoked tombstone and cannot be reused",
+        )),
+        InsertBetaReleaseOutcome::VersionConflict => Err(DesktopError::conflict(
+            "VERSION_CONFLICT",
+            "target/version or release_id already exists",
+        )),
     }
-    Ok(no_store_json(StatusCode::CREATED, &release))
 }
 
 /// `POST /v1/desktop-updates/admin/candidates/{release_id}/activate`
@@ -570,11 +585,12 @@ pub async fn admin_activate_candidate(
         } => Ok(no_store_json(
             StatusCode::OK,
             json!({
-                "release_id": release.release_id,
+                "release_id": release.release_id.clone(),
                 "target": release.target,
                 "version": release.version,
                 "status": release.status,
                 "generation": generation,
+                "active_release_id": release.release_id,
             }),
         )),
         ActivateReleaseOutcome::NotFound => Err(DesktopError::not_found(
@@ -605,7 +621,7 @@ fn parse_optional_reason(body: &[u8]) -> Result<Option<String>, DesktopError> {
     match reason {
         Some(r) if r.is_empty() => Ok(None),
         Some(r) if r.len() > 512 => Err(DesktopError::bad_request(
-            "INVALID_REASON",
+            "INVALID_REQUEST",
             "reason is too long",
         )),
         other => Ok(other),
@@ -632,6 +648,7 @@ pub async fn admin_revoke_candidate(
         RevokeReleaseOutcome::Revoked {
             release,
             generation,
+            active_release_id,
         } => Ok(no_store_json(
             StatusCode::OK,
             json!({
@@ -640,6 +657,7 @@ pub async fn admin_revoke_candidate(
                 "version": release.version,
                 "status": release.status,
                 "generation": generation,
+                "active_release_id": active_release_id,
                 "revoked_at": release.revoked_at.map(format_ts),
                 "revoked_reason": release.revoked_reason,
             }),
@@ -671,7 +689,7 @@ fn parse_promoted_by(body: &[u8]) -> Result<String, DesktopError> {
             if actor.is_empty() || actor.len() > 128 || actor.bytes().any(|b| b.is_ascii_control())
             {
                 return Err(DesktopError::bad_request(
-                    "INVALID_PROMOTED_BY",
+                    "INVALID_REQUEST",
                     "invalid promoted_by",
                 ));
             }
@@ -716,17 +734,9 @@ pub async fn admin_promote_candidate(
             "RELEASE_REVOKED",
             "revoked releases are permanent tombstones and cannot be promoted",
         )),
-        PromoteReleaseOutcome::VersionNotMonotonic { existing_max } => Err({
-            let mut err = DesktopError::conflict(
-                "VERSION_NOT_MONOTONIC",
-                "version must be strictly greater than the highest promoted version",
-            );
-            if let Some(existing_max) = existing_max {
-                if let Some(obj) = err.body.as_object_mut() {
-                    obj.insert("existing_max".to_string(), json!(existing_max));
-                }
-            }
-            err
-        }),
+        PromoteReleaseOutcome::VersionNotMonotonic { .. } => Err(DesktopError::conflict(
+            "VERSION_NOT_MONOTONIC",
+            "version must be strictly greater than the highest promoted version",
+        )),
     }
 }

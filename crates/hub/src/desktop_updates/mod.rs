@@ -178,6 +178,29 @@ impl DesktopError {
         Self::new(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "unauthorized")
     }
 
+    pub fn pop_invalid() -> Self {
+        Self::new(
+            StatusCode::UNAUTHORIZED,
+            "POP_INVALID",
+            "invalid device proof of possession",
+        )
+    }
+
+    pub fn admin_unauthorized() -> Self {
+        Self::new(
+            StatusCode::UNAUTHORIZED,
+            "ADMIN_UNAUTHORIZED",
+            "release control plane authentication failed",
+        )
+    }
+
+    pub fn admin_not_configured() -> Self {
+        Self::service_unavailable(
+            "ADMIN_NOT_CONFIGURED",
+            "release control plane is not configured",
+        )
+    }
+
     pub fn bad_request(code: &str, message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, code, message)
     }
@@ -191,10 +214,11 @@ impl DesktopError {
     }
 
     pub fn beta_not_eligible() -> Self {
-        Self {
-            status: StatusCode::FORBIDDEN,
-            body: json!({ "error": "BETA_NOT_ELIGIBLE" }),
-        }
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "BETA_NOT_ELIGIBLE",
+            "user is not an active member of the developer organization",
+        )
     }
 
     pub fn release_revoked(release_id: &str) -> Self {
