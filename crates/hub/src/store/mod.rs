@@ -17,6 +17,7 @@ use crate::identity::Identifier;
 use crate::teams::{Team, TeamJoinCode, TeamMemberRecord, TeamMembershipSummary, TeamRole};
 
 pub mod blobs;
+pub mod desktop_updates;
 pub mod llm;
 pub mod memory;
 pub mod postgres;
@@ -284,7 +285,13 @@ pub struct RateHit {
 
 #[async_trait]
 pub trait Store:
-    quota::QuotaStore + blobs::BlobStore + llm::LlmStore + team_bundles::TeamBundleStore + Send + Sync
+    quota::QuotaStore
+    + blobs::BlobStore
+    + llm::LlmStore
+    + team_bundles::TeamBundleStore
+    + desktop_updates::DesktopUpdateStore
+    + Send
+    + Sync
 {
     // --- invites (admin CLI) ---
     /// Insert, or re-activate a revoked invite bound to `team_id` (defaults to `founders`).

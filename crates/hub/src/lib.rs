@@ -11,6 +11,7 @@ pub mod challenge;
 pub mod clock;
 pub mod config;
 pub mod crypto;
+pub mod desktop_updates;
 pub mod error;
 pub mod http;
 pub mod identity;

@@ -9,6 +9,10 @@ use async_trait::async_trait;
 use chrono::{DateTime, Datelike, Duration, Months, NaiveDate, Utc};
 use uuid::Uuid;
 
+use super::desktop_updates::{
+    ActivateReleaseOutcome, BetaChannelHead, BetaRelease, BetaReleaseStatus, DesktopUpdateStore,
+    InsertBetaReleaseOutcome, PromoteReleaseOutcome, RevokeReleaseOutcome,
+};
 use super::llm::{
     LlmModelRow, LlmOrgCatalog, LlmOrgRef, LlmPolicy, LlmStore, LlmUpstreamRow,
     LlmUsageBreakdownRow, LlmUsageRecord, LlmUsageTotals, NewLlmModel, NewLlmUpstream,
@@ -28,6 +32,7 @@ use super::{
     RegistrationMode, RotateOutcome, SessionRecord, Store, StoreResult, User,
 };
 use crate::challenge::AuthChallenge;
+use crate::desktop_updates::semver::parse_strict_version;
 use crate::identity::Identifier;
 use crate::skills::{
     NewVersion, Policy, PublishOutcome, PublisherToken, Role, SkillRecord, SkillStore,
@@ -129,6 +134,10 @@ struct Inner {
     team_bundle_events: Vec<TeamBundleEventRecord>,
     team_bundle_pop_nonces: HashMap<(Uuid, String), DateTime<Utc>>,
     team_bundle_idempotency: HashMap<(Uuid, Uuid, String, String), TeamBundleIdempotencyRow>,
+    // Desktop beta update channel
+    desktop_update_pop_nonces: HashMap<(Uuid, String), DateTime<Utc>>,
+    beta_releases: HashMap<String, BetaRelease>,
+    beta_channel_heads: HashMap<String, BetaChannelHead>,
     // Skills center
     roles: HashMap<Uuid, Role>,
     publisher_tokens: Vec<(Vec<u8>, PublisherToken)>,
@@ -185,6 +194,9 @@ impl Inner {
             team_bundle_events: Vec::new(),
             team_bundle_pop_nonces: HashMap::new(),
             team_bundle_idempotency: HashMap::new(),
+            desktop_update_pop_nonces: HashMap::new(),
+            beta_releases: HashMap::new(),
+            beta_channel_heads: HashMap::new(),
             roles: HashMap::new(),
             publisher_tokens: Vec::new(),
             skills: BTreeMap::new(),
@@ -1367,7 +1379,8 @@ impl Store for MemoryStore {
             + g.ip_bans.len()
             + g.tombstones.len()
             + g.team_bundle_pop_nonces.len()
-            + g.team_bundle_idempotency.len();
+            + g.team_bundle_idempotency.len()
+            + g.desktop_update_pop_nonces.len();
         g.email_codes.retain(|_, c| c.expires_at >= now);
         let cutoff = now - chrono::Duration::days(7);
         g.sessions.retain(|_, s| s.refresh_expires_at >= cutoff);
@@ -1378,6 +1391,7 @@ impl Store for MemoryStore {
         g.team_bundle_pop_nonces.retain(|_, exp| *exp >= now);
         g.team_bundle_idempotency
             .retain(|_, row| row.expires_at >= now);
+        g.desktop_update_pop_nonces.retain(|_, exp| *exp >= now);
         let after = g.email_codes.len()
             + g.sessions.len()
             + g.auth_challenges.len()
@@ -1385,7 +1399,8 @@ impl Store for MemoryStore {
             + g.ip_bans.len()
             + g.tombstones.len()
             + g.team_bundle_pop_nonces.len()
-            + g.team_bundle_idempotency.len();
+            + g.team_bundle_idempotency.len()
+            + g.desktop_update_pop_nonces.len();
         Ok((before - after) as u64)
     }
 }
@@ -2677,5 +2692,204 @@ impl TeamBundleStore for MemoryStore {
             .filter(|e| e.team_id == team_id && e.bundle_id == bundle_id)
             .cloned()
             .collect())
+    }
+}
+
+#[async_trait]
+impl DesktopUpdateStore for MemoryStore {
+    async fn consume_desktop_update_pop_nonce(
+        &self,
+        device_id: Uuid,
+        nonce: &str,
+        expires_at: DateTime<Utc>,
+        _now: DateTime<Utc>,
+    ) -> StoreResult<bool> {
+        let mut g = self.lock();
+        let key = (device_id, nonce.to_string());
+        if g.desktop_update_pop_nonces.contains_key(&key) {
+            return Ok(false);
+        }
+        g.desktop_update_pop_nonces.insert(key, expires_at);
+        Ok(true)
+    }
+
+    async fn insert_beta_release(
+        &self,
+        release: BetaRelease,
+    ) -> StoreResult<InsertBetaReleaseOutcome> {
+        let mut g = self.lock();
+        if let Some(existing) = g
+            .beta_releases
+            .values()
+            .find(|r| r.target == release.target && r.version == release.version)
+        {
+            return Ok(if existing.status == BetaReleaseStatus::Revoked {
+                InsertBetaReleaseOutcome::TombstoneConflict
+            } else {
+                InsertBetaReleaseOutcome::VersionConflict
+            });
+        }
+        if g.beta_releases.contains_key(&release.release_id) {
+            return Ok(InsertBetaReleaseOutcome::VersionConflict);
+        }
+        g.beta_releases.insert(release.release_id.clone(), release);
+        Ok(InsertBetaReleaseOutcome::Inserted)
+    }
+
+    async fn get_beta_release(&self, release_id: &str) -> StoreResult<Option<BetaRelease>> {
+        Ok(self.lock().beta_releases.get(release_id).cloned())
+    }
+
+    async fn get_beta_head(&self, target: &str) -> StoreResult<Option<BetaChannelHead>> {
+        Ok(self.lock().beta_channel_heads.get(target).cloned())
+    }
+
+    async fn activate_beta_release(
+        &self,
+        release_id: &str,
+        now: DateTime<Utc>,
+    ) -> StoreResult<ActivateReleaseOutcome> {
+        let mut g = self.lock();
+        let Some(existing) = g.beta_releases.get(release_id).cloned() else {
+            return Ok(ActivateReleaseOutcome::NotFound);
+        };
+        if existing.status == BetaReleaseStatus::Revoked {
+            return Ok(ActivateReleaseOutcome::Revoked);
+        }
+        let target = existing.target.clone();
+        let head = g
+            .beta_channel_heads
+            .entry(target.clone())
+            .or_insert_with(|| BetaChannelHead {
+                target: target.clone(),
+                active_release_id: None,
+                generation: 0,
+                updated_at: now,
+            });
+        head.active_release_id = Some(release_id.to_string());
+        head.generation += 1;
+        head.updated_at = now;
+        let generation = head.generation;
+        let release = g
+            .beta_releases
+            .get_mut(release_id)
+            .expect("release exists under same lock");
+        release.status = BetaReleaseStatus::Active;
+        release.updated_at = now;
+        Ok(ActivateReleaseOutcome::Activated {
+            release: Box::new(release.clone()),
+            generation,
+        })
+    }
+
+    async fn revoke_beta_release(
+        &self,
+        release_id: &str,
+        reason: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> StoreResult<RevokeReleaseOutcome> {
+        let mut g = self.lock();
+        let Some(existing) = g.beta_releases.get(release_id).cloned() else {
+            return Ok(RevokeReleaseOutcome::NotFound);
+        };
+        if existing.status != BetaReleaseStatus::Revoked {
+            let release = g
+                .beta_releases
+                .get_mut(release_id)
+                .expect("release exists under same lock");
+            release.status = BetaReleaseStatus::Revoked;
+            if release.revoked_at.is_none() {
+                release.revoked_at = Some(now);
+            }
+            if release.revoked_reason.is_none() {
+                release.revoked_reason = reason.map(str::to_string);
+            }
+            release.updated_at = now;
+        }
+        let target = existing.target.clone();
+        let mut cleared_generation = None;
+        if let Some(head) = g.beta_channel_heads.get_mut(&target) {
+            if head.active_release_id.as_deref() == Some(release_id) {
+                head.active_release_id = None;
+                head.generation += 1;
+                head.updated_at = now;
+                cleared_generation = Some(head.generation);
+            }
+        }
+        let generation = cleared_generation.unwrap_or_else(|| {
+            g.beta_channel_heads
+                .get(&target)
+                .map(|h| h.generation)
+                .unwrap_or(1)
+        });
+        let active_release_id = g
+            .beta_channel_heads
+            .get(&target)
+            .and_then(|h| h.active_release_id.clone());
+        let release = g
+            .beta_releases
+            .get(release_id)
+            .expect("release exists under same lock")
+            .clone();
+        Ok(RevokeReleaseOutcome::Revoked {
+            release: Box::new(release),
+            generation,
+            active_release_id,
+        })
+    }
+
+    async fn promote_beta_release(
+        &self,
+        release_id: &str,
+        promoted_by: &str,
+        now: DateTime<Utc>,
+    ) -> StoreResult<PromoteReleaseOutcome> {
+        let mut g = self.lock();
+        let Some(existing) = g.beta_releases.get(release_id).cloned() else {
+            return Ok(PromoteReleaseOutcome::NotFound);
+        };
+        if existing.status == BetaReleaseStatus::Revoked {
+            return Ok(PromoteReleaseOutcome::Revoked);
+        }
+        if existing.status == BetaReleaseStatus::Promoted {
+            return Ok(PromoteReleaseOutcome::Promoted {
+                release: Box::new(existing),
+            });
+        }
+        let candidate_version = parse_strict_version(&existing.version)
+            .ok_or_else(|| anyhow::anyhow!("stored beta release has invalid version"))?;
+        let mut existing_max: Option<(crate::desktop_updates::semver::StrictVersion, String)> =
+            None;
+        for other in g.beta_releases.values() {
+            if other.release_id == release_id
+                || other.target != existing.target
+                || other.status != BetaReleaseStatus::Promoted
+            {
+                continue;
+            }
+            let parsed = parse_strict_version(&other.version)
+                .ok_or_else(|| anyhow::anyhow!("stored promoted release has invalid version"))?;
+            if existing_max.as_ref().is_none_or(|(max, _)| parsed > *max) {
+                existing_max = Some((parsed, other.version.clone()));
+            }
+        }
+        if let Some((max_version, max_str)) = &existing_max {
+            if *max_version >= candidate_version {
+                return Ok(PromoteReleaseOutcome::VersionNotMonotonic {
+                    existing_max: Some(max_str.clone()),
+                });
+            }
+        }
+        let release = g
+            .beta_releases
+            .get_mut(release_id)
+            .expect("release exists under same lock");
+        release.status = BetaReleaseStatus::Promoted;
+        release.promoted_at = Some(now);
+        release.promoted_by = Some(promoted_by.to_string());
+        release.updated_at = now;
+        Ok(PromoteReleaseOutcome::Promoted {
+            release: Box::new(release.clone()),
+        })
     }
 }

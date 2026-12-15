@@ -10,6 +10,10 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgRow};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
+use super::desktop_updates::{
+    ActivateReleaseOutcome, BetaChannelHead, BetaRelease, BetaReleaseStatus, DesktopUpdateStore,
+    InsertBetaReleaseOutcome, PromoteReleaseOutcome, RevokeReleaseOutcome,
+};
 use super::llm::{
     LlmModelRow, LlmOrgCatalog, LlmOrgRef, LlmPolicy, LlmPrices, LlmStore, LlmUpstreamRow,
     LlmUsageBreakdownRow, LlmUsageRecord, LlmUsageTotals, NewLlmModel, NewLlmUpstream,
@@ -29,6 +33,7 @@ use super::{
     RegistrationMode, RotateOutcome, SessionRecord, Store, StoreResult, User,
 };
 use crate::challenge::{AuthChallenge, ChallengeKind, ChallengePurpose};
+use crate::desktop_updates::semver::{parse_strict_version, StrictVersion};
 use crate::identity::{Identifier, IdentityKind};
 use crate::skills::{
     NewVersion, Policy, PublishOutcome, PublisherToken, Role, SkillRecord, SkillStore,
@@ -1600,7 +1605,12 @@ impl Store for PgStore {
             .execute(&self.pool)
             .await?
             .rows_affected();
-        Ok(a + b + c + d + e + f + g + h)
+        let i = sqlx::query("DELETE FROM desktop_update_pop_nonces WHERE expires_at < $1")
+            .bind(now)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        Ok(a + b + c + d + e + f + g + h + i)
     }
 }
 
@@ -3735,5 +3745,342 @@ impl TeamBundleStore for PgStore {
             });
         }
         Ok(out)
+    }
+}
+
+const BETA_RELEASE_COLS: &str = "release_id, version, target, artifact_key, sha256, size_bytes, \
+                                 signature, notes, pub_date, source_sha, status, created_at, \
+                                 updated_at, revoked_at, revoked_reason, promoted_at, promoted_by";
+
+fn beta_release_from(row: &PgRow) -> StoreResult<BetaRelease> {
+    let status_str: String = row.try_get("status")?;
+    let status = BetaReleaseStatus::parse(&status_str)
+        .ok_or_else(|| anyhow::anyhow!("bad beta release status in db: {status_str}"))?;
+    Ok(BetaRelease {
+        release_id: row.try_get("release_id")?,
+        version: row.try_get("version")?,
+        target: row.try_get("target")?,
+        artifact_key: row.try_get("artifact_key")?,
+        sha256: row.try_get("sha256")?,
+        size_bytes: row.try_get("size_bytes")?,
+        signature: row.try_get("signature")?,
+        notes: row.try_get("notes")?,
+        pub_date: row.try_get("pub_date")?,
+        source_sha: row.try_get("source_sha")?,
+        status,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+        revoked_at: row.try_get("revoked_at")?,
+        revoked_reason: row.try_get("revoked_reason")?,
+        promoted_at: row.try_get("promoted_at")?,
+        promoted_by: row.try_get("promoted_by")?,
+    })
+}
+
+#[async_trait]
+impl DesktopUpdateStore for PgStore {
+    async fn consume_desktop_update_pop_nonce(
+        &self,
+        device_id: Uuid,
+        nonce: &str,
+        expires_at: DateTime<Utc>,
+        _now: DateTime<Utc>,
+    ) -> StoreResult<bool> {
+        let res = sqlx::query(
+            "INSERT INTO desktop_update_pop_nonces (device_id, nonce, expires_at)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (device_id, nonce) DO NOTHING",
+        )
+        .bind(device_id)
+        .bind(nonce)
+        .bind(expires_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    async fn insert_beta_release(
+        &self,
+        release: BetaRelease,
+    ) -> StoreResult<InsertBetaReleaseOutcome> {
+        let res = sqlx::query(
+            "INSERT INTO beta_releases
+             (release_id, version, target, artifact_key, sha256, size_bytes, signature,
+              notes, pub_date, source_sha, status, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&release.release_id)
+        .bind(&release.version)
+        .bind(&release.target)
+        .bind(&release.artifact_key)
+        .bind(&release.sha256)
+        .bind(release.size_bytes)
+        .bind(&release.signature)
+        .bind(&release.notes)
+        .bind(release.pub_date)
+        .bind(&release.source_sha)
+        .bind(release.status.as_str())
+        .bind(release.created_at)
+        .bind(release.updated_at)
+        .execute(&self.pool)
+        .await?;
+        if res.rows_affected() == 1 {
+            return Ok(InsertBetaReleaseOutcome::Inserted);
+        }
+        let existing_status: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM beta_releases WHERE target = $1 AND version = $2",
+        )
+        .bind(&release.target)
+        .bind(&release.version)
+        .fetch_optional(&self.pool)
+        .await?;
+        if existing_status.as_deref() == Some("REVOKED") {
+            Ok(InsertBetaReleaseOutcome::TombstoneConflict)
+        } else {
+            Ok(InsertBetaReleaseOutcome::VersionConflict)
+        }
+    }
+
+    async fn get_beta_release(&self, release_id: &str) -> StoreResult<Option<BetaRelease>> {
+        let row = sqlx::query(&format!(
+            "SELECT {BETA_RELEASE_COLS} FROM beta_releases WHERE release_id = $1"
+        ))
+        .bind(release_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(beta_release_from).transpose()
+    }
+
+    async fn get_beta_head(&self, target: &str) -> StoreResult<Option<BetaChannelHead>> {
+        let Some(row) = sqlx::query(
+            "SELECT target, active_release_id, generation, updated_at
+             FROM beta_channel_heads WHERE target = $1",
+        )
+        .bind(target)
+        .fetch_optional(&self.pool)
+        .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(BetaChannelHead {
+            target: row.try_get("target")?,
+            active_release_id: row.try_get("active_release_id")?,
+            generation: row.try_get("generation")?,
+            updated_at: row.try_get("updated_at")?,
+        }))
+    }
+
+    async fn activate_beta_release(
+        &self,
+        release_id: &str,
+        now: DateTime<Utc>,
+    ) -> StoreResult<ActivateReleaseOutcome> {
+        let mut tx = self.pool.begin().await?;
+        let Some(row) = sqlx::query(&format!(
+            "SELECT {BETA_RELEASE_COLS} FROM beta_releases WHERE release_id = $1 FOR UPDATE"
+        ))
+        .bind(release_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            tx.rollback().await?;
+            return Ok(ActivateReleaseOutcome::NotFound);
+        };
+        let mut release = beta_release_from(&row)?;
+        if release.status == BetaReleaseStatus::Revoked {
+            tx.rollback().await?;
+            return Ok(ActivateReleaseOutcome::Revoked);
+        }
+        sqlx::query(
+            "UPDATE beta_releases SET status = 'ACTIVE', updated_at = $2 WHERE release_id = $1",
+        )
+        .bind(release_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        let head_row = sqlx::query(
+            "INSERT INTO beta_channel_heads (target, active_release_id, generation, updated_at)
+             VALUES ($1, $2, 1, $3)
+             ON CONFLICT (target) DO UPDATE
+               SET active_release_id = EXCLUDED.active_release_id,
+                   generation = beta_channel_heads.generation + 1,
+                   updated_at = EXCLUDED.updated_at
+             RETURNING generation",
+        )
+        .bind(&release.target)
+        .bind(release_id)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await?;
+        let generation: i64 = head_row.try_get("generation")?;
+        tx.commit().await?;
+        release.status = BetaReleaseStatus::Active;
+        release.updated_at = now;
+        Ok(ActivateReleaseOutcome::Activated {
+            release: Box::new(release),
+            generation,
+        })
+    }
+
+    async fn revoke_beta_release(
+        &self,
+        release_id: &str,
+        reason: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> StoreResult<RevokeReleaseOutcome> {
+        let mut tx = self.pool.begin().await?;
+        let Some(row) = sqlx::query(&format!(
+            "SELECT {BETA_RELEASE_COLS} FROM beta_releases WHERE release_id = $1 FOR UPDATE"
+        ))
+        .bind(release_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            tx.rollback().await?;
+            return Ok(RevokeReleaseOutcome::NotFound);
+        };
+        let mut release = beta_release_from(&row)?;
+        if release.status != BetaReleaseStatus::Revoked {
+            sqlx::query(
+                "UPDATE beta_releases
+                 SET status = 'REVOKED',
+                     revoked_at = COALESCE(revoked_at, $2),
+                     revoked_reason = COALESCE(revoked_reason, $3),
+                     updated_at = $2
+                 WHERE release_id = $1",
+            )
+            .bind(release_id)
+            .bind(now)
+            .bind(reason)
+            .execute(&mut *tx)
+            .await?;
+            release.status = BetaReleaseStatus::Revoked;
+            if release.revoked_at.is_none() {
+                release.revoked_at = Some(now);
+            }
+            if release.revoked_reason.is_none() {
+                release.revoked_reason = reason.map(str::to_string);
+            }
+            release.updated_at = now;
+        }
+        let cleared = sqlx::query(
+            "UPDATE beta_channel_heads
+             SET active_release_id = NULL,
+                 generation = generation + 1,
+                 updated_at = $2
+             WHERE target = $1 AND active_release_id = $3
+             RETURNING generation",
+        )
+        .bind(&release.target)
+        .bind(now)
+        .bind(release_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let (generation, active_release_id): (i64, Option<String>) = match cleared {
+            Some(head_row) => (head_row.try_get("generation")?, None),
+            None => {
+                let row = sqlx::query(
+                    "SELECT generation, active_release_id
+                     FROM beta_channel_heads WHERE target = $1",
+                )
+                .bind(&release.target)
+                .fetch_optional(&mut *tx)
+                .await?;
+                match row {
+                    Some(head_row) => (
+                        head_row.try_get("generation")?,
+                        head_row.try_get("active_release_id")?,
+                    ),
+                    None => (1, None),
+                }
+            }
+        };
+        tx.commit().await?;
+        Ok(RevokeReleaseOutcome::Revoked {
+            release: Box::new(release),
+            generation,
+            active_release_id,
+        })
+    }
+
+    async fn promote_beta_release(
+        &self,
+        release_id: &str,
+        promoted_by: &str,
+        now: DateTime<Utc>,
+    ) -> StoreResult<PromoteReleaseOutcome> {
+        let mut tx = self.pool.begin().await?;
+        let Some(row) = sqlx::query(&format!(
+            "SELECT {BETA_RELEASE_COLS} FROM beta_releases WHERE release_id = $1 FOR UPDATE"
+        ))
+        .bind(release_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            tx.rollback().await?;
+            return Ok(PromoteReleaseOutcome::NotFound);
+        };
+        let mut release = beta_release_from(&row)?;
+        if release.status == BetaReleaseStatus::Revoked {
+            tx.rollback().await?;
+            return Ok(PromoteReleaseOutcome::Revoked);
+        }
+        if release.status == BetaReleaseStatus::Promoted {
+            tx.commit().await?;
+            return Ok(PromoteReleaseOutcome::Promoted {
+                release: Box::new(release),
+            });
+        }
+        // Serialize promotions per target so monotonicity cannot race.
+        sqlx::query("SELECT pg_advisory_xact_lock(31337, hashtext($1))")
+            .bind(&release.target)
+            .fetch_one(&mut *tx)
+            .await?;
+        let existing_rows = sqlx::query(
+            "SELECT version FROM beta_releases
+             WHERE target = $1 AND status = 'PROMOTED' AND release_id <> $2",
+        )
+        .bind(&release.target)
+        .bind(release_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let candidate_version = parse_strict_version(&release.version)
+            .ok_or_else(|| anyhow::anyhow!("stored beta release has invalid version"))?;
+        let mut existing_max: Option<(StrictVersion, String)> = None;
+        for existing_row in existing_rows {
+            let version_str: String = existing_row.try_get("version")?;
+            let parsed = parse_strict_version(&version_str)
+                .ok_or_else(|| anyhow::anyhow!("stored promoted release has invalid version"))?;
+            if existing_max.as_ref().is_none_or(|(max, _)| parsed > *max) {
+                existing_max = Some((parsed, version_str));
+            }
+        }
+        if let Some((max_version, max_str)) = &existing_max {
+            if *max_version >= candidate_version {
+                tx.rollback().await?;
+                return Ok(PromoteReleaseOutcome::VersionNotMonotonic {
+                    existing_max: Some(max_str.clone()),
+                });
+            }
+        }
+        sqlx::query(
+            "UPDATE beta_releases
+             SET status = 'PROMOTED', promoted_at = $2, promoted_by = $3, updated_at = $2
+             WHERE release_id = $1",
+        )
+        .bind(release_id)
+        .bind(now)
+        .bind(promoted_by)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        release.status = BetaReleaseStatus::Promoted;
+        release.promoted_at = Some(now);
+        release.promoted_by = Some(promoted_by.to_string());
+        release.updated_at = now;
+        Ok(PromoteReleaseOutcome::Promoted {
+            release: Box::new(release),
+        })
     }
 }

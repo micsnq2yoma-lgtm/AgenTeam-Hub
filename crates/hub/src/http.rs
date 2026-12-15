@@ -31,6 +31,7 @@ use crate::api::{
     ChallengeRequest, DeleteAccountRequest, DeleteCodeRequest, DeviceList, EmailSendRequest,
     EmailVerifyRequest, ProfileUpdate, RefreshRequest, SmsSendRequest, SmsVerifyRequest,
 };
+use crate::desktop_updates::DesktopUpdatesService;
 use crate::error::{ApiError, ErrorCode};
 use crate::service::{AuthContext, AuthService, MAX_AVATAR_BYTES};
 use crate::skills::{
@@ -49,6 +50,7 @@ pub struct AppState {
     pub skills: Arc<SkillsService>,
     pub teams: Arc<TeamService>,
     pub team_bundles: Arc<TeamBundleService>,
+    pub desktop_updates: Arc<DesktopUpdatesService>,
     /// Organization LLM gateway; `None` when no `HUB_LLM_MASTER_KEY` is set.
     pub llm: Option<Arc<crate::llm::LlmGateway>>,
     pub speech: Option<Arc<crate::speech::owner::Owner>>,
@@ -166,6 +168,34 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/orgs/{slug}/team-bundles/{bundle_id}/claim",
             post(crate::team_bundles::routes::claim_bundle),
+        )
+        .route(
+            "/v1/desktop-updates/eligibility",
+            get(crate::desktop_updates::routes::eligibility),
+        )
+        .route(
+            "/v1/desktop-updates/beta/latest/{target}",
+            get(crate::desktop_updates::routes::beta_latest),
+        )
+        .route(
+            "/v1/desktop-updates/beta/authorize-install",
+            post(crate::desktop_updates::routes::authorize_install),
+        )
+        .route(
+            "/v1/desktop-updates/admin/candidates",
+            post(crate::desktop_updates::routes::admin_create_candidate),
+        )
+        .route(
+            "/v1/desktop-updates/admin/candidates/{release_id}/activate",
+            post(crate::desktop_updates::routes::admin_activate_candidate),
+        )
+        .route(
+            "/v1/desktop-updates/admin/candidates/{release_id}/revoke",
+            post(crate::desktop_updates::routes::admin_revoke_candidate),
+        )
+        .route(
+            "/v1/desktop-updates/admin/candidates/{release_id}/promote",
+            post(crate::desktop_updates::routes::admin_promote_candidate),
         )
         .route("/healthz", get(|| async { "ok" }))
         .fallback(|| async { ApiError::new(ErrorCode::NotFound) })
