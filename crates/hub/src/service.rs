@@ -1071,12 +1071,14 @@ impl AuthService {
         })
     }
 
-    async fn observe_version(&self, id: Uuid, version: &str, now: DateTime<Utc>) {
+    pub(crate) async fn observe_version(&self, id: Uuid, version: &str, now: DateTime<Utc>) {
         // Keep pool contention or a blocked row from stalling authentication.
         let write = self.store.record_device_version(id, version, now);
         match tokio::time::timeout(std::time::Duration::from_millis(200), write).await {
             Ok(Ok(())) => {}
-            Ok(Err(_)) => tracing::warn!(device_id = %id, "device version update failed"),
+            Ok(Err(err)) => {
+                tracing::warn!(device_id = %id, error = %err, "device version update failed")
+            }
             Err(_) => tracing::warn!(device_id = %id, "device version update timed out"),
         }
     }

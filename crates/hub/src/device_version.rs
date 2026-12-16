@@ -14,7 +14,11 @@ fn parse(ua: &str) -> Option<&str> {
     if ua.len() > 512 || !ua.is_ascii() || ua.bytes().any(|b| b.is_ascii_control()) {
         return None;
     }
-    let version = ua.strip_prefix("AgenTeam/")?.split(' ').next()?;
+    let version = ua
+        .strip_prefix("AgenTeam/")
+        .or_else(|| ua.strip_prefix("AgenTeam-Updater/"))?
+        .split(' ')
+        .next()?;
     // Accept prereleases but exclude build metadata and never store the UA tail.
     if version.len() > 32 || version.contains('+') {
         return None;
@@ -31,12 +35,17 @@ mod tests {
     fn accepts_only_bounded_product_versions() {
         for value in [
             "0.0.0",
+            "0.8.19",
             "1.2.3-rc.1",
             "1.0.0-alpha-2.0",
             "1.2.3-abcdefghijklmnopqrstuvwxyz",
         ] {
             for tail in ["", " (windows-x86_64)", " Other/1.0"] {
                 assert_eq!(parse(&format!("AgenTeam/{value}{tail}")), Some(value));
+                assert_eq!(
+                    parse(&format!("AgenTeam-Updater/{value}{tail}")),
+                    Some(value)
+                );
             }
         }
         for value in [
@@ -59,6 +68,7 @@ mod tests {
             "1.2.3-abcdefghijklmnopqrstuvwxyz1",
         ] {
             assert_eq!(parse(&format!("AgenTeam/{value}")), None);
+            assert_eq!(parse(&format!("AgenTeam-Updater/{value}")), None);
         }
         assert_eq!(parse("Other/1 AgenTeam/1.2.3"), None);
         assert_eq!(parse(&format!("AgenTeam/1.2.3 {}", "x".repeat(512))), None);

@@ -807,3 +807,49 @@ async fn device_version_tracks_authenticated_requests_and_refresh() {
             > changed.app_version_updated_at
     );
 }
+
+async fn assert_login_version(h: &Harness, path: &str, payload: serde_json::Value) {
+    let request = Request::post(path)
+        .header("content-type", "application/json")
+        .header("user-agent", "AgenTeam/0.8.19 (windows-x86_64)")
+        .body(Body::from(payload.to_string()))
+        .unwrap();
+    let response = h.raw(request, IP).await;
+    assert_eq!(response.status, StatusCode::OK);
+    let id = response.body["device"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let saved = h.store.get_device(id).await.unwrap().unwrap();
+    assert_eq!(saved.app_version.as_deref(), Some("0.8.19"));
+    assert!(saved.app_version_updated_at.is_some());
+}
+
+#[tokio::test]
+async fn email_login_version_is_saved_before_first_bearer_request() {
+    let h = Harness::new();
+    h.invite(EMAIL).await;
+    h.email_send(EMAIL).await;
+    let code = h.mail.last_code(EMAIL).unwrap();
+    assert_login_version(
+        &h,
+        "/v1/auth/email/verify",
+        json!({"email":EMAIL,"code":code,"device":device("Laptop")}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn sms_login_version_is_saved_before_first_bearer_request() {
+    let h = Harness::new();
+    h.invite(PHONE).await;
+    h.sms_send(PHONE).await;
+    let code = h.sms.code_for(&Identifier::phone(PHONE).unwrap()).unwrap();
+    assert_login_version(
+        &h,
+        "/v1/auth/sms/verify",
+        json!({"phone":PHONE,"code":code,"device":device("Phone")}),
+    )
+    .await;
+}

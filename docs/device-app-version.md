@@ -6,9 +6,13 @@ brief ACCESS EXCLUSIVE lock. If it cannot acquire the lock in two seconds, retry
 the migration when contention has cleared. Apply before starting the new binary.
 Older binaries can continue to use the expanded schema.
 
-The Hub reads the leading AgenTeam product version after bearer authentication
-(including /v1/me/llm-catalog, admin and desktop update requests) or successful
-refresh rotation. This is self-reported telemetry, never an authorization or
+The Hub accepts the leading User-Agent product AgenTeam/<version> or
+AgenTeam-Updater/<version> (the running version sent by the desktop updater).
+Both accept SemVer prereleases, exclude build metadata and cap the version at
+32 bytes. The Hub records it on successful SMS or email verification, bearer
+authentication (including /v1/me/llm-catalog, admin and desktop update requests)
+or refresh rotation. Each write has a 200 ms timeout. Failures only log a warning.
+This is self-reported telemetry, never an authorization or
 update eligibility signal. A valid observation records the Hub time on first
 report, change (including downgrade), missing timestamp or after six hours.
 Missing or invalid user agents and failed writes leave the previous value intact.

@@ -500,12 +500,18 @@ async fn sms_send(
 async fn sms_verify(
     State(st): State<AppState>,
     ClientIp(ip): ClientIp,
+    headers: HeaderMap,
     ApiJson(req): ApiJson<SmsVerifyRequest>,
 ) -> Result<Response, ApiError> {
     let r = st
         .svc
         .sms_verify(&req.phone, &req.code, &req.device, ip)
         .await?;
+    if let Some(version) = crate::device_version::from_headers(&headers) {
+        st.svc
+            .observe_version(r.device.id, version, st.svc.now())
+            .await;
+    }
     Ok(Json(r).into_response())
 }
 
@@ -525,12 +531,18 @@ async fn email_send(
 async fn email_verify(
     State(st): State<AppState>,
     ClientIp(ip): ClientIp,
+    headers: HeaderMap,
     ApiJson(req): ApiJson<EmailVerifyRequest>,
 ) -> Result<Response, ApiError> {
     let r = st
         .svc
         .email_verify(&req.email, &req.code, &req.device, ip)
         .await?;
+    if let Some(version) = crate::device_version::from_headers(&headers) {
+        st.svc
+            .observe_version(r.device.id, version, st.svc.now())
+            .await;
+    }
     Ok(Json(r).into_response())
 }
 

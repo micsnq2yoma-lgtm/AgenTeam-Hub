@@ -521,16 +521,22 @@ async fn run_full_suite(hub_store: Arc<dyn HubStore>, org_slug: &str, base_major
     assert!(is_no_store(&resp));
 
     // Valid member / non-member eligibility.
-    let resp = signed_call(
+    let mut headers = build_pop_headers(
         &h,
         &member,
-        Method::GET,
+        "GET",
         eligibility_path,
-        None,
+        &[],
         "eligibility",
-    )
-    .await;
+        0,
+        &fresh_nonce(),
+    );
+    headers.push(("user-agent".into(), "AgenTeam-Updater/0.8.19".into()));
+    let resp = raw_send(&h, Method::GET, eligibility_path, headers, vec![]).await;
     assert_eq!(resp.status, StatusCode::OK, "{}", resp.text());
+    let observed = h.store.get_device(member.device_id).await.unwrap().unwrap();
+    assert_eq!(observed.app_version.as_deref(), Some("0.8.19"));
+    assert_eq!(observed.app_version_updated_at, Some(h.clock.now()));
     assert!(is_no_store(&resp));
     assert_eq!(resp.json["eligible"], true);
     assert_eq!(resp.json["org_slug"], org_slug);
