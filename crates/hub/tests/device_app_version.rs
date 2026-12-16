@@ -3,6 +3,7 @@ mod common;
 use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use common::{device, Harness, IP};
+use hub::clock::Clock;
 use hub::identity::Identifier;
 use serde_json::{json, Value};
 use uuid::Uuid;
