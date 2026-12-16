@@ -39,8 +39,14 @@ async fn tracks_throttles_and_protects_device_app_version_across_routes() {
 
     // 1. Login without User-Agent leaves app_version as None.
     let grant = h.email_login("ver@example.com").await;
-    let access = grant["tokens"]["access_token"].as_str().unwrap().to_string();
-    let refresh = grant["tokens"]["refresh_token"].as_str().unwrap().to_string();
+    let access = grant["tokens"]["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let refresh = grant["tokens"]["refresh_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let device_id = Uuid::parse_str(grant["device"]["id"].as_str().unwrap()).unwrap();
 
     let dev = h.store.get_device(device_id).await.unwrap().unwrap();
@@ -88,7 +94,12 @@ async fn tracks_throttles_and_protects_device_app_version_across_routes() {
         Some("AgenTeam/0.8.19-abcdefghijklmnopqrstuvwxyz"),
     ] {
         let resp = call_with_ua(&h, Method::GET, "/v1/me", None, Some(&access), bad_ua).await;
-        assert_eq!(resp.status, StatusCode::OK, "ua={bad_ua:?} body={:?}", resp.body);
+        assert_eq!(
+            resp.status,
+            StatusCode::OK,
+            "ua={bad_ua:?} body={:?}",
+            resp.body
+        );
     }
     let dev = h.store.get_device(device_id).await.unwrap().unwrap();
     assert_eq!(dev.app_version.as_deref(), Some("0.8.19"));

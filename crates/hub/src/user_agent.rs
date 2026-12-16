@@ -83,9 +83,7 @@ fn is_valid_core(core: &str) -> bool {
     if parts.next().is_some() {
         return false;
     }
-    is_valid_numeric_ident(major)
-        && is_valid_numeric_ident(minor)
-        && is_valid_numeric_ident(patch)
+    is_valid_numeric_ident(major) && is_valid_numeric_ident(minor) && is_valid_numeric_ident(patch)
 }
 
 fn is_valid_numeric_ident(part: &str) -> bool {
