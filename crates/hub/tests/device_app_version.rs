@@ -40,14 +40,8 @@ async fn tracks_throttles_and_protects_device_app_version_across_routes() {
 
     // 1. Login without User-Agent leaves app_version as None.
     let grant = h.email_login("ver@example.com").await;
-    let access = grant["tokens"]["access_token"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let refresh = grant["tokens"]["refresh_token"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let access = grant["access_token"].as_str().unwrap().to_string();
+    let refresh = grant["refresh_token"].as_str().unwrap().to_string();
     let device_id = Uuid::parse_str(grant["device"]["id"].as_str().unwrap()).unwrap();
 
     let dev = h.store.get_device(device_id).await.unwrap().unwrap();
