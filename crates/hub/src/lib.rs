@@ -25,3 +25,4 @@ pub mod speech;
 pub mod store;
 pub mod team_bundles;
 pub mod teams;
+pub mod user_agent;

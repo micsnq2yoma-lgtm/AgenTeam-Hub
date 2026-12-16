@@ -41,6 +41,7 @@ use crate::skills::{
 use crate::store::quota::Limits;
 use crate::team_bundles::TeamBundleService;
 use crate::teams::{CreateTeamCodeRequest, CreateTeamRequest, JoinTeamRequest, TeamService};
+use crate::user_agent::extract_app_version;
 
 pub const MAX_BODY_BYTES: usize = 16 * 1024;
 
@@ -361,7 +362,12 @@ impl FromRequestParts<AppState> for Authed {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
             .ok_or_else(|| ApiError::new(ErrorCode::InvalidToken))?;
-        state.svc.authenticate(token.trim()).await.map(Authed)
+        let app_version = extract_app_version(&parts.headers);
+        state
+            .svc
+            .authenticate_with_app_version(token.trim(), app_version)
+            .await
+            .map(Authed)
     }
 }
 
@@ -382,7 +388,11 @@ impl FromRequestParts<AppState> for Admin {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
-        let ctx = state.svc.authenticate(bearer(parts)?).await?;
+        let app_version = extract_app_version(&parts.headers);
+        let ctx = state
+            .svc
+            .authenticate_with_app_version(bearer(parts)?, app_version)
+            .await?;
         state.skills.require_admin(&ctx).await?;
         Ok(Admin(ctx))
     }
@@ -487,12 +497,16 @@ async fn sms_send(
 async fn sms_verify(
     State(st): State<AppState>,
     ClientIp(ip): ClientIp,
+    headers: HeaderMap,
     ApiJson(req): ApiJson<SmsVerifyRequest>,
 ) -> Result<Response, ApiError> {
     let r = st
         .svc
         .sms_verify(&req.phone, &req.code, &req.device, ip)
         .await?;
+    st.svc
+        .observe_device_app_version(r.device.id, extract_app_version(&headers))
+        .await;
     Ok(Json(r).into_response())
 }
 
@@ -512,20 +526,30 @@ async fn email_send(
 async fn email_verify(
     State(st): State<AppState>,
     ClientIp(ip): ClientIp,
+    headers: HeaderMap,
     ApiJson(req): ApiJson<EmailVerifyRequest>,
 ) -> Result<Response, ApiError> {
     let r = st
         .svc
         .email_verify(&req.email, &req.code, &req.device, ip)
         .await?;
+    st.svc
+        .observe_device_app_version(r.device.id, extract_app_version(&headers))
+        .await;
     Ok(Json(r).into_response())
 }
 
 async fn refresh(
     State(st): State<AppState>,
+    headers: HeaderMap,
     ApiJson(req): ApiJson<RefreshRequest>,
 ) -> Result<Response, ApiError> {
-    Ok(Json(st.svc.refresh(&req.refresh_token).await?).into_response())
+    let app_version = extract_app_version(&headers);
+    let pair = st
+        .svc
+        .refresh_with_app_version(&req.refresh_token, app_version)
+        .await?;
+    Ok(Json(pair).into_response())
 }
 
 async fn logout(State(st): State<AppState>, Authed(ctx): Authed) -> Result<StatusCode, ApiError> {

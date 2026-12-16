@@ -111,6 +111,7 @@ async fn conformance(store: Arc<dyn Store>) {
     );
     profile_conformance(store.clone(), user.id, now).await;
     client_id_conformance(store.clone(), user.id, now).await;
+    device_app_version_conformance(store.clone(), user.id, now).await;
     store
         .touch_device(d1.id, now + Duration::hours(1))
         .await
@@ -1533,4 +1534,79 @@ async fn open_auth_teams_and_tombstones_conformance(store: Arc<dyn HubStore>) {
         .await
         .unwrap();
     assert_eq!(inherited.monthly_ms, 10 * 60_000);
+}
+
+async fn device_app_version_conformance(store: Arc<dyn Store>, user: Uuid, now: DateTime<Utc>) {
+    let interval = Duration::hours(6);
+    let dev = store
+        .create_device(user, "Versioned", Platform::Windows, None, now)
+        .await
+        .unwrap();
+    assert_eq!(dev.app_version, None);
+    assert_eq!(dev.app_version_updated_at, None);
+
+    // First write from NULL succeeds immediately.
+    let t1 = now + Duration::seconds(10);
+    let updated = store
+        .record_device_app_version(dev.id, "0.8.19", t1, interval)
+        .await
+        .unwrap();
+    assert!(updated);
+    let loaded = store.get_device(dev.id).await.unwrap().unwrap();
+    assert_eq!(loaded.app_version.as_deref(), Some("0.8.19"));
+    assert_eq!(loaded.app_version_updated_at, Some(t1));
+
+    // Same version within the refresh interval is throttled (no write).
+    let t2 = t1 + Duration::hours(5) + Duration::minutes(59);
+    let updated = store
+        .record_device_app_version(dev.id, "0.8.19", t2, interval)
+        .await
+        .unwrap();
+    assert!(!updated);
+    let loaded = store.get_device(dev.id).await.unwrap().unwrap();
+    assert_eq!(loaded.app_version.as_deref(), Some("0.8.19"));
+    assert_eq!(loaded.app_version_updated_at, Some(t1));
+
+    // Same version at or past the refresh interval refreshes the timestamp.
+    let t3 = t1 + interval;
+    let updated = store
+        .record_device_app_version(dev.id, "0.8.19", t3, interval)
+        .await
+        .unwrap();
+    assert!(updated);
+    let loaded = store.get_device(dev.id).await.unwrap().unwrap();
+    assert_eq!(loaded.app_version.as_deref(), Some("0.8.19"));
+    assert_eq!(loaded.app_version_updated_at, Some(t3));
+
+    // A version change writes immediately even within the refresh interval.
+    let t4 = t3 + Duration::seconds(5);
+    let updated = store
+        .record_device_app_version(dev.id, "0.8.20-beta.1", t4, interval)
+        .await
+        .unwrap();
+    assert!(updated);
+    let loaded = store.get_device(dev.id).await.unwrap().unwrap();
+    assert_eq!(loaded.app_version.as_deref(), Some("0.8.20-beta.1"));
+    assert_eq!(loaded.app_version_updated_at, Some(t4));
+
+    // Revoked devices are ignored.
+    store
+        .revoke_device(dev.id, t4 + Duration::seconds(1))
+        .await
+        .unwrap();
+    let updated = store
+        .record_device_app_version(dev.id, "0.8.21", t4 + Duration::hours(12), interval)
+        .await
+        .unwrap();
+    assert!(!updated);
+    let loaded = store.get_device(dev.id).await.unwrap().unwrap();
+    assert_eq!(loaded.app_version.as_deref(), Some("0.8.20-beta.1"));
+    assert_eq!(loaded.app_version_updated_at, Some(t4));
+
+    // Unknown device id is a no-op.
+    let updated = store
+        .record_device_app_version(Uuid::new_v4(), "0.8.21", t4, interval)
+        .await
+        .unwrap();
+    assert!(!updated);
 }

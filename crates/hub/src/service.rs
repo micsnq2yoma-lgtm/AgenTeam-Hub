@@ -36,7 +36,7 @@ use crate::identity::{Identifier, IdentityKind};
 use crate::mail::MailSender;
 use crate::sms::{SmsCheck, SmsVerifier};
 use crate::store::{
-    DeleteAccountOutcome, EmailCode, LegacyUnchallengedSendPolicy, LoginOutcome, NewAvatar,
+    DeleteAccountOutcome, Device, EmailCode, LegacyUnchallengedSendPolicy, LoginOutcome, NewAvatar,
     NewTokens, Platform, RegistrationMode, RotateOutcome, Store, User,
 };
 
@@ -120,6 +120,9 @@ pub struct AuthPolicy {
     pub ip_ban_duration_seconds: i64,
     /// Do not write `last_seen_at` more often than this.
     pub touch_interval_seconds: i64,
+    /// Do not refresh `devices.app_version_updated_at` for an unchanged version
+    /// more often than this (default: 6 hours).
+    pub app_version_refresh_interval_seconds: i64,
 }
 
 impl Default for AuthPolicy {
@@ -164,6 +167,7 @@ impl Default for AuthPolicy {
             verify_lock_targets_ban_window_seconds: 10 * 60,
             ip_ban_duration_seconds: 24 * 3600,
             touch_interval_seconds: 60,
+            app_version_refresh_interval_seconds: 6 * 3600,
         }
     }
 }
@@ -990,6 +994,14 @@ impl AuthService {
     // --------------------------------------------------------------- session
 
     pub async fn refresh(&self, refresh_token: &str) -> Result<TokenPair, ApiError> {
+        self.refresh_with_app_version(refresh_token, None).await
+    }
+
+    pub async fn refresh_with_app_version(
+        &self,
+        refresh_token: &str,
+        app_version: Option<&str>,
+    ) -> Result<TokenPair, ApiError> {
         if !refresh_token.starts_with(REFRESH_TOKEN_PREFIX) || refresh_token.len() > 128 {
             return Err(ApiError::new(ErrorCode::InvalidToken));
         }
@@ -1002,6 +1014,8 @@ impl AuthService {
         {
             RotateOutcome::Rotated(s) => {
                 self.store.touch_device(s.device_id, now).await?;
+                self.observe_device_app_version_at(s.device_id, app_version, now)
+                    .await;
                 Ok(pair)
             }
             RotateOutcome::Reused { device_id } => {
@@ -1013,6 +1027,14 @@ impl AuthService {
     }
 
     pub async fn authenticate(&self, access_token: &str) -> Result<AuthContext, ApiError> {
+        self.authenticate_with_app_version(access_token, None).await
+    }
+
+    pub async fn authenticate_with_app_version(
+        &self,
+        access_token: &str,
+        app_version: Option<&str>,
+    ) -> Result<AuthContext, ApiError> {
         let invalid = || ApiError::new(ErrorCode::InvalidToken);
         if !access_token.starts_with(ACCESS_TOKEN_PREFIX) || access_token.len() > 128 {
             return Err(invalid());
@@ -1041,11 +1063,74 @@ impl AuthService {
         if now - device.last_seen_at >= secs(self.policy.touch_interval_seconds) {
             self.store.touch_device(device.id, now).await?;
         }
+        if let Some(version) = app_version {
+            self.maybe_record_device_app_version(&device, version, now)
+                .await;
+        }
         Ok(AuthContext {
             user_id: s.user_id,
             device_id: s.device_id,
             session_id: s.id,
         })
+    }
+
+    /// Best-effort observation of a validated desktop `app_version` for a device.
+    /// Never fails the caller; store errors are logged as warnings.
+    pub async fn observe_device_app_version(&self, device_id: Uuid, app_version: Option<&str>) {
+        self.observe_device_app_version_at(device_id, app_version, self.clock.now())
+            .await;
+    }
+
+    async fn observe_device_app_version_at(
+        &self,
+        device_id: Uuid,
+        app_version: Option<&str>,
+        now: DateTime<Utc>,
+    ) {
+        let Some(version) = app_version else {
+            return;
+        };
+        let interval = secs(self.policy.app_version_refresh_interval_seconds.max(0));
+        if let Err(e) = self
+            .store
+            .record_device_app_version(device_id, version, now, interval)
+            .await
+        {
+            tracing::warn!(
+                device_id = %device_id,
+                error = %e,
+                "failed to record device app_version"
+            );
+        }
+    }
+
+    async fn maybe_record_device_app_version(
+        &self,
+        device: &Device,
+        version: &str,
+        now: DateTime<Utc>,
+    ) {
+        let interval = secs(self.policy.app_version_refresh_interval_seconds.max(0));
+        let stale_before = now - interval;
+        let needs_update = device.app_version.as_deref() != Some(version)
+            || match device.app_version_updated_at {
+                None => true,
+                Some(ts) => ts <= stale_before && ts < now,
+            };
+        if !needs_update {
+            return;
+        }
+        if let Err(e) = self
+            .store
+            .record_device_app_version(device.id, version, now, interval)
+            .await
+        {
+            tracing::warn!(
+                device_id = %device.id,
+                error = %e,
+                "failed to record device app_version"
+            );
+        }
     }
 
     pub async fn logout(&self, ctx: &AuthContext) -> Result<(), ApiError> {

@@ -772,6 +772,8 @@ impl Store for MemoryStore {
             created_at: now,
             last_seen_at: now,
             revoked_at: None,
+            app_version: None,
+            app_version_updated_at: None,
         };
         g.devices.insert(d.id, d.clone());
         Ok(d)
@@ -798,6 +800,35 @@ impl Store for MemoryStore {
             d.last_seen_at = now;
         }
         Ok(())
+    }
+
+    async fn record_device_app_version(
+        &self,
+        device_id: Uuid,
+        app_version: &str,
+        now: DateTime<Utc>,
+        min_refresh_interval: chrono::Duration,
+    ) -> StoreResult<bool> {
+        let stale_before = now - min_refresh_interval;
+        let mut g = self.lock();
+        let Some(d) = g.devices.get_mut(&device_id) else {
+            return Ok(false);
+        };
+        if d.revoked_at.is_some() {
+            return Ok(false);
+        }
+        let version_changed = d.app_version.as_deref() != Some(app_version);
+        let timestamp_stale = match d.app_version_updated_at {
+            None => true,
+            Some(ts) => ts <= stale_before && ts < now,
+        };
+        if version_changed || timestamp_stale {
+            d.app_version = Some(app_version.to_string());
+            d.app_version_updated_at = Some(now);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     async fn revoke_device(&self, device_id: Uuid, now: DateTime<Utc>) -> StoreResult<()> {

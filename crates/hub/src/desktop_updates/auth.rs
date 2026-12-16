@@ -23,6 +23,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::service::{AuthContext, AuthService};
+use crate::user_agent::extract_app_version;
 
 use super::{DesktopError, DesktopUpdatesService};
 
@@ -157,8 +158,9 @@ pub async fn authenticate_request(
     expected_purpose: PopPurpose,
 ) -> Result<AuthContext, DesktopError> {
     let token = bearer_token(headers).ok_or_else(DesktopError::unauthorized)?;
+    let app_version = extract_app_version(headers);
     let ctx = auth
-        .authenticate(token)
+        .authenticate_with_app_version(token, app_version)
         .await
         .map_err(|_| DesktopError::unauthorized())?;
 

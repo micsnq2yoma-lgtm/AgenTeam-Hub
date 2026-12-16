@@ -189,6 +189,10 @@ pub struct Device {
     pub created_at: DateTime<Utc>,
     pub last_seen_at: DateTime<Utc>,
     pub revoked_at: Option<DateTime<Utc>>,
+    /// Latest validated desktop app version observed from `User-Agent`.
+    pub app_version: Option<String>,
+    /// When `app_version` was last recorded or refreshed.
+    pub app_version_updated_at: Option<DateTime<Utc>>,
 }
 
 /// One access/refresh pair. All sessions of a device form its "family": reuse of a
@@ -406,6 +410,19 @@ pub trait Store:
     /// Newest first.
     async fn list_devices(&self, user_id: Uuid) -> StoreResult<Vec<Device>>;
     async fn touch_device(&self, device_id: Uuid, now: DateTime<Utc>) -> StoreResult<()>;
+    /// Record or refresh a device's observed `app_version` when either the
+    /// version changed (including from `NULL`) or `app_version_updated_at` is
+    /// missing / older than `now - min_refresh_interval`.
+    ///
+    /// Returns `true` when the row was updated, `false` when throttled or the
+    /// device does not exist / is revoked.
+    async fn record_device_app_version(
+        &self,
+        device_id: Uuid,
+        app_version: &str,
+        now: DateTime<Utc>,
+        min_refresh_interval: chrono::Duration,
+    ) -> StoreResult<bool>;
     /// Mark the device revoked and revoke all of its sessions (idempotent).
     async fn revoke_device(&self, device_id: Uuid, now: DateTime<Utc>) -> StoreResult<()>;
 
