@@ -361,7 +361,14 @@ impl FromRequestParts<AppState> for Authed {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
             .ok_or_else(|| ApiError::new(ErrorCode::InvalidToken))?;
-        state.svc.authenticate(token.trim()).await.map(Authed)
+        state
+            .svc
+            .authenticate_with_version(
+                token.trim(),
+                crate::device_version::from_headers(&parts.headers),
+            )
+            .await
+            .map(Authed)
     }
 }
 
@@ -382,7 +389,13 @@ impl FromRequestParts<AppState> for Admin {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
-        let ctx = state.svc.authenticate(bearer(parts)?).await?;
+        let ctx = state
+            .svc
+            .authenticate_with_version(
+                bearer(parts)?,
+                crate::device_version::from_headers(&parts.headers),
+            )
+            .await?;
         state.skills.require_admin(&ctx).await?;
         Ok(Admin(ctx))
     }
@@ -523,9 +536,18 @@ async fn email_verify(
 
 async fn refresh(
     State(st): State<AppState>,
+    headers: HeaderMap,
     ApiJson(req): ApiJson<RefreshRequest>,
 ) -> Result<Response, ApiError> {
-    Ok(Json(st.svc.refresh(&req.refresh_token).await?).into_response())
+    Ok(Json(
+        st.svc
+            .refresh_with_version(
+                &req.refresh_token,
+                crate::device_version::from_headers(&headers),
+            )
+            .await?,
+    )
+    .into_response())
 }
 
 async fn logout(State(st): State<AppState>, Authed(ctx): Authed) -> Result<StatusCode, ApiError> {

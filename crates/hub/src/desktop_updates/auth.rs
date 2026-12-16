@@ -158,7 +158,7 @@ pub async fn authenticate_request(
 ) -> Result<AuthContext, DesktopError> {
     let token = bearer_token(headers).ok_or_else(DesktopError::unauthorized)?;
     let ctx = auth
-        .authenticate(token)
+        .authenticate_with_version(token, crate::device_version::from_headers(headers))
         .await
         .map_err(|_| DesktopError::unauthorized())?;
 

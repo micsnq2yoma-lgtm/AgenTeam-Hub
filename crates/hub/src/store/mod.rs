@@ -188,7 +188,21 @@ pub struct Device {
     pub device_pubkey: Option<Vec<u8>>,
     pub created_at: DateTime<Utc>,
     pub last_seen_at: DateTime<Utc>,
+    pub app_version: Option<String>,
+    pub app_version_updated_at: Option<DateTime<Utc>>,
     pub revoked_at: Option<DateTime<Utc>>,
+}
+
+pub(crate) const VERSION_REFRESH: Duration = Duration::hours(6);
+
+impl Device {
+    pub(crate) fn version_due(&self, version: &str, now: DateTime<Utc>) -> bool {
+        self.revoked_at.is_none()
+            && self.app_version_updated_at.is_none_or(|at| {
+                at <= now
+                    && (self.app_version.as_deref() != Some(version) || now - at >= VERSION_REFRESH)
+            })
+    }
 }
 
 /// One access/refresh pair. All sessions of a device form its "family": reuse of a
@@ -406,6 +420,13 @@ pub trait Store:
     /// Newest first.
     async fn list_devices(&self, user_id: Uuid) -> StoreResult<Vec<Device>>;
     async fn touch_device(&self, device_id: Uuid, now: DateTime<Utc>) -> StoreResult<()>;
+    /// Atomically ignore stale, revoked and recently observed identical versions.
+    async fn record_device_version(
+        &self,
+        device_id: Uuid,
+        version: &str,
+        now: DateTime<Utc>,
+    ) -> StoreResult<()>;
     /// Mark the device revoked and revoke all of its sessions (idempotent).
     async fn revoke_device(&self, device_id: Uuid, now: DateTime<Utc>) -> StoreResult<()>;
 

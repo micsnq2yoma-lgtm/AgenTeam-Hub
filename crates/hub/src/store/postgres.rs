@@ -142,6 +142,8 @@ fn device_from(row: &PgRow) -> StoreResult<Device> {
         device_pubkey: row.try_get("device_pubkey")?,
         created_at: row.try_get("created_at")?,
         last_seen_at: row.try_get("last_seen_at")?,
+        app_version: row.try_get("app_version")?,
+        app_version_updated_at: row.try_get("app_version_updated_at")?,
         revoked_at: row.try_get("revoked_at")?,
     })
 }
@@ -229,7 +231,7 @@ fn team_member_from(row: &PgRow) -> StoreResult<TeamMemberRecord> {
 const SESSION_COLS: &str = "id, user_id, device_id, access_hash, access_expires_at, refresh_hash, \
      refresh_expires_at, created_at, rotated_at, revoked_at";
 const DEVICE_COLS: &str = "id, user_id, name, platform, client_id, device_pubkey, created_at, \
-     last_seen_at, revoked_at";
+     last_seen_at, app_version, app_version_updated_at, revoked_at";
 
 #[async_trait]
 impl Store for PgStore {
@@ -777,6 +779,28 @@ impl Store for PgStore {
             .bind(now)
             .execute(&self.pool)
             .await?;
+        Ok(())
+    }
+
+    async fn record_device_version(
+        &self,
+        device_id: Uuid,
+        version: &str,
+        now: DateTime<Utc>,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE devices SET app_version = $2, app_version_updated_at = $3
+             WHERE id = $1 AND revoked_at IS NULL
+               AND (app_version_updated_at IS NULL OR
+                    (app_version_updated_at <= $3 AND
+                     (app_version IS DISTINCT FROM $2 OR app_version_updated_at <= $4)))",
+        )
+        .bind(device_id)
+        .bind(version)
+        .bind(now)
+        .bind(now - super::VERSION_REFRESH)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 

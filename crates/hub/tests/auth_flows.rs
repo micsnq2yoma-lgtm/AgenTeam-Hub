@@ -737,3 +737,73 @@ async fn concurrent_first_logins_create_one_account() {
         .count();
     assert_eq!(created, 1);
 }
+
+#[tokio::test]
+async fn device_version_tracks_authenticated_requests_and_refresh() {
+    let h = Harness::new();
+    h.invite(EMAIL).await;
+    let g = h.email_login(EMAIL).await;
+    let id = g["device"]["id"].as_str().unwrap().parse().unwrap();
+    let get = |ua: &str| {
+        h.raw(
+            Request::get("/v1/me")
+                .header(
+                    "authorization",
+                    format!("Bearer {}", g["access_token"].as_str().unwrap()),
+                )
+                .header("user-agent", ua)
+                .body(Body::empty())
+                .unwrap(),
+            IP,
+        )
+    };
+    assert!(h
+        .store
+        .get_device(id)
+        .await
+        .unwrap()
+        .unwrap()
+        .app_version
+        .is_none());
+    assert_eq!(
+        get("AgenTeam/0.8.19 (windows-x86_64)").await.status,
+        StatusCode::OK
+    );
+    let first = h.store.get_device(id).await.unwrap().unwrap();
+    assert_eq!(first.app_version.as_deref(), Some("0.8.19"));
+    assert!(first.app_version_updated_at.is_some());
+    h.advance(60);
+    for ua in ["AgenTeam/0.8.19", "Other/1", "AgenTeam/01.2.3"] {
+        assert_eq!(get(ua).await.status, StatusCode::OK);
+        let d = h.store.get_device(id).await.unwrap().unwrap();
+        assert_eq!(d.app_version, first.app_version);
+        assert_eq!(d.app_version_updated_at, first.app_version_updated_at);
+    }
+    assert_eq!(get("AgenTeam/0.8.20-rc.1").await.status, StatusCode::OK);
+    let changed = h.store.get_device(id).await.unwrap().unwrap();
+    assert_eq!(changed.app_version.as_deref(), Some("0.8.20-rc.1"));
+    assert!(changed.app_version_updated_at > first.app_version_updated_at);
+    h.advance(6 * 3600);
+    let r = h
+        .raw(
+            Request::post("/v1/auth/refresh")
+                .header("user-agent", "AgenTeam/0.8.20-rc.1")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"refresh_token":g["refresh_token"]}).to_string(),
+                ))
+                .unwrap(),
+            IP,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(
+        h.store
+            .get_device(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .app_version_updated_at
+            > changed.app_version_updated_at
+    );
+}

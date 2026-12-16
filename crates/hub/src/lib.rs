@@ -12,6 +12,7 @@ pub mod clock;
 pub mod config;
 pub mod crypto;
 pub mod desktop_updates;
+mod device_version;
 pub mod error;
 pub mod http;
 pub mod identity;
