@@ -771,6 +771,8 @@ impl Store for MemoryStore {
             device_pubkey: device_pubkey.map(|b| b.to_vec()),
             created_at: now,
             last_seen_at: now,
+            app_version: None,
+            app_version_updated_at: None,
             revoked_at: None,
         };
         g.devices.insert(d.id, d.clone());
@@ -796,6 +798,21 @@ impl Store for MemoryStore {
     async fn touch_device(&self, device_id: Uuid, now: DateTime<Utc>) -> StoreResult<()> {
         if let Some(d) = self.lock().devices.get_mut(&device_id) {
             d.last_seen_at = now;
+        }
+        Ok(())
+    }
+
+    async fn record_device_version(
+        &self,
+        device_id: Uuid,
+        version: &str,
+        now: DateTime<Utc>,
+    ) -> StoreResult<()> {
+        if let Some(d) = self.lock().devices.get_mut(&device_id) {
+            if d.version_due(version, now) {
+                d.app_version = Some(version.to_owned());
+                d.app_version_updated_at = Some(now);
+            }
         }
         Ok(())
     }

@@ -120,6 +120,28 @@ async fn conformance(store: Arc<dyn Store>) {
         now + Duration::hours(1)
     );
 
+    assert_eq!(d1.app_version, None);
+    assert_eq!(d1.app_version_updated_at, None);
+    for (version, seconds, expected, updated) in [
+        ("1.0.0", 0, "1.0.0", 0),
+        ("1.0.0", 21599, "1.0.0", 0),
+        ("1.0.0", 21600, "1.0.0", 21600),
+        ("1.0.1", 21601, "1.0.1", 21601),
+        ("1.0.0", 21600, "1.0.1", 21601),
+    ] {
+        store
+            .record_device_version(d1.id, version, now + Duration::seconds(seconds))
+            .await
+            .unwrap();
+        let saved = store.get_device(d1.id).await.unwrap().unwrap();
+        assert_eq!(saved.app_version.as_deref(), Some(expected));
+        assert_eq!(
+            saved.app_version_updated_at,
+            Some(now + Duration::seconds(updated))
+        );
+        assert_eq!(saved.last_seen_at, now + Duration::hours(1));
+    }
+
     let t1 = tokens("1", now);
     store
         .insert_session(user.id, d1.id, t1.clone())
@@ -821,6 +843,41 @@ async fn memory_store_conforms() {
     http_flow(Arc::new(MemoryStore::new())).await;
 }
 
+// The constraint exists only inside the disposable test schema.
+async fn version_write_failure_is_nonfatal(store: Arc<PgStore>) {
+    let h = common::Harness::with(store.clone(), AuthPolicy::default());
+    h.invite("version@example.com").await;
+    let grant = h.email_login("version@example.com").await;
+    let id = grant["device"]["id"].as_str().unwrap().parse().unwrap();
+    sqlx::query(
+        "ALTER TABLE devices ADD CONSTRAINT reject_test_version CHECK (app_version <> '9.9.9')",
+    )
+    .execute(store.pool())
+    .await
+    .unwrap();
+    for ua in ["AgenTeam/1.2.3", "AgenTeam/9.9.9"] {
+        let request = axum::http::Request::get("/v1/me")
+            .header(
+                "authorization",
+                format!("Bearer {}", grant["access_token"].as_str().unwrap()),
+            )
+            .header("user-agent", ua)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(h.raw(request, common::IP).await.status, StatusCode::OK);
+        assert_eq!(
+            store
+                .get_device(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .app_version
+                .as_deref(),
+            Some("1.2.3")
+        );
+    }
+}
+
 #[tokio::test]
 async fn postgres_store_conforms() {
     let Ok(url) = std::env::var("HUB_TEST_DATABASE_URL") else {
@@ -853,7 +910,9 @@ async fn postgres_store_conforms() {
                 open_auth_teams_and_tombstones_conformance(store).await;
             } else {
                 // Second migrate is a no-op; HTTP flow on top of real SQL.
-                http_flow(Arc::new(store)).await;
+                let store = Arc::new(store);
+                http_flow(store.clone()).await;
+                version_write_failure_is_nonfatal(store).await;
             }
         }
     };

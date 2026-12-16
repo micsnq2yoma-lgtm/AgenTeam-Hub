@@ -990,6 +990,14 @@ impl AuthService {
     // --------------------------------------------------------------- session
 
     pub async fn refresh(&self, refresh_token: &str) -> Result<TokenPair, ApiError> {
+        self.refresh_with_version(refresh_token, None).await
+    }
+
+    pub(crate) async fn refresh_with_version(
+        &self,
+        refresh_token: &str,
+        version: Option<&str>,
+    ) -> Result<TokenPair, ApiError> {
         if !refresh_token.starts_with(REFRESH_TOKEN_PREFIX) || refresh_token.len() > 128 {
             return Err(ApiError::new(ErrorCode::InvalidToken));
         }
@@ -1002,6 +1010,9 @@ impl AuthService {
         {
             RotateOutcome::Rotated(s) => {
                 self.store.touch_device(s.device_id, now).await?;
+                if let Some(version) = version {
+                    self.observe_version(s.device_id, version, now).await;
+                }
                 Ok(pair)
             }
             RotateOutcome::Reused { device_id } => {
@@ -1013,6 +1024,14 @@ impl AuthService {
     }
 
     pub async fn authenticate(&self, access_token: &str) -> Result<AuthContext, ApiError> {
+        self.authenticate_with_version(access_token, None).await
+    }
+
+    pub(crate) async fn authenticate_with_version(
+        &self,
+        access_token: &str,
+        version: Option<&str>,
+    ) -> Result<AuthContext, ApiError> {
         let invalid = || ApiError::new(ErrorCode::InvalidToken);
         if !access_token.starts_with(ACCESS_TOKEN_PREFIX) || access_token.len() > 128 {
             return Err(invalid());
@@ -1041,11 +1060,27 @@ impl AuthService {
         if now - device.last_seen_at >= secs(self.policy.touch_interval_seconds) {
             self.store.touch_device(device.id, now).await?;
         }
+        // Reuse the auth read so normal traffic sends no additional SQL.
+        if let Some(version) = version.filter(|v| device.version_due(v, now)) {
+            self.observe_version(device.id, version, now).await;
+        }
         Ok(AuthContext {
             user_id: s.user_id,
             device_id: s.device_id,
             session_id: s.id,
         })
+    }
+
+    pub(crate) async fn observe_version(&self, id: Uuid, version: &str, now: DateTime<Utc>) {
+        // Keep pool contention or a blocked row from stalling authentication.
+        let write = self.store.record_device_version(id, version, now);
+        match tokio::time::timeout(std::time::Duration::from_millis(200), write).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(device_id = %id, error = %err, "device version update failed")
+            }
+            Err(_) => tracing::warn!(device_id = %id, "device version update timed out"),
+        }
     }
 
     pub async fn logout(&self, ctx: &AuthContext) -> Result<(), ApiError> {

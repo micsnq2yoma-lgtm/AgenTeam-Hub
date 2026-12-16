@@ -737,3 +737,119 @@ async fn concurrent_first_logins_create_one_account() {
         .count();
     assert_eq!(created, 1);
 }
+
+#[tokio::test]
+async fn device_version_tracks_authenticated_requests_and_refresh() {
+    let h = Harness::new();
+    h.invite(EMAIL).await;
+    let g = h.email_login(EMAIL).await;
+    let id = g["device"]["id"].as_str().unwrap().parse().unwrap();
+    let get = |ua: &str| {
+        h.raw(
+            Request::get("/v1/me")
+                .header(
+                    "authorization",
+                    format!("Bearer {}", g["access_token"].as_str().unwrap()),
+                )
+                .header("user-agent", ua)
+                .body(Body::empty())
+                .unwrap(),
+            IP,
+        )
+    };
+    assert!(h
+        .store
+        .get_device(id)
+        .await
+        .unwrap()
+        .unwrap()
+        .app_version
+        .is_none());
+    assert_eq!(
+        get("AgenTeam/0.8.19 (windows-x86_64)").await.status,
+        StatusCode::OK
+    );
+    let first = h.store.get_device(id).await.unwrap().unwrap();
+    assert_eq!(first.app_version.as_deref(), Some("0.8.19"));
+    assert!(first.app_version_updated_at.is_some());
+    h.advance(60);
+    for ua in ["AgenTeam/0.8.19", "Other/1", "AgenTeam/01.2.3"] {
+        assert_eq!(get(ua).await.status, StatusCode::OK);
+        let d = h.store.get_device(id).await.unwrap().unwrap();
+        assert_eq!(d.app_version, first.app_version);
+        assert_eq!(d.app_version_updated_at, first.app_version_updated_at);
+    }
+    assert_eq!(get("AgenTeam/0.8.20-rc.1").await.status, StatusCode::OK);
+    let changed = h.store.get_device(id).await.unwrap().unwrap();
+    assert_eq!(changed.app_version.as_deref(), Some("0.8.20-rc.1"));
+    assert!(changed.app_version_updated_at > first.app_version_updated_at);
+    h.advance(6 * 3600);
+    let r = h
+        .raw(
+            Request::post("/v1/auth/refresh")
+                .header("user-agent", "AgenTeam/0.8.20-rc.1")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"refresh_token":g["refresh_token"]}).to_string(),
+                ))
+                .unwrap(),
+            IP,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(
+        h.store
+            .get_device(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .app_version_updated_at
+            > changed.app_version_updated_at
+    );
+}
+
+async fn assert_login_version(h: &Harness, path: &str, payload: serde_json::Value) {
+    let request = Request::post(path)
+        .header("content-type", "application/json")
+        .header("user-agent", "AgenTeam/0.8.19 (windows-x86_64)")
+        .body(Body::from(payload.to_string()))
+        .unwrap();
+    let response = h.raw(request, IP).await;
+    assert_eq!(response.status, StatusCode::OK);
+    let id = response.body["device"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let saved = h.store.get_device(id).await.unwrap().unwrap();
+    assert_eq!(saved.app_version.as_deref(), Some("0.8.19"));
+    assert!(saved.app_version_updated_at.is_some());
+}
+
+#[tokio::test]
+async fn email_login_version_is_saved_before_first_bearer_request() {
+    let h = Harness::new();
+    h.invite(EMAIL).await;
+    h.email_send(EMAIL).await;
+    let code = h.mail.last_code(EMAIL).unwrap();
+    assert_login_version(
+        &h,
+        "/v1/auth/email/verify",
+        json!({"email":EMAIL,"code":code,"device":device("Laptop")}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn sms_login_version_is_saved_before_first_bearer_request() {
+    let h = Harness::new();
+    h.invite(PHONE).await;
+    h.sms_send(PHONE).await;
+    let code = h.sms.code_for(&Identifier::phone(PHONE).unwrap()).unwrap();
+    assert_login_version(
+        &h,
+        "/v1/auth/sms/verify",
+        json!({"phone":PHONE,"code":code,"device":device("Phone")}),
+    )
+    .await;
+}
