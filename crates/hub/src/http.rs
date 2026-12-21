@@ -84,6 +84,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/auth/refresh", post(refresh))
         .route("/v1/auth/logout", post(logout))
         .route("/v1/me", get(me).patch(update_profile).delete(delete_me))
+        .route("/v1/teams/{team_id}/icon", get(crate::icons::member))
         .route("/v1/me/llm-catalog", get(crate::llm::catalog))
         .route("/v1/me/delete-code", post(send_delete_code))
         .route("/v1/me/teams/{team_id}", delete(leave_team))

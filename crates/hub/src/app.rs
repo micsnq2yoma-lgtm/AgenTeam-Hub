@@ -75,6 +75,7 @@ pub fn pepper(cfg: &Config) -> anyhow::Result<Vec<u8>> {
 }
 
 pub struct Services {
+    pub pool: sqlx::PgPool,
     pub auth: Arc<AuthService>,
     pub speech: Option<Arc<crate::speech::owner::Owner>>,
     pub skills: Arc<SkillsService>,
@@ -148,6 +149,7 @@ pub async fn build_services(cfg: &Config) -> anyhow::Result<Services> {
         }
     };
     Ok(Services {
+        pool: pg.pool().clone(),
         llm,
         speech,
         auth: Arc::new(AuthService::new(

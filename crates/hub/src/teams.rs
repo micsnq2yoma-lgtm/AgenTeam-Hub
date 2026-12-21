@@ -96,6 +96,8 @@ impl From<&Team> for TeamRef {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TeamMembershipSummary {
+    #[serde(flatten, default)]
+    pub icon: crate::icons::Meta,
     pub id: Uuid,
     pub slug: String,
     pub name: String,

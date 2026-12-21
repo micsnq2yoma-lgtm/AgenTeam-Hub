@@ -403,6 +403,9 @@ async fn catalog_lists_configured_orgs_with_default_caps() {
     let models = org["models"].as_array().expect("models");
     assert_eq!(models.len(), 1);
     assert_eq!(models[0]["model_id"], DEEPSEEK_CHAT);
+    assert_eq!(org["icon_mode"], "none");
+    let me = ctx.h.get("/v1/me", &ctx.access).await;
+    assert_eq!(me.body["teams"][0]["icon_mode"], "none");
     assert_eq!(models[0]["protocol"], "anthropic");
     assert_eq!(models[0]["is_default"], true);
     let quota = &org["quota"];

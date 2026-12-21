@@ -240,6 +240,23 @@ const DEVICE_COLS: &str = "id, user_id, name, platform, client_id, device_pubkey
 
 #[async_trait]
 impl Store for PgStore {
+    async fn team_icon(
+        &self,
+        team: Uuid,
+        user: Uuid,
+    ) -> StoreResult<Option<(String, String, Vec<u8>)>> {
+        Ok(sqlx::query_as(
+            "SELECT a.sha256,a.content_type,a.bytes FROM team_icon_assets a
+ JOIN teams t ON t.id=a.team_id AND t.icon_sha256=a.sha256 AND t.archived_at IS NULL
+ JOIN team_memberships m ON m.team_id=t.id JOIN users u ON u.id=m.user_id
+ WHERE t.id=$1 AND u.id=$2 AND NOT m.gateway_disabled AND u.disabled_at IS NULL",
+        )
+        .bind(team)
+        .bind(user)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
     async fn add_invite_for_team(
         &self,
         id: &Identifier,
@@ -1467,6 +1484,7 @@ impl Store for PgStore {
 
         tx.commit().await?;
         Ok(JoinTeamOutcome::Joined(TeamMembershipSummary {
+            icon: Default::default(),
             id: team_id,
             slug,
             name,
@@ -1516,10 +1534,10 @@ impl Store for PgStore {
 
     async fn list_user_teams(&self, user_id: Uuid) -> StoreResult<Vec<TeamMembershipSummary>> {
         let rows = sqlx::query(
-            "SELECT t.id, t.slug, t.name, m.role, m.joined_at
+            "SELECT t.id, t.slug, t.name, m.role, m.joined_at,t.icon_mode,t.icon_preset,t.icon_sha256,t.icon_content_type
              FROM team_memberships m
              JOIN teams t ON t.id = m.team_id
-             WHERE m.user_id = $1 AND t.archived_at IS NULL
+             WHERE m.user_id = $1 AND NOT m.gateway_disabled AND t.archived_at IS NULL
              ORDER BY m.joined_at, t.slug",
         )
         .bind(user_id)
@@ -1529,6 +1547,7 @@ impl Store for PgStore {
             .map(|r| {
                 let role_str: String = r.try_get("role")?;
                 Ok(TeamMembershipSummary {
+                    icon: crate::icons::Meta::row(r)?,
                     id: r.try_get("id")?,
                     slug: r.try_get("slug")?,
                     name: r.try_get("name")?,
@@ -2791,7 +2810,7 @@ impl LlmStore for PgStore {
             "SELECT t.id AS team_id, t.slug, t.name, ms.joined_at
              FROM team_memberships ms
              JOIN teams t ON t.id = ms.team_id
-             WHERE ms.user_id = $1 AND t.slug = $2 AND t.archived_at IS NULL",
+             WHERE NOT ms.gateway_disabled AND ms.user_id = $1 AND t.slug = $2 AND t.archived_at IS NULL",
         )
         .bind(user_id)
         .bind(slug)
@@ -2800,6 +2819,7 @@ impl LlmStore for PgStore {
         row.as_ref()
             .map(|r| {
                 Ok(LlmOrgRef {
+                    icon: Default::default(),
                     team_id: r.try_get("team_id")?,
                     slug: r.try_get("slug")?,
                     name: r.try_get("name")?,
@@ -2810,9 +2830,9 @@ impl LlmStore for PgStore {
     }
 
     async fn llm_user_catalog(&self, user_id: Uuid) -> StoreResult<Vec<LlmOrgCatalog>> {
-        let sql = "SELECT t.slug,t.name,ms.joined_at,m.* FROM team_memberships ms
+        let sql = "SELECT t.slug,t.name,ms.joined_at,t.icon_mode,t.icon_preset,t.icon_sha256,t.icon_content_type,m.* FROM team_memberships ms
  JOIN teams t ON t.id=ms.team_id JOIN llm_effective m ON m.team_id=t.id
- WHERE ms.user_id=$1 AND t.archived_at IS NULL ORDER BY ms.joined_at,t.slug,m.sort_order,m.model_id";
+ WHERE NOT ms.gateway_disabled AND ms.user_id=$1 AND t.archived_at IS NULL ORDER BY ms.joined_at,t.slug,m.sort_order,m.model_id";
         let rows = sqlx::query(sql).bind(user_id).fetch_all(&self.pool).await?;
         let mut catalogs: Vec<LlmOrgCatalog> = Vec::new();
         for row in &rows {
@@ -2820,6 +2840,7 @@ impl LlmStore for PgStore {
             if catalogs.last().map(|c| c.org.team_id) != Some(team_id) {
                 catalogs.push(LlmOrgCatalog {
                     org: LlmOrgRef {
+                        icon: crate::icons::Meta::row(row)?,
                         team_id,
                         slug: row.try_get("slug")?,
                         name: row.try_get("name")?,
@@ -2897,58 +2918,7 @@ impl LlmStore for PgStore {
 
     async fn llm_record_usage(&self, record: &LlmUsageRecord) -> StoreResult<()> {
         let mut tx = self.pool.begin().await?;
-        if let Some(id) = record.intent_id {
-            super::gateway::settle(&mut tx, id, record).await?;
-        }
-        sqlx::query(
-            "INSERT INTO llm_usage_daily
-             (team_id, user_id, usage_day, model_id, request_count, input_tokens,
-              cache_read_tokens, cache_write_tokens, output_tokens, cost_micro_cny, updated_at)
-             VALUES ($1, $2, $3, $4, 1, $5, $6, $7, $8, $9, NOW())
-             ON CONFLICT (team_id, user_id, usage_day, model_id) DO UPDATE SET
-                 request_count = llm_usage_daily.request_count + 1,
-                 input_tokens = llm_usage_daily.input_tokens + EXCLUDED.input_tokens,
-                 cache_read_tokens = llm_usage_daily.cache_read_tokens + EXCLUDED.cache_read_tokens,
-                 cache_write_tokens = llm_usage_daily.cache_write_tokens + EXCLUDED.cache_write_tokens,
-                 output_tokens = llm_usage_daily.output_tokens + EXCLUDED.output_tokens,
-                 cost_micro_cny = llm_usage_daily.cost_micro_cny + EXCLUDED.cost_micro_cny,
-                 updated_at = NOW()",
-        )
-        .bind(record.team_id)
-        .bind(record.user_id)
-        .bind(record.usage_day)
-        .bind(&record.model_id)
-        .bind(record.totals.input_tokens)
-        .bind(record.totals.cache_read_tokens)
-        .bind(record.totals.cache_write_tokens)
-        .bind(record.totals.output_tokens)
-        .bind(record.totals.cost_micro_cny)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "INSERT INTO llm_usage_events
-             (id, team_id, user_id, device_id, model_id, settlement_kind, status_code,
-              input_tokens, cache_read_tokens, cache_write_tokens, output_tokens,
-              cost_micro_cny, latency_ms, stream, created_at,intent_id,usage_day,cost_original_micro,cost_currency,procurement_micro_cny)
-             SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,NOW(),$15,$16,i.cost_original_micro,i.currency,i.cost_cny_micro
- FROM (SELECT 1) x LEFT JOIN llm_intents i ON i.id=$15",
-        )
-        .bind(Uuid::new_v4())
-        .bind(record.team_id)
-        .bind(record.user_id)
-        .bind(record.device_id)
-        .bind(&record.model_id)
-        .bind(record.settlement.as_str())
-        .bind(record.status_code)
-        .bind(record.totals.input_tokens)
-        .bind(record.totals.cache_read_tokens)
-        .bind(record.totals.cache_write_tokens)
-        .bind(record.totals.output_tokens)
-        .bind(record.totals.cost_micro_cny)
-        .bind(record.latency_ms)
-        .bind(record.stream).bind(record.intent_id).bind(record.usage_day)
-        .execute(&mut *tx)
-        .await?;
+        record_in(&mut tx, record).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -4210,4 +4180,63 @@ impl DesktopUpdateStore for PgStore {
             release: Box::new(release),
         })
     }
+}
+
+pub(crate) async fn record_in(
+    tx: &mut sqlx::PgConnection,
+    record: &LlmUsageRecord,
+) -> StoreResult<()> {
+    if let Some(id) = record.intent_id {
+        super::gateway::settle(tx, id, record).await?;
+    }
+    sqlx::query(
+            "INSERT INTO llm_usage_daily
+             (team_id, user_id, usage_day, model_id, request_count, input_tokens,
+              cache_read_tokens, cache_write_tokens, output_tokens, cost_micro_cny, updated_at)
+             VALUES ($1, $2, $3, $4, 1, $5, $6, $7, $8, $9, NOW())
+             ON CONFLICT (team_id, user_id, usage_day, model_id) DO UPDATE SET
+                 request_count = llm_usage_daily.request_count + 1,
+                 input_tokens = llm_usage_daily.input_tokens + EXCLUDED.input_tokens,
+                 cache_read_tokens = llm_usage_daily.cache_read_tokens + EXCLUDED.cache_read_tokens,
+                 cache_write_tokens = llm_usage_daily.cache_write_tokens + EXCLUDED.cache_write_tokens,
+                 output_tokens = llm_usage_daily.output_tokens + EXCLUDED.output_tokens,
+                 cost_micro_cny = llm_usage_daily.cost_micro_cny + EXCLUDED.cost_micro_cny,
+                 updated_at = NOW()",
+        )
+        .bind(record.team_id)
+        .bind(record.user_id)
+        .bind(record.usage_day)
+        .bind(&record.model_id)
+        .bind(record.totals.input_tokens)
+        .bind(record.totals.cache_read_tokens)
+        .bind(record.totals.cache_write_tokens)
+        .bind(record.totals.output_tokens)
+        .bind(record.totals.cost_micro_cny)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+            "INSERT INTO llm_usage_events
+             (id, team_id, user_id, device_id, model_id, settlement_kind, status_code,
+              input_tokens, cache_read_tokens, cache_write_tokens, output_tokens,
+              cost_micro_cny, latency_ms, stream, created_at,intent_id,usage_day,cost_original_micro,cost_currency,procurement_micro_cny)
+             SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,NOW(),$15,$16,i.cost_original_micro,i.currency,i.cost_cny_micro
+ FROM (SELECT 1) x LEFT JOIN llm_intents i ON i.id=$15",
+        )
+        .bind(Uuid::new_v4())
+        .bind(record.team_id)
+        .bind(record.user_id)
+        .bind(record.device_id)
+        .bind(&record.model_id)
+        .bind(record.settlement.as_str())
+        .bind(record.status_code)
+        .bind(record.totals.input_tokens)
+        .bind(record.totals.cache_read_tokens)
+        .bind(record.totals.cache_write_tokens)
+        .bind(record.totals.output_tokens)
+        .bind(record.totals.cost_micro_cny)
+        .bind(record.latency_ms)
+        .bind(record.stream).bind(record.intent_id).bind(record.usage_day)
+        .execute(&mut *tx)
+        .await?;
+    Ok(())
 }

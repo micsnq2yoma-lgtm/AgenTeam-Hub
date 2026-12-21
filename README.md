@@ -202,3 +202,11 @@ crates/hub/migrations/  数据库迁移
 config/hub.example.toml 配置模板
 deploy/                 Caddyfile、备份脚本
 ```
+
+### 独立机构管理台（0015）
+
+默认关闭。设置独立的 32 字节随机 Base64 密钥 HUB_CONSOLE_KEY（轮换时保留 HUB_CONSOLE_KEY_PREV），不要复用 LLM 主密钥。通过受控终端临时注入 HUB_CONSOLE_PASSWORD（至少 16 字符，含字母、数字、标点）与 HUB_CONSOLE_TOTP（与验证器配对的随机 Base32 密钥，至少 160 位）。运行 `hub-admin console-create <username>` 仅可初始化首位总控。追加 `--team <uuid>` 创建单机构只读账号。创建后清除临时变量，禁止写入镜像或参数。停用账号将阻止现有 Cookie 使用。
+
+配置 HUB_CONSOLE_BIND 为内部地址（容器内 0.0.0.0:8081，仅 Caddy 可达，不映射宿主公网），单独 HTTPS 域名导入 deploy/Caddyfile 的 console_site，静态目录 console/ 只读挂载至 /srv/console。Linux 可设置 HUB_CONSOLE_ORIGIN 为该 HTTPS 源以启用 WebAuthn。首次使用口令和动态码登录，注册后可用通行密钥代替口令，仍须动态码。每个验证码仅一次，连续失败五次锁账号十分钟。会话 15 分钟。需保留可写临时空间用于低内存 XLSX 导出。
+
+成员停用仅限对应组织网关和图标，保留成员关系及账单。对账核销按预占时锁定的价本结算，释放仅适用于已确认未计费的请求。汇率按月初日期填写，写入后不可修改。SQLx 0.8.6 回滚必须保留相同校验和的 0015 迁移并构建兼容镜像，停用状态也必须保留在回滚代码中。

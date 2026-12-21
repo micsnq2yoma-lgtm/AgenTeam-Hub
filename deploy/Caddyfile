@@ -89,3 +89,32 @@
 	}
 	# No access log: it would record client IPs and paths for every request.
 }
+
+# Opt in on a separate HTTPS hostname. Mount console/ read-only at /srv/console.
+(console_site) {
+    header {
+        Content-Security-Policy "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'"
+        X-Content-Type-Options nosniff
+        Referrer-Policy no-referrer
+    }
+    handle /api/admin/icons/* {
+        request_body {
+            max_size 2097152
+        }
+        reverse_proxy hub:8081
+    }
+    handle /api/* {
+        request_body {
+            max_size 64KB
+        }
+        reverse_proxy hub:8081
+    }
+    handle {
+        root * /srv/console
+        try_files {path} /index.html
+        file_server
+    }
+}
+# console.example.org {
+#     import console_site
+# }

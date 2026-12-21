@@ -39,6 +39,7 @@ jobs:
       # rustup reads rust-toolchain.toml and installs the pinned toolchain.
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+      - run: node --check console/app.js
       - run: cargo fmt --check
       - run: rustfmt --edition 2021 --check crates/hub/src/speech/media/fake_child.rs
       - run: cargo clippy --locked --all-targets -- -D warnings

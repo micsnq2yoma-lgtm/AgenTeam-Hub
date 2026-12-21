@@ -58,6 +58,8 @@ pub struct CatalogResponse {
 
 #[derive(Debug, Serialize)]
 pub struct CatalogOrg {
+    #[serde(flatten)]
+    pub icon: crate::icons::Meta,
     pub team_id: Uuid,
     pub slug: String,
     pub name: String,
@@ -240,6 +242,7 @@ impl LlmGateway {
             .quota_state(org.org.team_id, user_id, day, &policy)
             .await?;
         Ok(CatalogOrg {
+            icon: org.org.icon,
             team_id: org.org.team_id,
             slug: org.org.slug,
             name: org.org.name,
