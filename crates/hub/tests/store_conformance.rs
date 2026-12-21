@@ -637,6 +637,14 @@ async fn llm_gateway_conformance(store: Arc<dyn Store>) {
         .await
         .unwrap()
         .expect("model stored");
+    let legacy = store
+        .llm_route(team.id, "deepseek-chat")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(legacy.upstream.id, upstream_id);
+    assert_eq!(legacy.target, "deepseek-chat");
+    assert_eq!(legacy.upstream.encrypted_api_key, ciphertext);
     assert_eq!(model.base_url, "https://api.deepseek.com/anthropic");
     assert_eq!(model.prices.output_per_1m_micro, 8_000_000);
     assert!(model.is_default);
@@ -727,6 +735,7 @@ async fn llm_gateway_conformance(store: Arc<dyn Store>) {
     for (output_tokens, cost) in [(7i64, 420i64), (3, 80)] {
         store
             .llm_record_usage(&LlmUsageRecord {
+                intent_id: None,
                 team_id: team.id,
                 user_id: user.id,
                 device_id: Uuid::new_v4(),

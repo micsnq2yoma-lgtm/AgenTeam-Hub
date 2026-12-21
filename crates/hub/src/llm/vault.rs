@@ -67,6 +67,16 @@ impl MasterKey {
         }
     }
 
+    pub fn seal_route(
+        &self,
+        id: Uuid,
+        endpoint: Uuid,
+        url: &str,
+        secret: &str,
+    ) -> anyhow::Result<SealedSecret> {
+        self.encrypt(id, &format!("route-v2:{endpoint}:{url}"), secret)
+    }
+
     pub fn encrypt(
         &self,
         team_id: Uuid,
@@ -180,6 +190,9 @@ fn parse_key(encoded: &str) -> anyhow::Result<[u8; KEY_BYTES]> {
 /// Masked, non-reversible hint for operators, e.g. `sk-...9f2a`.
 pub fn key_hint(secret: &str) -> String {
     let trimmed = secret.trim();
+    if trimmed.chars().count() <= 8 {
+        return "***".into();
+    }
     let suffix: String = trimmed
         .chars()
         .rev()
@@ -263,6 +276,6 @@ mod tests {
     #[test]
     fn hint_never_reveals_the_key() {
         assert_eq!(key_hint("sk-abcdef9f2a"), "sk-...9f2a");
-        assert_eq!(key_hint("ab"), "sk-...ab");
+        assert_eq!(key_hint("ab"), "***");
     }
 }

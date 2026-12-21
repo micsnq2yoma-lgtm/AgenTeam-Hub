@@ -47,7 +47,7 @@ Skills 中心（成员需登录；`/v1/admin/*` 需管理员角色；`/v1/publis
 | GET | `/v1/me/llm-catalog` | 当前用户所属、且已配置上游与模型的全部组织，含模型白名单与今日（UTC+8）个人 / 全科微元用量 |
 | POST | `/v1/orgs/{slug}/llm/anthropic/v1/messages` | Anthropic 协议零翻译直通；需 Hub 令牌 + 设备 Ed25519 PoP 签名头 |
 
-组织网关的错误体是 Anthropic 结构 `{"type":"error","error":{"type","code","message"}}`，`code` 取 `device_pop_invalid`、`forbidden`、`model_not_allowed`、`concurrency_limit_exceeded`、`rate_limit_exceeded`、`org_quota_exceeded`、`upstream_unavailable`。
+组织网关的错误体是 Anthropic 结构 `{"type":"error","error":{"type","code","message"}}`，`code` 取 `device_pop_invalid`、`forbidden`、`model_not_allowed`、`concurrency_limit_exceeded`、`rate_limit_exceeded`、`org_quota_exceeded`、`upstream_unavailable`、`upstream_auth_error`。上游 401/403 统一映射为 502 `upstream_auth_error`，不返回上游错误正文。
 
 ## 安全与防滥用要点
 
@@ -60,7 +60,7 @@ Skills 中心（成员需登录；`/v1/admin/*` 需管理员角色；`/v1/publis
 - **Token**：access 默认 60 分钟（HUB_ACCESS_TTL_SECONDS）、refresh 家族最长默认 30 天，均为 256 位随机串，库里只存 SHA-256；邮箱验证码存 `HMAC(pepper, salt‖email‖code)`，比较用常量时间。
 - **日志**：手机号 / 邮箱只以脱敏形式出现（`+86 138****5678`、`a***@example.com`），从不记录验证码、token、请求体或请求头；有测试守护。
 - **Skill 包签名**：AgenTeam-Skills 的 CI 用只存在于 CI 密钥里的 Ed25519 私钥签名每个包，Hub 在发布时按 `[skills] trusted_keys` 校验，客户端安装前再用内置公钥校验一次。Hub 不持有私钥、不需要 GitHub 凭据，被攻破也只能扣住或回退 Skill，无法伪造或篡改。同一版本号不能换内容；内容与当前版本相同的发布不产生新版本。
-- **组织模型网关零留存**：`/v1/orgs/*/llm/*` 只解析顶层 `model / max_tokens / stream`，其余字节原样转发；响应经 16 KiB 行缓冲旁路只取 `message_start` / `message_delta` 的 4 个整数字段，随即丢弃。全库无任何 Prompt / Response / 上游报错原文列，上游 4xx/5xx 只记录状态码。上游 Key 以 AES-256-GCM 封存并绑定 `AAD = agenteam-org-llm-v1:{team}:{vendor}`，明文只在单次转发期间存在于内存。
+- **组织模型网关零留存**：`/v1/orgs/*/llm/*` 验签后检查按量能力，仅在模型映射或限制输出时重写 JSON，不转发 anthropic-beta 或内部请求头；响应经 16 KiB 行缓冲旁路只取 `message_start` / `message_delta` 的 4 个整数字段，随即丢弃。全库无任何 Prompt / Response / 上游报错原文列，上游 4xx/5xx 只记录状态码。上游 Key 以 AES-256-GCM 封存并绑定 `AAD = agenteam-org-llm-v1:{team}:{vendor}`，明文只在单次转发期间存在于内存。
 - **防盗刷**：网关请求必须带 `X-Hub-Timestamp`（±60s）、`X-Hub-Nonce`（120s 内存去重）、`X-Hub-Body-Sha256` 与 OS 钥匙串中设备私钥的 `X-Hub-Device-Sig` 签名；另有单成员 3 路并发、20 RPM 与个人 / 全科日预算（默认 ¥50 / ¥200）熔断。成员被移出组织时，其进行中的流立即被取消。
 - **其他**：请求体上限 16 KiB（头像上传 256 KiB、CI 发布 16 MiB、组织网关 16 MiB，Skill 包本身最大 10 MiB）；不发送 CORS 头（客户端走 Rust reqwest，不是浏览器）；限流计数在进程内存中（单实例部署，重启会清零）。
 
@@ -145,6 +145,13 @@ docker compose exec hub hub-admin skill yank invoice-reimbursement 20261202-a1b2
 # 6. 每日备份（再把 backups/ 同步到 OSS 或任意 S3）
 crontab -e   # 17 3 * * * cd /opt/agenteam-hub && ./deploy/backup.sh >> backups/backup.log 2>&1
 ```
+
+### 多机构网关（0014）
+
+- 新路由只支持 Anthropic Messages。接入点填 HTTPS 根路径，例如 DeepSeek `/anthropic`、百炼 `/apps/anthropic`、火山方舟 `/api/compatible`、ZenMux `https://zenmux.ai/api/anthropic`，Hub 追加 `/v1/messages`。共享凭据用 `MasterKey::seal_route` 绑定凭据 ID、接入点 ID 和完整根路径。换址须重封。
+- 每个机构必须同时启用模型绑定和路由授权，含 overseas_premium。专属优先；绑定失效时拒绝请求。仅无新绑定时读取旧密文。旧管理命令仅操作旧表。
+- 限单实例。按组织串行准入，出站前持久化预占。预算规则 subject 为组织空串、成员 UUID、分组名或公开模型 ID，按上海准入日/月叠加。只配置固定价、输入含缓存不超过上下文、输出含思考不超过 max_tokens 的端点。输入预占取上下文窗口与「解压后请求字节数 + 模型别名增长字节数 + 1024 个封装余量」的较小值，按最贵输入或缓存单价计算。仅适用于满足这一字节分词上界的端点，不适用于按外部引用展开计费的输入。尾额下调由 x-hub-max-tokens-clamped 返回实际上限。
+- 结算价用人民币，采购按原币与月初锁定汇率记账，人民币汇率恒为 1。旧日表 cost_micro_cny 仍为客户账。启动时超过 15 分钟的未结意图进入 pending_reconcile，未对账前持续占用额度。SQLx 0.8.6 回滚需保留 0014 原校验和并构建兼容版本，禁止直接部署缺少迁移的旧镜像。
 
 ### 组织模型网关（DeepSeek）
 

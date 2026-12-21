@@ -151,6 +151,7 @@ struct Inner {
     llm_upstreams: Vec<LlmUpstreamRow>,
     llm_models: Vec<LlmModelRow>,
     llm_policies: HashMap<Uuid, LlmPolicy>,
+    holds: HashMap<Uuid, (Uuid, Uuid, NaiveDate, i64)>,
     llm_usage: HashMap<(Uuid, Uuid, NaiveDate, String), LlmUsageTotals>,
     llm_events: Vec<LlmUsageRecord>,
 }
@@ -209,6 +210,7 @@ impl Inner {
             llm_upstreams: Vec::new(),
             llm_models: Vec::new(),
             llm_policies: HashMap::new(),
+            holds: HashMap::new(),
             llm_usage: HashMap::new(),
             llm_events: Vec::new(),
         }
@@ -1923,6 +1925,65 @@ impl QuotaStore for MemoryStore {
 
 #[async_trait]
 impl LlmStore for MemoryStore {
+    async fn llm_route(&self, team: Uuid, id: &str) -> StoreResult<Option<super::gateway::Route>> {
+        let g = self.lock();
+        let Some(m) = g
+            .llm_models
+            .iter()
+            .find(|m| m.enabled && m.team_id == team && m.model_id == id)
+        else {
+            return Ok(None);
+        };
+        let Some(u) = g.llm_upstreams.iter().find(|u| {
+            u.enabled
+                && u.team_id == team
+                && u.id == m.upstream_id
+                && u.vendor == m.vendor
+                && u.vendor != "zenmux"
+        }) else {
+            return Ok(None);
+        };
+        Ok(Some(super::gateway::Route {
+            model: m.clone(),
+            upstream: u.clone(),
+            target: m.model_id.clone(),
+            group: "domestic_default".into(),
+            cost: m.prices,
+            currency: "CNY".into(),
+            cost_version: 0,
+            billing_version: 0,
+        }))
+    }
+    async fn llm_reserve(
+        &self,
+        r: &super::gateway::Admission<'_>,
+    ) -> StoreResult<Result<super::gateway::Hold, &'static str>> {
+        let mut g = self.lock();
+        let team = r.route.model.team_id;
+        let mut tight = (i64::MAX, "org");
+        for (s, from, cap) in r.limits() {
+            let mut left = cap;
+            for (t, u, d, a) in g
+                .llm_usage
+                .iter()
+                .map(|((t, u, d, _), v)| (*t, *u, *d, v.cost_micro_cny))
+                .chain(g.holds.values().copied())
+            {
+                if team == t && d >= from && d <= r.day && (s == "org" || u == r.user) {
+                    left = left.saturating_sub(a);
+                }
+            }
+            if left < tight.0 {
+                tight = (left, s);
+            }
+        }
+        let result = r.fit(tight.0, tight.1);
+        if let Ok(h) = &result {
+            g.holds.insert(h.id, (team, r.user, r.day, h.amount));
+        }
+        Ok(result)
+    }
+
     async fn llm_put_upstream(&self, upstream: &NewLlmUpstream<'_>) -> StoreResult<Uuid> {
         let mut g = self.lock();
         let id = g
@@ -2104,9 +2165,13 @@ impl LlmStore for MemoryStore {
                 .filter(|model| {
                     model.team_id == team.id
                         && model.enabled
-                        && g.llm_upstreams
-                            .iter()
-                            .any(|u| u.id == model.upstream_id && u.enabled)
+                        && g.llm_upstreams.iter().any(|u| {
+                            u.id == model.upstream_id
+                                && u.enabled
+                                && u.team_id == team.id
+                                && u.vendor == model.vendor
+                                && u.vendor != "zenmux"
+                        })
                 })
                 .cloned()
                 .collect();
@@ -2180,6 +2245,9 @@ impl LlmStore for MemoryStore {
 
     async fn llm_record_usage(&self, record: &LlmUsageRecord) -> StoreResult<()> {
         let mut g = self.lock();
+        if let Some(id) = record.intent_id {
+            g.holds.remove(&id);
+        }
         let entry = g
             .llm_usage
             .entry((

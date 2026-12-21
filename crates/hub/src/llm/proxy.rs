@@ -1,7 +1,7 @@
 //! The zero-retention streaming proxy for `POST /v1/orgs/{slug}/llm/anthropic/v1/messages`.
 //!
 //! Request body: hashed, shallowly inspected for `model`/`max_tokens`/`stream`
-//! and forwarded byte for byte. Response body: forwarded chunk for chunk, with a
+//! and rewritten only for a bound alias or an enforced output cap. Response body: forwarded chunk for chunk, with a
 //! side tap that keeps only four integers for billing.
 //!
 //! Every exit path settles the ledger once:
@@ -115,11 +115,12 @@ pub async fn forward(
     let Some(model_id) = probe.model.as_deref() else {
         return Err(LlmError::model_not_allowed());
     };
-    let model = store
-        .llm_get_model(org.team_id, model_id)
+    let route = store
+        .llm_route(org.team_id, model_id)
         .await
         .map_err(LlmError::internal)?
         .ok_or_else(LlmError::model_not_allowed)?;
+    let model = &route.model;
     if model.protocol != "anthropic" {
         return Err(LlmError::model_not_allowed());
     }
@@ -133,14 +134,6 @@ pub async fn forward(
     }
 
     let day = shanghai_day(now);
-    let quota = gateway
-        .quota_state(org.team_id, ctx.user_id, day, &policy)
-        .await
-        .map_err(LlmError::internal)?;
-    if let Some(scope) = quota.exhausted_scope {
-        return Err(LlmError::quota_exceeded(scope));
-    }
-
     let permit = gateway
         .runtime()
         .admit(
@@ -178,12 +171,7 @@ pub async fn forward(
     {
         return Err(LlmError::not_a_member());
     }
-    let upstream = store
-        .llm_get_upstream(org.team_id, &model.vendor, &model.protocol)
-        .await
-        .map_err(LlmError::internal)?
-        .filter(|u| u.enabled)
-        .ok_or_else(LlmError::upstream_unavailable)?;
+    let upstream = &route.upstream;
     let api_key = gateway
         .master()
         .decrypt(
@@ -194,13 +182,49 @@ pub async fn forward(
             &upstream.encrypted_api_key,
         )
         .map_err(|err| {
-            tracing::error!(team_id = %upstream.team_id, error = %err, "upstream key unavailable");
+            tracing::error!(team_id = %org.team_id, error = %err, "upstream key unavailable");
             LlmError::upstream_unavailable()
         })?;
 
+    let requested = probe
+        .max_tokens
+        .map_or(model.max_output_tokens, |v| v as i32);
+    let mut payload: serde_json::Value = serde_json::from_slice(&body)
+        .map_err(|_| LlmError::invalid_request("Invalid Messages payload"))?;
+    // No separately billed server tools or multi-sample generation on flat token cards.
+    if payload.get("n").is_some()
+        || payload.get("mcp_servers").is_some()
+        || payload["tools"].as_array().is_some_and(|tools| {
+            tools
+                .iter()
+                .any(|t| t["type"].as_str().is_some_and(|kind| kind != "custom"))
+        })
+    {
+        return Err(LlmError::invalid_request("Unsupported metered capability"));
+    }
+    let hold = store
+        .llm_reserve(&crate::store::gateway::Admission {
+            route: &route,
+            user: ctx.user_id,
+            day,
+            policy,
+            requested,
+            body_bytes: body.len(),
+        })
+        .await
+        .map_err(LlmError::internal)?
+        .map_err(LlmError::quota_exceeded)?;
+    let clamped = hold.tokens < requested;
+    let body = if clamped || route.target != model_id || probe.max_tokens.is_none() {
+        rewrite(&mut payload, &route.target, hold.tokens)?
+    } else {
+        body
+    };
+    drop(payload);
     let settlement = Settlement::new(
         store.clone(),
         SettleBase {
+            intent: hold.id,
             team_id: org.team_id,
             user_id: ctx.user_id,
             device_id: ctx.device_id,
@@ -213,7 +237,7 @@ pub async fn forward(
     );
 
     let url = format!("{}/v1/messages", upstream.base_url.trim_end_matches('/'));
-    let mut request = gateway
+    let request = gateway
         .client()
         .post(url)
         .header(header::CONTENT_TYPE, "application/json")
@@ -223,10 +247,6 @@ pub async fn forward(
         )
         .bearer_auth(api_key.as_str())
         .body(body);
-    if let Some(beta) = client_header(headers, "anthropic-beta") {
-        request = request.header("anthropic-beta", beta);
-    }
-
     let token = permit.token();
     let sent = tokio::select! {
         biased;
@@ -254,6 +274,12 @@ pub async fn forward(
         settlement.fail(status.as_u16());
         return Err(if status == StatusCode::TOO_MANY_REQUESTS {
             LlmError::upstream_rate_limited()
+        } else if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            LlmError::new(
+                StatusCode::BAD_GATEWAY,
+                "upstream_auth_error",
+                "Model provider authentication or authorization failed",
+            )
         } else if status.is_client_error() {
             LlmError::invalid_request("The model provider rejected the request")
         } else {
@@ -261,14 +287,8 @@ pub async fn forward(
         });
     }
 
-    if is_event_stream(&response) {
-        Ok(stream_response(
-            gateway,
-            response,
-            settlement,
-            permit,
-            status.as_u16(),
-        ))
+    let mut result = if is_event_stream(&response) {
+        stream_response(gateway, response, settlement, permit, status.as_u16())
     } else {
         let result = tokio::select! {
             biased;
@@ -298,8 +318,33 @@ pub async fn forward(
         out.headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         drop(permit);
-        Ok(out)
+        out
+    };
+    if clamped {
+        result
+            .headers_mut()
+            .insert("x-hub-max-tokens-clamped", HeaderValue::from(hold.tokens));
     }
+    Ok(result)
+}
+
+fn rewrite(json: &mut serde_json::Value, target: &str, tokens: i32) -> Result<Bytes, LlmError> {
+    json["model"] = target.into();
+    json["max_tokens"] = tokens.into();
+    Ok(Bytes::from(
+        serde_json::to_vec(json).map_err(LlmError::internal)?,
+    ))
+}
+
+#[test]
+fn rewrites_alias_and_cap_without_touching_nested_model() {
+    let mut json =
+        serde_json::json!({"model":"public","max_tokens":4096,"messages":[{"model":"nested"}]});
+    let bytes = rewrite(&mut json, "vendor/remote", 300).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+        serde_json::json!({"model":"vendor/remote","max_tokens":300,"messages":[{"model":"nested"}]})
+    );
 }
 
 fn is_event_stream(response: &reqwest::Response) -> bool {
@@ -417,6 +462,7 @@ async fn verify_pop(
 
 /// Immutable fields of the ledger row, filled before the upstream call.
 struct SettleBase {
+    intent: Uuid,
     team_id: Uuid,
     user_id: Uuid,
     device_id: Uuid,
@@ -536,6 +582,7 @@ impl Settlement {
             let latency_ms = self.started.elapsed().as_millis().min(i64::MAX as u128) as i64;
             let status = state.status;
             LlmUsageRecord {
+                intent_id: Some(self.base.intent),
                 team_id: self.base.team_id,
                 user_id: self.base.user_id,
                 device_id: self.base.device_id,
