@@ -131,6 +131,11 @@ pub async fn build_services(cfg: &Config) -> anyhow::Result<Services> {
                 cfg.llm.settings(),
             )
             .context("llm gateway")?;
+            gateway
+                .runtime()
+                .listen_revocations(&secret_from_env(&cfg.database.url_env)?)
+                .await
+                .context("LLM revocation listener")?;
             tracing::info!("organization LLM gateway enabled");
             Some(Arc::new(gateway))
         }

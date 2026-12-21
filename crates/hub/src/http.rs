@@ -549,13 +549,17 @@ async fn email_verify(
 async fn refresh(
     State(st): State<AppState>,
     headers: HeaderMap,
-    ApiJson(req): ApiJson<RefreshRequest>,
+    body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, ApiError> {
+    let body = body.map_err(|e| map_json_rejection(e.into()))?;
+    let Json(req) = Json::<RefreshRequest>::from_bytes(&body).map_err(map_json_rejection)?;
     Ok(Json(
         st.svc
             .refresh_with_version(
                 &req.refresh_token,
                 crate::device_version::from_headers(&headers),
+                &headers,
+                &body,
             )
             .await?,
     )
@@ -564,6 +568,9 @@ async fn refresh(
 
 async fn logout(State(st): State<AppState>, Authed(ctx): Authed) -> Result<StatusCode, ApiError> {
     st.svc.logout(&ctx).await?;
+    if let Some(g) = &st.llm {
+        g.runtime().cancel_device(ctx.device_id);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -592,6 +599,9 @@ async fn delete_me(
         .svc
         .delete_me(&ctx, &req.code, req.identity_kind(), ip)
         .await?;
+    if let Some(g) = &st.llm {
+        g.runtime().cancel_user(ctx.user_id);
+    }
     if let Some(owner) = &st.speech {
         owner.stop_user_jobs(ctx.user_id, &job_ids).await;
     }
@@ -662,6 +672,9 @@ async fn revoke_device(
 ) -> Result<StatusCode, ApiError> {
     let id = Uuid::parse_str(&id).map_err(|_| ApiError::new(ErrorCode::NotFound))?;
     st.svc.revoke_device(&ctx, id).await?;
+    if let Some(g) = &st.llm {
+        g.runtime().cancel_device(id);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -684,6 +697,9 @@ async fn leave_team(
 ) -> Result<StatusCode, ApiError> {
     let team_id = Uuid::parse_str(&team_id).map_err(|_| ApiError::new(ErrorCode::NotFound))?;
     st.teams.leave_team(&ctx, team_id).await?;
+    if let Some(g) = &st.llm {
+        g.runtime().cancel_member(team_id, ctx.user_id);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -775,6 +791,9 @@ async fn admin_remove_team_member(
     let team_id = Uuid::parse_str(&team_id).map_err(|_| ApiError::new(ErrorCode::NotFound))?;
     let user_id = Uuid::parse_str(&user_id).map_err(|_| ApiError::new(ErrorCode::NotFound))?;
     st.teams.remove_member(team_id, user_id).await?;
+    if let Some(g) = &st.llm {
+        g.runtime().cancel_member(team_id, user_id);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

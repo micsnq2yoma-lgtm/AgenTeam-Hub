@@ -56,6 +56,7 @@ pub struct AuthPolicy {
     pub registration_mode: RegistrationMode,
     pub legacy_unchallenged_send_policy: LegacyUnchallengedSendPolicy,
     pub access_ttl_seconds: i64,
+    pub refresh_grace_seconds: i64,
     pub refresh_ttl_seconds: i64,
     pub email_code_ttl_seconds: i64,
     pub email_code_max_attempts: i32,
@@ -127,7 +128,8 @@ impl Default for AuthPolicy {
         AuthPolicy {
             registration_mode: RegistrationMode::InviteOnly,
             legacy_unchallenged_send_policy: LegacyUnchallengedSendPolicy::ExistingOrInvited,
-            access_ttl_seconds: 15 * 60,
+            access_ttl_seconds: 3600,
+            refresh_grace_seconds: 600,
             refresh_ttl_seconds: 30 * 24 * 3600,
             email_code_ttl_seconds: 10 * 60,
             email_code_max_attempts: 5,
@@ -989,23 +991,28 @@ impl AuthService {
 
     // --------------------------------------------------------------- session
 
-    pub async fn refresh(&self, refresh_token: &str) -> Result<TokenPair, ApiError> {
-        self.refresh_with_version(refresh_token, None).await
-    }
-
     pub(crate) async fn refresh_with_version(
         &self,
         refresh_token: &str,
         version: Option<&str>,
+        headers: &axum::http::HeaderMap,
+        body: &[u8],
     ) -> Result<TokenPair, ApiError> {
         if !refresh_token.starts_with(REFRESH_TOKEN_PREFIX) || refresh_token.len() > 128 {
             return Err(ApiError::new(ErrorCode::InvalidToken));
         }
         let now = self.clock.now();
-        let (tokens, pair) = self.mint_tokens(now);
+        let proof = crate::store::RefreshProof::parse(
+            headers,
+            body,
+            now,
+            self.policy.refresh_grace_seconds,
+        )
+        .ok_or_else(|| ApiError::new(ErrorCode::InvalidToken))?;
+        let (tokens, mut pair) = self.mint_tokens(now);
         match self
             .store
-            .rotate_refresh(&crypto::token_digest(refresh_token), tokens, now)
+            .rotate_refresh(&crypto::token_digest(refresh_token), tokens, now, proof)
             .await?
         {
             RotateOutcome::Rotated(s) => {
@@ -1013,12 +1020,11 @@ impl AuthService {
                 if let Some(version) = version {
                     self.observe_version(s.device_id, version, now).await;
                 }
+                pair.refresh_expires_in = (s.refresh_expires_at - now).num_seconds().max(0) as u64;
+                pair.access_expires_in = (s.access_expires_at - now).num_seconds().max(0) as u64;
                 Ok(pair)
             }
-            RotateOutcome::Reused { device_id } => {
-                tracing::warn!(device_id = %device_id, "refresh token reuse detected; device sessions revoked");
-                Err(ApiError::new(ErrorCode::RefreshTokenReused))
-            }
+            RotateOutcome::Conflict => Err(ApiError::new(ErrorCode::RefreshVersionConflict)),
             RotateOutcome::Invalid => Err(ApiError::new(ErrorCode::InvalidToken)),
         }
     }

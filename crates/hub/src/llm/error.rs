@@ -21,6 +21,7 @@ pub struct LlmError {
     pub code: &'static str,
     message: Cow<'static, str>,
     retry_after: Option<u64>,
+    scope: Option<&'static str>,
 }
 
 impl LlmError {
@@ -34,6 +35,7 @@ impl LlmError {
             code,
             message: message.into(),
             retry_after: None,
+            scope: None,
         }
     }
 
@@ -105,7 +107,20 @@ impl LlmError {
             "team_daily" | "team_monthly" => "Organization quota exceeded",
             _ => "Your daily quota for this organization is exhausted",
         };
-        LlmError::new(StatusCode::TOO_MANY_REQUESTS, "org_quota_exceeded", message)
+        Self {
+            scope: Some(scope),
+            ..Self::new(StatusCode::TOO_MANY_REQUESTS, "org_quota_exceeded", message)
+        }
+    }
+    pub fn unavailable() -> Self {
+        Self {
+            retry_after: Some(2),
+            ..Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "gateway_unavailable",
+                "Gateway unavailable; try again later",
+            )
+        }
     }
 
     pub fn upstream_unavailable() -> Self {
@@ -153,6 +168,8 @@ struct ErrorInner<'a> {
     kind: &'static str,
     code: &'static str,
     message: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<&'static str>,
 }
 
 fn anthropic_type(status: StatusCode) -> &'static str {
@@ -175,9 +192,15 @@ impl IntoResponse for LlmError {
                 kind: anthropic_type(self.status),
                 code: self.code,
                 message: &self.message,
+                scope: self.scope,
             },
         };
         let mut response = (self.status, axum::Json(body)).into_response();
+        if self.scope.is_some() {
+            response
+                .headers_mut()
+                .insert("x-should-retry", HeaderValue::from_static("false"));
+        }
         if let Some(seconds) = self.retry_after {
             if let Ok(value) = HeaderValue::from_str(&seconds.to_string()) {
                 response.headers_mut().insert(header::RETRY_AFTER, value);

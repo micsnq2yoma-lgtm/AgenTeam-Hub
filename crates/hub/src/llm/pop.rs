@@ -79,7 +79,7 @@ pub fn check_envelope(
         .trim()
         .parse()
         .map_err(|_| PopError::TimestampOutOfWindow)?;
-    if (now_unix - timestamp).abs() > MAX_CLOCK_SKEW_SECONDS {
+    if now_unix.abs_diff(timestamp) > MAX_CLOCK_SKEW_SECONDS as u64 {
         return Err(PopError::TimestampOutOfWindow);
     }
     if !valid_nonce(headers.nonce) {

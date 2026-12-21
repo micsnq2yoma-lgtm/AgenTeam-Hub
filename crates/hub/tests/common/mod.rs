@@ -393,3 +393,64 @@ pub fn wrong_code(right: &str) -> String {
     let d = (right.as_bytes()[0] - b'0' + 1) % 10;
     format!("{d}{}", &right[1..])
 }
+
+impl Harness {
+    pub async fn bound_verify(&self, email: &str, code: &str) -> Value {
+        use base64::Engine as _;
+        let pk = ed25519_dalek::SigningKey::from_bytes(&[41; 32]).verifying_key();
+        let mut d = device("Bound");
+        d["device_pubkey"] = json!(base64::engine::general_purpose::STANDARD.encode(pk.as_bytes()));
+        let r = self
+            .post(
+                "/v1/auth/email/verify",
+                json!({"email":email,"code":code,"device":d}),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+        r.body
+    }
+    pub async fn bound_login(&self, email: &str) -> Value {
+        self.email_send(email).await;
+        let grant = self
+            .bound_verify(email, &self.mail.last_code(email).unwrap())
+            .await;
+        self.advance(61);
+        grant
+    }
+    pub async fn signed_refresh(&self, rt: &str, key: &str) -> Resp {
+        use hub::clock::Clock;
+        let (builder, body) = refresh_request(rt, key, self.clock.now());
+        self.raw(builder.body(Body::from(body)).unwrap(), IP).await
+    }
+}
+
+pub fn refresh_request(
+    rt: &str,
+    key: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> (axum::http::request::Builder, String) {
+    use base64::Engine as _;
+    use ed25519_dalek::Signer;
+
+    let ts = now.timestamp().to_string();
+    let nonce = uuid::Uuid::new_v4().to_string();
+    let body = json!({"refresh_token":rt}).to_string();
+    let hash = hub::llm::pop::body_sha256(body.as_bytes());
+    let canonical = hub::llm::pop::canonical_string("POST", "/v1/auth/refresh", &ts, &nonce, &hash);
+    let sig = ed25519_dalek::SigningKey::from_bytes(&[41; 32])
+        .sign(format!("{canonical}\n{key}").as_bytes());
+    (
+        Request::post("/v1/auth/refresh")
+            .header("content-type", "application/json")
+            .header("user-agent", "AgenTeam/0.8.20-rc.1")
+            .header("idempotency-key", key)
+            .header("x-hub-timestamp", ts)
+            .header("x-hub-nonce", nonce)
+            .header("x-hub-body-sha256", hash)
+            .header(
+                "x-hub-device-sig",
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sig.to_bytes()),
+            ),
+        body,
+    )
+}

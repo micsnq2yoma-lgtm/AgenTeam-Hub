@@ -27,7 +27,7 @@ async fn email_first_login_creates_account_only_from_invite() {
     assert_eq!(g["token_type"], "Bearer");
     assert!(g["access_token"].as_str().unwrap().starts_with("at_"));
     assert!(g["refresh_token"].as_str().unwrap().starts_with("rt_"));
-    assert_eq!(g["access_expires_in"], 900);
+    assert_eq!(g["access_expires_in"], 3600);
     assert_eq!(g["refresh_expires_in"], 2_592_000);
     assert_eq!(g["device"]["name"], "Laptop");
     assert_eq!(g["device"]["current"], true);
@@ -435,69 +435,97 @@ async fn per_ip_hourly_verify_cap() {
 // ---------------------------------------------------------------- sessions
 
 #[tokio::test]
-async fn refresh_rotates_and_reuse_revokes_the_device_family() {
+async fn refresh_requires_bound_proof_and_same_key_without_family_revocation() {
     let h = Harness::new();
     h.invite(EMAIL).await;
-    let g = h.email_login(EMAIL).await;
-    let (at1, rt1) = (
-        g["access_token"].as_str().unwrap(),
-        g["refresh_token"].as_str().unwrap(),
-    );
-
-    let r = h
-        .post("/v1/auth/refresh", json!({ "refresh_token": rt1 }))
-        .await;
-    assert_eq!(r.status, StatusCode::OK);
-    let at2 = r.body["access_token"].as_str().unwrap().to_string();
-    let rt2 = r.body["refresh_token"].as_str().unwrap().to_string();
-    assert_ne!(at1, at2);
-    assert_ne!(rt1, rt2);
-    // Old access token keeps working until it expires (in-flight requests).
-    assert_eq!(h.get("/v1/me", at1).await.status, StatusCode::OK);
-    assert_eq!(h.get("/v1/me", &at2).await.status, StatusCode::OK);
-
-    // Replaying the rotated refresh token = theft: whole device family revoked.
-    let r = h
-        .post("/v1/auth/refresh", json!({ "refresh_token": rt1 }))
-        .await;
+    let g = h.bound_login(EMAIL).await;
+    let rt = g["refresh_token"].as_str().unwrap();
+    let key = "logical-key-00000001";
     assert_eq!(
-        (r.status, r.code()),
-        (StatusCode::UNAUTHORIZED, "refresh_token_reused")
-    );
-    let r = h
-        .post("/v1/auth/refresh", json!({ "refresh_token": rt2 }))
-        .await;
-    assert_eq!(
-        (r.status, r.code()),
-        (StatusCode::UNAUTHORIZED, "invalid_token")
-    );
-    assert_eq!(h.get("/v1/me", &at2).await.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(h.get("/v1/me", at1).await.status, StatusCode::UNAUTHORIZED);
-}
-
-#[tokio::test]
-async fn reuse_only_revokes_the_affected_device() {
-    let h = Harness::new();
-    h.invite(EMAIL).await;
-    let a = h.email_login(EMAIL).await;
-    let b = h.email_login(EMAIL).await;
-    let rt = a["refresh_token"].as_str().unwrap();
-    h.post("/v1/auth/refresh", json!({ "refresh_token": rt }))
-        .await;
-    h.post("/v1/auth/refresh", json!({ "refresh_token": rt }))
-        .await;
-    assert_eq!(
-        h.get("/v1/me", a["access_token"].as_str().unwrap())
+        h.post("/v1/auth/refresh", json!({"refresh_token":rt}))
             .await
             .status,
         StatusCode::UNAUTHORIZED
     );
+    let a = h.signed_refresh(rt, key).await;
+    assert_eq!(a.status, StatusCode::OK);
+    assert_ne!(a.body["refresh_token"], g["refresh_token"]);
     assert_eq!(
-        h.get("/v1/me", b["access_token"].as_str().unwrap())
+        h.get("/v1/me", g["access_token"].as_str().unwrap())
             .await
             .status,
         StatusCode::OK
     );
+    assert_eq!(
+        h.signed_refresh(rt, "logical-key-00000002").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        h.post("/v1/auth/refresh", json!({"refresh_token":rt}))
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    h.advance(60);
+    let b = h.signed_refresh(rt, key).await;
+    assert_eq!(b.status, StatusCode::OK);
+    assert_ne!(a.body["refresh_token"], b.body["refresh_token"]);
+    assert_eq!(b.body["refresh_expires_in"], 30 * 86400 - 121);
+    assert_eq!(
+        h.get("/v1/me", a.body["access_token"].as_str().unwrap())
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    let c = h
+        .signed_refresh(
+            b.body["refresh_token"].as_str().unwrap(),
+            "logical-key-00000003",
+        )
+        .await;
+    assert_eq!(c.status, StatusCode::OK);
+    let stale = h.signed_refresh(rt, key).await;
+    assert_eq!(stale.status, StatusCode::CONFLICT);
+    assert_eq!(stale.code(), "refresh_version_conflict");
+    assert_eq!(
+        h.get("/v1/me", c.body["access_token"].as_str().unwrap())
+            .await
+            .status,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn refresh_window_does_not_slide_or_revoke_other_devices() {
+    let h = Harness::new();
+    h.invite(EMAIL).await;
+    let a = h.bound_login(EMAIL).await;
+    let b = h.email_login(EMAIL).await;
+    let rt = a["refresh_token"].as_str().unwrap();
+    let key = "logical-key-00000001";
+    assert_eq!(
+        h.signed_refresh(b["refresh_token"].as_str().unwrap(), key)
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(h.signed_refresh(rt, key).await.status, StatusCode::OK);
+    h.advance(600);
+    let recovered = h.signed_refresh(rt, key).await;
+    assert_eq!(recovered.status, StatusCode::OK);
+    h.advance(1);
+    assert_eq!(
+        h.signed_refresh(rt, key).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    for grant in [&b, &recovered.body] {
+        assert_eq!(
+            h.get("/v1/me", grant["access_token"].as_str().unwrap())
+                .await
+                .status,
+            StatusCode::OK
+        );
+    }
 }
 
 #[tokio::test]
@@ -507,7 +535,7 @@ async fn tokens_expire() {
     let g = h.email_login(EMAIL).await; // clock already +61 s
     let at = g["access_token"].as_str().unwrap();
     let rt = g["refresh_token"].as_str().unwrap();
-    h.advance(900 - 61 - 1);
+    h.advance(3600 - 61 - 1);
     assert_eq!(h.get("/v1/me", at).await.status, StatusCode::OK);
     h.advance(2);
     let r = h.get("/v1/me", at).await;
@@ -742,7 +770,7 @@ async fn concurrent_first_logins_create_one_account() {
 async fn device_version_tracks_authenticated_requests_and_refresh() {
     let h = Harness::new();
     h.invite(EMAIL).await;
-    let g = h.email_login(EMAIL).await;
+    let g = h.bound_login(EMAIL).await;
     let id = g["device"]["id"].as_str().unwrap().parse().unwrap();
     let get = |ua: &str| {
         h.raw(
@@ -785,16 +813,7 @@ async fn device_version_tracks_authenticated_requests_and_refresh() {
     assert!(changed.app_version_updated_at > first.app_version_updated_at);
     h.advance(6 * 3600);
     let r = h
-        .raw(
-            Request::post("/v1/auth/refresh")
-                .header("user-agent", "AgenTeam/0.8.20-rc.1")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({"refresh_token":g["refresh_token"]}).to_string(),
-                ))
-                .unwrap(),
-            IP,
-        )
+        .signed_refresh(g["refresh_token"].as_str().unwrap(), "logical-key-00000004")
         .await;
     assert_eq!(r.status, StatusCode::OK);
     assert!(
@@ -852,4 +871,29 @@ async fn sms_login_version_is_saved_before_first_bearer_request() {
         json!({"phone":PHONE,"code":code,"device":device("Phone")}),
     )
     .await;
+}
+
+#[tokio::test]
+async fn refresh_rejects_key_substitution_and_signed_replay() {
+    use hub::clock::Clock;
+    let h = Harness::new();
+    h.invite(EMAIL).await;
+    let g = h.bound_login(EMAIL).await;
+    let rt = g["refresh_token"].as_str().unwrap();
+    let (builder, body) = common::refresh_request(rt, "logical-key-00000001", h.clock.now());
+    let req = builder.body(Body::from(body.clone())).unwrap();
+    let copy = || {
+        let mut r = Request::post("/v1/auth/refresh")
+            .body(Body::from(body.clone()))
+            .unwrap();
+        *r.headers_mut() = req.headers().clone();
+        r
+    };
+    let mut tampered = copy();
+    tampered
+        .headers_mut()
+        .insert("idempotency-key", "logical-key-00000002".parse().unwrap());
+    assert_eq!(h.raw(tampered, IP).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(h.raw(copy(), IP).await.status, StatusCode::OK);
+    assert_eq!(h.raw(req, IP).await.status, StatusCode::UNAUTHORIZED);
 }

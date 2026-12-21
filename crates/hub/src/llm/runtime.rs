@@ -24,7 +24,7 @@ pub enum AdmissionError {
 
 struct StreamGroup {
     next_id: u64,
-    live: Vec<(u64, CancellationToken)>,
+    live: Vec<(u64, CancellationToken, Option<Uuid>)>,
 }
 
 #[derive(Default)]
@@ -85,7 +85,7 @@ impl LlmRuntime {
             }
             let id = group.next_id;
             group.next_id = id.wrapping_add(1);
-            group.live.push((id, token.clone()));
+            group.live.push((id, token.clone(), None));
             id
         };
         inner
@@ -126,10 +126,67 @@ impl LlmRuntime {
     pub fn cancel_member(&self, team_id: Uuid, user_id: Uuid) {
         let inner = self.inner.lock().expect("llm runtime lock");
         if let Some(group) = inner.streams.get(&(team_id, user_id)) {
-            for (_, token) in &group.live {
+            for (_, token, _) in &group.live {
                 token.cancel();
             }
         }
+    }
+
+    pub(crate) fn cancel_user(&self, user: Uuid) {
+        self.cancel_matching(|id, _| id == user);
+    }
+
+    pub(crate) fn cancel_device(&self, device: Uuid) {
+        self.cancel_matching(|_, bound| bound == Some(device));
+    }
+
+    fn cancel_matching(&self, matches: impl Fn(Uuid, Option<Uuid>) -> bool) {
+        let inner = self.inner.lock().expect("llm runtime lock");
+        for ((_, user), group) in &inner.streams {
+            for (_, token, device) in &group.live {
+                if matches(*user, *device) {
+                    token.cancel();
+                }
+            }
+        }
+    }
+
+    /// Receive committed account and team changes from other Hub/admin processes.
+    pub(crate) async fn listen_revocations(self: &Arc<Self>, url: &str) -> anyhow::Result<()> {
+        let mut listener = sqlx::postgres::PgListener::connect(url).await?;
+        listener.listen("hub_llm_revoke").await?;
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            loop {
+                match listener.try_recv().await {
+                    Ok(Some(event)) => {
+                        let Some((kind, id)) = event.payload().split_once(':') else {
+                            continue;
+                        };
+                        let Ok(id) = Uuid::parse_str(id) else {
+                            continue;
+                        };
+                        match kind {
+                            "user" => runtime.cancel_user(id),
+                            "device" => runtime.cancel_device(id),
+                            team => {
+                                if let Ok(team) = Uuid::parse_str(team) {
+                                    runtime.cancel_member(team, id);
+                                }
+                            }
+                        }
+                    }
+                    other => {
+                        // Notifications may have been lost during reconnect.
+                        runtime.cancel_matching(|_, _| true);
+                        if other.is_err() {
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                    }
+                }
+            }
+        });
+        Ok(())
     }
 
     /// Number of live streams, for tests and operator diagnostics.
@@ -153,6 +210,19 @@ pub struct StreamPermit {
 }
 
 impl StreamPermit {
+    pub(crate) fn bind_device(&self, device: Uuid) {
+        let mut inner = self.runtime.inner.lock().expect("llm runtime lock");
+        if let Some(group) = inner.streams.get_mut(&self.key) {
+            if let Some((_, _, bound)) = group
+                .live
+                .iter_mut()
+                .find(|(id, _, _)| *id == self.stream_id)
+            {
+                *bound = Some(device);
+            }
+        }
+    }
+
     pub fn token(&self) -> CancellationToken {
         self.token.clone()
     }
@@ -162,7 +232,7 @@ impl Drop for StreamPermit {
     fn drop(&mut self) {
         let mut inner = self.runtime.inner.lock().expect("llm runtime lock");
         if let Some(group) = inner.streams.get_mut(&self.key) {
-            group.live.retain(|(id, _)| *id != self.stream_id);
+            group.live.retain(|(id, _, _)| *id != self.stream_id);
             if group.live.is_empty() {
                 inner.streams.remove(&self.key);
             }
@@ -231,5 +301,65 @@ mod tests {
         assert!(!permit.token().is_cancelled());
         runtime.cancel_member(team, user);
         assert!(permit.token().is_cancelled());
+    }
+}
+
+#[cfg(test)]
+mod postgres_tests {
+    use super::*;
+    use crate::store::PgStore;
+
+    #[tokio::test]
+    async fn migration_preserves_usage_and_admin_disable_cancels_live_stream() -> anyhow::Result<()>
+    {
+        let Ok(url) = std::env::var("HUB_TEST_DATABASE_URL") else {
+            return Ok(());
+        };
+        let db = PgStore::connect(&url, 3).await?;
+        db.migrate().await?;
+        let pool = db.pool();
+        let team = Uuid::new_v4();
+        let user = Uuid::new_v4();
+        let runtime = Arc::new(LlmRuntime::new());
+        runtime.listen_revocations(&url).await?;
+        sqlx::query("INSERT INTO users(id,created_at) VALUES($1,now())")
+            .bind(user)
+            .execute(pool)
+            .await?;
+        sqlx::query("INSERT INTO teams(id,slug,name) VALUES($1,$2,'test')")
+            .bind(team)
+            .bind(format!("t{}", &team.simple().to_string()[..16]))
+            .execute(pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO llm_usage_daily(team_id,user_id,usage_day,model_id,cost_micro_cny)
+        VALUES($1,$2,CURRENT_DATE,'test',123)",
+        )
+        .bind(team)
+        .bind(user)
+        .execute(pool)
+        .await?;
+        let stream = runtime.admit(team, user, 2, 20, Instant::now()).unwrap();
+        sqlx::query("UPDATE users SET disabled_at=now() WHERE id=$1")
+            .bind(user)
+            .execute(pool)
+            .await?;
+        tokio::time::timeout(Duration::from_secs(5), stream.token().cancelled()).await?;
+        use crate::store::Store;
+        db.delete_account(user, &[], chrono::Utc::now()).await?;
+        assert!(db.get_user(user).await?.is_none());
+        let cost: i64 = sqlx::query_scalar(
+            "SELECT cost_micro_cny FROM llm_usage_daily WHERE team_id=$1 AND user_id=$2",
+        )
+        .bind(team)
+        .bind(user)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(cost, 123);
+        sqlx::query("DELETE FROM teams WHERE id=$1")
+            .bind(team)
+            .execute(pool)
+            .await?;
+        Ok(())
     }
 }

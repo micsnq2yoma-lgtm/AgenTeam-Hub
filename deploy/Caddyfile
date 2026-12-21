@@ -60,7 +60,8 @@
 			max_size 16MB
 		}
 		reverse_proxy hub:8080 {
-			flush_interval -1
+			# SSE is flushed automatically. A negative flush interval would keep
+            # upstream work alive after the desktop disconnects.
 			transport http {
 				dial_timeout 15s
 				write_timeout 180s
