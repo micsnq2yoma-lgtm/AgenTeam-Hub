@@ -188,6 +188,7 @@ pub struct NewLlmModel<'a> {
 /// Membership view used to authorize one request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LlmOrgRef {
+    pub icon: crate::icons::Meta,
     pub team_id: Uuid,
     pub slug: String,
     pub name: String,

@@ -110,6 +110,7 @@ async fn run_any(store: &MemoryStore, args: &[&str]) -> anyhow::Result<String> {
             )
             .await?
         }
+        Command::ConsoleCreate { .. } => unreachable!("console bootstrap uses database CLI"),
         Command::Migrate => {}
     }
     Ok(String::from_utf8(out)?)

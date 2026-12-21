@@ -20,6 +20,14 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let services = build_services(&cfg).await?;
+    let console = if let Ok(addr) = std::env::var("HUB_CONSOLE_BIND") {
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        let key = hub::console::auth_key()?;
+        let router = hub::console::router(services.pool.clone(), key, services.llm.clone())?;
+        Some((listener, router))
+    } else {
+        None
+    };
     let svc = services.auth;
 
     // Expiry is enforced on read as well as by this cleanup pass.
@@ -60,12 +68,20 @@ async fn main() -> anyhow::Result<()> {
         registration_mode = cfg.auth.registration_mode.as_str(),
         "hub listening"
     );
-    axum::serve(
+    let public = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
-    .await?;
+    .with_graceful_shutdown(shutdown_signal());
+    if let Some((listener, router)) = console {
+        tokio::try_join!(async { public.await }, async {
+            axum::serve(listener, router)
+                .with_graceful_shutdown(shutdown_signal())
+                .await
+        })?;
+    } else {
+        public.await?;
+    }
     Ok(())
 }
 

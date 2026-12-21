@@ -26,6 +26,12 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Bootstrap the first console admin, or provision a read-only account for one team.
+    ConsoleCreate {
+        username: String,
+        #[arg(long)]
+        team: Option<uuid::Uuid>,
+    },
     /// Manage the invite allowlist.
     Invite {
         #[command(subcommand)]

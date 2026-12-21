@@ -1287,6 +1287,7 @@ impl Store for MemoryStore {
         g.team_membership_grants
             .insert((team_id, user_id), Uuid::new_v4());
         Ok(JoinTeamOutcome::Joined(TeamMembershipSummary {
+            icon: Default::default(),
             id: team.id,
             slug: team.slug,
             name: team.name,
@@ -1331,6 +1332,7 @@ impl Store for MemoryStore {
                     return None;
                 }
                 Some(TeamMembershipSummary {
+                    icon: Default::default(),
                     id: team.id,
                     slug: team.slug.clone(),
                     name: team.name.clone(),
@@ -2139,6 +2141,7 @@ impl LlmStore for MemoryStore {
             return Ok(None);
         };
         Ok(Some(LlmOrgRef {
+            icon: Default::default(),
             team_id: team.id,
             slug: team.slug.clone(),
             name: team.name.clone(),
@@ -2180,6 +2183,7 @@ impl LlmStore for MemoryStore {
             }
             out.push(LlmOrgCatalog {
                 org: LlmOrgRef {
+                    icon: Default::default(),
                     team_id: team.id,
                     slug: team.slug.clone(),
                     name: team.name.clone(),

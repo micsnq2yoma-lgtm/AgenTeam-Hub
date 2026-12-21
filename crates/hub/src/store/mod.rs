@@ -358,6 +358,13 @@ pub trait Store:
     + Send
     + Sync
 {
+    async fn team_icon(
+        &self,
+        _team: Uuid,
+        _user: Uuid,
+    ) -> StoreResult<Option<(String, String, Vec<u8>)>> {
+        Ok(None)
+    }
     // --- invites (admin CLI) ---
     /// Insert, or re-activate a revoked invite bound to `team_id` (defaults to `founders`).
     async fn add_invite_for_team(

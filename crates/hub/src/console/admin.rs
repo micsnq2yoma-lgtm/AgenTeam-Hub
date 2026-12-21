@@ -1,0 +1,319 @@
+use super::*;
+use crate::store::llm::{LlmUsageRecord, LlmUsageTotals, SettlementKind};
+use sha2::{Digest, Sha256};
+
+// Only compile-time identifiers reach SQL. All values are bound JSON.
+fn resource(name: &str) -> Result<(&'static str, &'static str, &'static str)> {
+    Ok(match name{
+ "endpoints"=>("llm_endpoints","id","vendor,base_url,protocol,region,compliance,enabled"),
+ "routes"=>("llm_routes","id","endpoint_id,credential_id,group_key,enabled"),
+ "grants"=>("llm_team_route_grants","team_id,route_id","is_exclusive_override,enabled"),
+ "models"=>("llm_model_registry","id","public_model_id,upstream_model_id,display_name,supports_thinking,group_key,context_window,max_output_tokens,cost_version,billing_version,currency,cost_rates,billing_rates,enabled"),
+ "bindings"=>("llm_model_bindings","team_id,route_id,model","group_key,enabled"),
+ "budgets"=>("llm_budget_rules","team_id,scope,subject,period","cap_micro"),
+ "fx"=>("llm_pricing_fx","month_start,currency","cny_micro_per_unit"),
+ "credentials"=>("llm_credentials","id","endpoint_id,key_hint,enabled"),
+ _=>return Err(S::NOT_FOUND)
+ })
+}
+pub(super) async fn list(State(c): State<C>, Path(name): Path<String>) -> Result<Json<Vec<Value>>> {
+    let sql=match name.as_str(){
+ "teams"=>"SELECT id,name,slug,icon_mode,icon_preset FROM teams WHERE archived_at IS NULL".into(),
+ "members"=>"SELECT m.team_id,m.user_id,m.role,m.member_note,u.display_name,NOT m.gateway_disabled AS enabled FROM team_memberships m JOIN users u ON u.id=m.user_id".into(),
+ "pending"=>"SELECT id,team_id,user_id,usage_day,model_id,reserved_micro FROM llm_intents WHERE status='pending_reconcile'".into(),
+ _=>{let (table,pk,cols)=resource(&name)?;format!("SELECT {pk},{cols} FROM {table}")}
+ };
+    Ok(Json(
+        sqlx::query_scalar(&format!("SELECT to_jsonb(x) FROM ({sql}) x"))
+            .fetch_all(&c.pool)
+            .await
+            .map_err(db)?,
+    ))
+}
+fn uuid(v: &Value, k: &str) -> Result<Uuid> {
+    v[k].as_str().ok_or(S::BAD_REQUEST)?.parse().map_err(bad)
+}
+pub(super) async fn remove(
+    State(c): State<C>,
+    Extension(a): Extension<Actor>,
+    Path(name): Path<String>,
+    Json(v): Json<Value>,
+) -> Result<S> {
+    let mut tx = c.pool.begin().await.map_err(db)?;
+    let mut cancel = None;
+    if name == "members" {
+        let t = uuid(&v, "team_id")?;
+        let u = uuid(&v, "user_id")?;
+        let n = sqlx::query(
+            "UPDATE team_memberships SET gateway_disabled=true WHERE team_id=$1 AND user_id=$2",
+        )
+        .bind(t)
+        .bind(u)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        if n.rows_affected() != 1 {
+            return Err(S::CONFLICT);
+        }
+        cancel = Some((t, u));
+    } else {
+        if name == "fx" {
+            return Err(S::METHOD_NOT_ALLOWED);
+        }
+        let (table, pk, _) = resource(&name)?;
+        let keys = pk
+            .split(',')
+            .map(|s| format!("t.{s}=x.{s}"))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let n = sqlx::query(&format!(
+            "DELETE FROM {table} t USING jsonb_populate_record(NULL::{table},$1) x WHERE {keys}"
+        ))
+        .bind(&v)
+        .execute(&mut *tx)
+        .await
+        .map_err(bad)?;
+        if n.rows_affected() != 1 {
+            return Err(S::NOT_FOUND);
+        }
+    }
+    audit(&mut tx, a.id, &format!("remove.{name}"), target(&v))
+        .await
+        .map_err(db)?;
+    tx.commit().await.map_err(db)?;
+    if let (Some(g), Some((t, u))) = (&c.gateway, cancel) {
+        g.runtime().cancel_member(t, u);
+    }
+    Ok(S::NO_CONTENT)
+}
+fn target(v: &Value) -> Value {
+    let mut out = json!({});
+    for k in [
+        "id", "team_id", "route_id", "model", "user_id", "enabled", "release",
+    ] {
+        if let Ok(id) = uuid(v, k) {
+            out[k] = json!(id)
+        } else if let Some(b) = v[k].as_bool() {
+            out[k] = json!(b)
+        }
+    }
+    out
+}
+pub(super) async fn write(
+    State(c): State<C>,
+    Extension(a): Extension<Actor>,
+    Path(name): Path<String>,
+    Json(mut v): Json<Value>,
+) -> Result<Json<Value>> {
+    if !v.is_object() {
+        return Err(S::BAD_REQUEST);
+    }
+    let mut tx = c.pool.begin().await.map_err(db)?;
+    if name == "credentials" {
+        let endpoint = uuid(&v, "endpoint_id")?;
+        let enabled = v["enabled"].as_bool().ok_or(S::BAD_REQUEST)?;
+        if v["id"].is_null() {
+            v["id"] = json!(Uuid::new_v4())
+        }
+        let id = uuid(&v, "id")?;
+        if let Some(secret) = v["key"].as_str().filter(|s| !s.is_empty()) {
+            let url: String =
+                sqlx::query_scalar("SELECT base_url FROM llm_endpoints WHERE id=$1 FOR SHARE")
+                    .bind(endpoint)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(bad)?;
+            let sealed = c
+                .gateway
+                .as_ref()
+                .ok_or(S::SERVICE_UNAVAILABLE)?
+                .master()
+                .seal_route(id, endpoint, &url, secret)
+                .map_err(bad)?;
+            sqlx::query("INSERT INTO llm_credentials(id,endpoint_id,key_version,key_nonce,encrypted_api_key,key_hint,enabled) VALUES($1,$2,$3,$4,$5,$6,$7)
+ ON CONFLICT(id) DO UPDATE SET endpoint_id=$2,key_version=$3,key_nonce=$4,encrypted_api_key=$5,key_hint=$6,enabled=$7")
+ .bind(id).bind(endpoint).bind(sealed.key_version).bind(sealed.nonce.as_slice()).bind(sealed.ciphertext).bind(crate::llm::vault::key_hint(secret)).bind(enabled).execute(&mut *tx).await.map_err(bad)?;
+        } else if sqlx::query(
+            "UPDATE llm_credentials SET enabled=$3 WHERE id=$1 AND endpoint_id=$2",
+        )
+        .bind(id)
+        .bind(endpoint)
+        .bind(enabled)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?
+        .rows_affected()
+            != 1
+        {
+            return Err(S::BAD_REQUEST);
+        }
+    } else if name == "members" {
+        let note = v["member_note"].as_str();
+        if sqlx::query("UPDATE team_memberships SET member_note=COALESCE($3,member_note),gateway_disabled=CASE WHEN $4::boolean THEN false ELSE gateway_disabled END WHERE team_id=$1 AND user_id=$2")
+            .bind(uuid(&v, "team_id")?)
+            .bind(uuid(&v, "user_id")?)
+            .bind(note).bind(v["restore"]==true)
+            .execute(&mut *tx)
+            .await
+            .map_err(bad)?
+            .rows_affected()
+            != 1
+        {
+            return Err(S::NOT_FOUND);
+        }
+    } else if name == "pending" {
+        reconcile(&mut tx, &v).await?
+    } else {
+        let (table, pk, cols) = resource(&name)?;
+        if pk == "id" && v["id"].is_null() {
+            v["id"] = json!(Uuid::new_v4())
+        }
+        if name == "endpoints" {
+            let url =
+                url::Url::parse(v["base_url"].as_str().ok_or(S::BAD_REQUEST)?).map_err(bad)?;
+            if url.scheme() != "https"
+                || url.domain().is_none()
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+            {
+                return Err(S::BAD_REQUEST);
+            }
+        }
+        let updates = cols
+            .split(',')
+            .map(|col| format!("{col}=excluded.{col}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql=format!("INSERT INTO {table}({pk},{cols}) SELECT {pk},{cols} FROM jsonb_populate_record(NULL::{table},$1) ON CONFLICT({pk}) DO UPDATE SET {updates}");
+        sqlx::query(&sql)
+            .bind(&v)
+            .execute(&mut *tx)
+            .await
+            .map_err(bad)?;
+    }
+    let ids = target(&v);
+    audit(&mut tx, a.id, &format!("write.{name}"), ids.clone())
+        .await
+        .map_err(db)?;
+    tx.commit().await.map_err(db)?;
+    Ok(Json(ids))
+}
+async fn reconcile(tx: &mut sqlx::PgConnection, v: &Value) -> Result<()> {
+    let id = uuid(v, "id")?;
+    let r=sqlx::query("SELECT team_id,user_id,usage_day,model_id,billing_rates::bigint[] AS rates FROM llm_intents WHERE id=$1 AND status='pending_reconcile' FOR UPDATE").bind(id).fetch_optional(&mut *tx).await.map_err(db)?.ok_or(S::CONFLICT)?;
+    if v["release"] == true {
+        sqlx::query("UPDATE llm_intents SET status='settled',billing_micro=0,cost_original_micro=0,cost_cny_micro=0 WHERE id=$1").bind(id).execute(tx).await.map_err(db)?;
+        return Ok(());
+    }
+    let count = |k: &str| {
+        v[k].as_i64()
+            .filter(|x| (0..=i32::MAX as i64).contains(x))
+            .ok_or(S::BAD_REQUEST)
+    };
+    let tokens = crate::llm::usage::TokenUsage {
+        input_tokens: count("input")?,
+        output_tokens: count("output")?,
+        cache_read_tokens: count("read")?,
+        cache_write_tokens: count("write")?,
+    };
+    if tokens.is_empty() {
+        return Err(S::BAD_REQUEST);
+    }
+    let billed = crate::llm::usage::cost_micro(
+        &tokens,
+        &crate::store::gateway::prices(r.get("rates")).map_err(db)?,
+    );
+    crate::store::postgres::record_in(
+        tx,
+        &LlmUsageRecord {
+            intent_id: Some(id),
+            team_id: r.get("team_id"),
+            user_id: r.get("user_id"),
+            model_id: r.get("model_id"),
+            usage_day: r.get("usage_day"),
+            device_id: Uuid::nil(),
+            settlement: SettlementKind::Exact,
+            status_code: 200,
+            latency_ms: 0,
+            stream: false,
+            totals: LlmUsageTotals {
+                request_count: 1,
+                input_tokens: tokens.input_tokens,
+                output_tokens: tokens.output_tokens,
+                cache_read_tokens: tokens.cache_read_tokens,
+                cache_write_tokens: tokens.cache_write_tokens,
+                cost_micro_cny: billed,
+            },
+        },
+    )
+    .await
+    .map_err(db)
+}
+pub(super) async fn preview(
+    State(c): State<C>,
+    Path(team): Path<Uuid>,
+    h: HeaderMap,
+) -> Result<Response> {
+    let data =
+        sqlx::query_as("SELECT sha256,content_type,bytes FROM team_icon_assets WHERE team_id=$1")
+            .bind(team)
+            .fetch_optional(&c.pool)
+            .await
+            .map_err(db)?
+            .ok_or(S::NOT_FOUND)?;
+    Ok(crate::icons::response(data, &h))
+}
+pub(super) async fn icon(
+    State(c): State<C>,
+    Extension(a): Extension<Actor>,
+    Path(team): Path<Uuid>,
+    h: HeaderMap,
+    body: Bytes,
+) -> Result<S> {
+    let (mode, preset, asset) = if header(&h, "content-type")?.starts_with("application/json") {
+        let v: Value = serde_json::from_slice(&body).map_err(bad)?;
+        match v["icon_mode"].as_str() {
+            Some("none") => ("none", None, None),
+            Some("preset") => (
+                "preset",
+                Some(v["icon_preset"].as_str().ok_or(S::BAD_REQUEST)?.to_owned()),
+                None,
+            ),
+            _ => return Err(S::BAD_REQUEST),
+        }
+    } else {
+        static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        let permit = SLOT.try_acquire().map_err(|_| S::TOO_MANY_REQUESTS)?;
+        let bytes = tokio::task::spawn_blocking(move || {
+            let _slot = permit;
+            crate::icons::normalize(&body)
+        })
+        .await
+        .map_err(db)??;
+        ("uploaded", None, Some(bytes))
+    };
+    let mut tx = c.pool.begin().await.map_err(db)?;
+    let hash = asset.as_ref().map(|b| hex::encode(Sha256::digest(b)));
+    sqlx::query("UPDATE teams SET icon_mode=$2,icon_preset=$3,icon_sha256=$4,icon_content_type=$5 WHERE id=$1 RETURNING id").bind(team).bind(mode).bind(preset).bind(&hash).bind(hash.as_ref().map(|_|"image/png")).fetch_one(&mut *tx).await.map_err(bad)?;
+    sqlx::query("DELETE FROM team_icon_assets WHERE team_id=$1")
+        .bind(team)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+    if let Some(bytes) = asset {
+        sqlx::query("INSERT INTO team_icon_assets VALUES($1,$2,'image/png',$3)")
+            .bind(team)
+            .bind(hash)
+            .bind(bytes)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+    }
+    audit(&mut tx, a.id, "icon", json!({"team_id":team,"mode":mode}))
+        .await
+        .map_err(db)?;
+    tx.commit().await.map_err(db)?;
+    Ok(S::NO_CONTENT)
+}
