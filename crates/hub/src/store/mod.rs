@@ -205,8 +205,7 @@ impl Device {
     }
 }
 
-/// One access/refresh pair. All sessions of a device form its "family": reuse of a
-/// rotated refresh token revokes the whole family.
+/// One access/refresh pair. Rotation preserves the absolute family expiry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionRecord {
     pub id: Uuid,
@@ -254,14 +253,65 @@ pub enum LoginOutcome {
     Disabled,
 }
 
+pub struct RefreshProof {
+    signature: String,
+    canonical: String,
+    key_hash: Vec<u8>,
+    nonce_hash: Vec<u8>,
+    grace: i64,
+}
+impl RefreshProof {
+    pub fn parse(
+        headers: &axum::http::HeaderMap,
+        body: &[u8],
+        now: DateTime<Utc>,
+        grace: i64,
+    ) -> Option<Self> {
+        use crate::llm::pop;
+        let get = |name: &str| headers.get(name)?.to_str().ok();
+        let key = get("idempotency-key")?;
+        if !(16..=128).contains(&key.len())
+            || !key.bytes().all(|b| b.is_ascii_graphic())
+            || headers.get_all("idempotency-key").iter().count() != 1
+        {
+            return None;
+        }
+        let p = pop::PopHeaders {
+            timestamp: get("x-hub-timestamp")?,
+            nonce: get("x-hub-nonce")?,
+            body_sha256: get("x-hub-body-sha256")?,
+            signature: get("x-hub-device-sig")?,
+        };
+        pop::check_envelope(&p, body, now.timestamp()).ok()?;
+        let base = pop::canonical_string(
+            "POST",
+            "/v1/auth/refresh",
+            p.timestamp,
+            p.nonce,
+            p.body_sha256,
+        );
+        Some(Self {
+            signature: p.signature.into(),
+            canonical: format!("{base}\n{key}"),
+            key_hash: crate::crypto::token_digest(key),
+            nonce_hash: crate::crypto::token_digest(p.nonce),
+            grace,
+        })
+    }
+    fn verified(&self, pk: &[u8]) -> bool {
+        crate::llm::pop::verify_signature(pk, &self.canonical, &self.signature).is_ok()
+    }
+    fn recoverable(&self, start: DateTime<Utc>, now: DateTime<Utc>, key: &[u8]) -> bool {
+        now >= start
+            && (now - start).num_milliseconds() <= self.grace.saturating_mul(1000)
+            && crate::crypto::ct_eq(key, &self.key_hash)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RotateOutcome {
     Rotated(SessionRecord),
-    /// The refresh token had already been rotated; every session of the device was
-    /// revoked as part of this call.
-    Reused {
-        device_id: Uuid,
-    },
+    Conflict,
     /// Unknown, expired or revoked.
     Invalid,
 }
@@ -447,6 +497,7 @@ pub trait Store:
         refresh_hash: &[u8],
         tokens: NewTokens,
         now: DateTime<Utc>,
+        proof: crate::store::RefreshProof,
     ) -> StoreResult<RotateOutcome>;
 
     // --- email codes ---

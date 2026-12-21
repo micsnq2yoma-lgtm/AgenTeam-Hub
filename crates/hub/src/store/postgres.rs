@@ -866,10 +866,11 @@ impl Store for PgStore {
         refresh_hash: &[u8],
         t: NewTokens,
         now: DateTime<Utc>,
+        proof: crate::store::RefreshProof,
     ) -> StoreResult<RotateOutcome> {
         let mut tx = self.pool.begin().await?;
         let Some(row) = sqlx::query(&format!(
-            "SELECT {SESSION_COLS} FROM sessions WHERE refresh_hash = $1 FOR UPDATE"
+            "SELECT {SESSION_COLS}, refresh_key_hash, refresh_successor FROM sessions WHERE refresh_hash = $1 FOR UPDATE"
         ))
         .bind(refresh_hash)
         .fetch_optional(&mut *tx)
@@ -879,37 +880,83 @@ impl Store for PgStore {
             return Ok(RotateOutcome::Invalid);
         };
         let old = session_from(&row)?;
-        if old.rotated_at.is_some() {
-            sqlx::query(
-                "UPDATE sessions SET revoked_at = $2 WHERE device_id = $1 AND revoked_at IS NULL",
-            )
-            .bind(old.device_id)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
-            return Ok(RotateOutcome::Reused {
-                device_id: old.device_id,
-            });
-        }
         if old.revoked_at.is_some() || old.refresh_expires_at <= now {
-            tx.rollback().await?;
             return Ok(RotateOutcome::Invalid);
         }
-        let disabled: Option<Option<DateTime<Utc>>> =
-            sqlx::query_scalar("SELECT disabled_at FROM users WHERE id = $1")
-                .bind(old.user_id)
-                .fetch_optional(&mut *tx)
-                .await?;
-        if disabled.flatten().is_some() {
-            tx.rollback().await?;
+        let pk: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT d.device_pubkey FROM devices d JOIN users u ON u.id=d.user_id
+             WHERE d.id=$1 AND u.id=$2 AND u.disabled_at IS NULL
+               AND d.revoked_at IS NULL AND d.device_pubkey IS NOT NULL",
+        )
+        .bind(old.device_id)
+        .bind(old.user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if !pk.is_some_and(|key| proof.verified(&key)) {
             return Ok(RotateOutcome::Invalid);
         }
-        sqlx::query("UPDATE sessions SET rotated_at = $2 WHERE id = $1")
-            .bind(old.id)
+        sqlx::query("DELETE FROM refresh_proofs WHERE expires_at < $1")
             .bind(now)
             .execute(&mut *tx)
             .await?;
+        let inserted = sqlx::query(
+            "INSERT INTO refresh_proofs(device_id,nonce_hash,expires_at)
+             VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
+        )
+        .bind(old.device_id)
+        .bind(&proof.nonce_hash)
+        .bind(now + chrono::Duration::seconds(121))
+        .execute(&mut *tx)
+        .await?;
+        if inserted.rows_affected() == 0 {
+            return Ok(RotateOutcome::Invalid);
+        }
+        if let Some(start) = old.rotated_at {
+            let key: Option<Vec<u8>> = row.try_get("refresh_key_hash")?;
+            let child: Option<Uuid> = row.try_get("refresh_successor")?;
+            let (Some(key), Some(child)) = (key, child) else {
+                return Ok(RotateOutcome::Invalid);
+            };
+            if !proof.recoverable(start, now, &key) {
+                return Ok(RotateOutcome::Invalid);
+            }
+            let next = sqlx::query(
+                "SELECT rotated_at IS NOT NULL AS consumed, revoked_at IS NOT NULL AS revoked
+                 FROM sessions WHERE id=$1 AND device_id=$2 FOR UPDATE",
+            )
+            .bind(child)
+            .bind(old.device_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(next) = next else {
+                return Ok(RotateOutcome::Invalid);
+            };
+            if next.try_get::<bool, _>("consumed")? {
+                tx.commit().await?;
+                return Ok(RotateOutcome::Conflict);
+            }
+            if next.try_get::<bool, _>("revoked")? {
+                return Ok(RotateOutcome::Invalid);
+            }
+            sqlx::query("UPDATE sessions SET revoked_at=$2 WHERE id=$1")
+                .bind(child)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::query(
+            "UPDATE sessions SET rotated_at=COALESCE(rotated_at,$2),
+             refresh_key_hash=$3,refresh_successor=$4 WHERE id=$1",
+        )
+        .bind(old.id)
+        .bind(now)
+        .bind(&proof.key_hash)
+        .bind(t.session_id)
+        .execute(&mut *tx)
+        .await?;
+        let mut t = t;
+        t.refresh_expires_at = old.refresh_expires_at;
+        t.access_expires_at = t.access_expires_at.min(old.refresh_expires_at);
         let row = sqlx::query(&format!(
             "INSERT INTO sessions (id, user_id, device_id, access_hash, access_expires_at,
                                    refresh_hash, refresh_expires_at, created_at)

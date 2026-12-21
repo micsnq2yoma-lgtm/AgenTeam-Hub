@@ -561,7 +561,7 @@ async fn t06_team_code_isolation_skills_scoping_and_rotation() {
 
     // Set up admin (invited -> auto-joins founders team).
     h.invite("admin@example.com").await;
-    let admin_grant = h.email_login("admin@example.com").await;
+    let admin_grant = h.bound_login("admin@example.com").await;
     let mut admin_token = admin_grant["access_token"].as_str().unwrap().to_string();
     let admin_refresh = admin_grant["refresh_token"].as_str().unwrap().to_string();
     assert!(h
@@ -770,7 +770,7 @@ async fn t06_team_code_isolation_skills_scoping_and_rotation() {
         .await;
     assert_eq!(r.status, StatusCode::ACCEPTED);
     let code = h.mail.last_code(pub_email.value()).unwrap();
-    let pub_grant = h.email_verify("stranger@example.com", &code).await.body;
+    let pub_grant = h.bound_verify("stranger@example.com", &code).await;
     let mut pub_token = pub_grant["access_token"].as_str().unwrap().to_string();
     let pub_refresh = pub_grant["refresh_token"].as_str().unwrap().to_string();
 
@@ -832,17 +832,14 @@ async fn t06_team_code_isolation_skills_scoping_and_rotation() {
     // After 1 hour window expires, refresh access tokens (15m TTL) and join with valid code.
     h.advance(3601);
     pub_token = h
-        .post("/v1/auth/refresh", json!({ "refresh_token": pub_refresh }))
+        .signed_refresh(&pub_refresh, "logical-key-00000005")
         .await
         .body["access_token"]
         .as_str()
         .unwrap()
         .to_string();
     admin_token = h
-        .post(
-            "/v1/auth/refresh",
-            json!({ "refresh_token": admin_refresh }),
-        )
+        .signed_refresh(&admin_refresh, "logical-key-00000006")
         .await
         .body["access_token"]
         .as_str()

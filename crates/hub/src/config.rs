@@ -268,6 +268,12 @@ impl Config {
                 anyhow::anyhow!("HUB_REGISTRATION_MODE must be invite_only, email_only, or open")
             })?;
         }
+        if let Ok(v) = std::env::var("HUB_ACCESS_TTL_SECONDS") {
+            cfg.auth.access_ttl_seconds = v.parse().context("HUB_ACCESS_TTL_SECONDS")?;
+        }
+        if let Ok(v) = std::env::var("HUB_REFRESH_GRACE_SECONDS") {
+            cfg.auth.refresh_grace_seconds = v.parse().context("HUB_REFRESH_GRACE_SECONDS")?;
+        }
         cfg.validate()?;
         Ok(cfg)
     }
@@ -284,7 +290,8 @@ impl Config {
 
     pub fn validate(&self) -> anyhow::Result<()> {
         let a = &self.auth;
-        if a.access_ttl_seconds <= 0
+        if a.refresh_grace_seconds <= 0
+            || a.access_ttl_seconds <= 0
             || a.refresh_ttl_seconds <= a.access_ttl_seconds
             || a.email_code_ttl_seconds <= 0
             || a.email_code_max_attempts <= 0

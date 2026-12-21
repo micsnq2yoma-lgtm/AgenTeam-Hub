@@ -17,7 +17,6 @@ use hub::store::{
     EmailCode, HubStore, LoginOutcome, MemoryStore, NewTokens, PgStore, Platform, RotateOutcome,
     Store,
 };
-use serde_json::json;
 use uuid::Uuid;
 
 fn t0() -> DateTime<Utc> {
@@ -91,7 +90,18 @@ async fn conformance(store: Arc<dyn Store>) {
 
     // Devices and sessions.
     let d1 = store
-        .create_device(user.id, "Mac", Platform::Macos, None, now)
+        .create_device_with_pubkey(
+            user.id,
+            "Mac",
+            Platform::Macos,
+            None,
+            Some(
+                ed25519_dalek::SigningKey::from_bytes(&[41; 32])
+                    .verifying_key()
+                    .as_bytes(),
+            ),
+            now,
+        )
         .await
         .unwrap();
     let d2 = store
@@ -150,10 +160,20 @@ async fn conformance(store: Arc<dyn Store>) {
     let s1 = store.find_session_by_access(b"a-1").await.unwrap().unwrap();
     assert_eq!((s1.user_id, s1.device_id), (user.id, d1.id));
 
-    // Rotation, then reuse revokes the family.
+    // A signed same-key retry revokes only the unconsumed successor.
+    let proof = |tag: &str, at| {
+        let (request, body) = common::refresh_request(tag, "fixed-logical-key-001", at);
+        hub::store::RefreshProof::parse(
+            request.body(()).unwrap().headers(),
+            body.as_bytes(),
+            at,
+            600,
+        )
+        .unwrap()
+    };
     let later = now + Duration::minutes(5);
     let RotateOutcome::Rotated(s2) = store
-        .rotate_refresh(b"r-1", tokens("2", later), later)
+        .rotate_refresh(b"r-1", tokens("2", later), later, proof("r-1", later))
         .await
         .unwrap()
     else {
@@ -167,13 +187,14 @@ async fn conformance(store: Arc<dyn Store>) {
         .unwrap()
         .rotated_at
         .is_some());
-    assert_eq!(
-        store
-            .rotate_refresh(b"r-1", tokens("3", later), later)
-            .await
-            .unwrap(),
-        RotateOutcome::Reused { device_id: d1.id }
-    );
+    let RotateOutcome::Rotated(recovered) = store
+        .rotate_refresh(b"r-1", tokens("3", later), later, proof("r-1", later))
+        .await
+        .unwrap()
+    else {
+        panic!("expected recovery")
+    };
+    assert_eq!(recovered.refresh_expires_at, t1.refresh_expires_at);
     assert!(store
         .find_session_by_access(b"a-2")
         .await
@@ -183,14 +204,14 @@ async fn conformance(store: Arc<dyn Store>) {
         .is_some());
     assert_eq!(
         store
-            .rotate_refresh(b"r-2", tokens("4", later), later)
+            .rotate_refresh(b"r-2", tokens("4", later), later, proof("r-2", later))
             .await
             .unwrap(),
         RotateOutcome::Invalid
     );
     assert_eq!(
         store
-            .rotate_refresh(b"nope", tokens("5", later), later)
+            .rotate_refresh(b"nope", tokens("5", later), later, proof("nope", later))
             .await
             .unwrap(),
         RotateOutcome::Invalid
@@ -203,7 +224,12 @@ async fn conformance(store: Arc<dyn Store>) {
     let way_later = now + Duration::days(31);
     assert_eq!(
         store
-            .rotate_refresh(b"r-6", tokens("7", way_later), way_later)
+            .rotate_refresh(
+                b"r-6",
+                tokens("7", way_later),
+                way_later,
+                proof("r-6", way_later)
+            )
             .await
             .unwrap(),
         RotateOutcome::Invalid
@@ -762,12 +788,9 @@ async fn llm_gateway_conformance(store: Arc<dyn Store>) {
 async fn http_flow(store: Arc<dyn HubStore>) {
     let h = common::Harness::with(store, AuthPolicy::default());
     h.invite("flow@example.com").await;
-    let g = h.email_login("flow@example.com").await;
+    let g = h.bound_login("flow@example.com").await;
     let r = h
-        .post(
-            "/v1/auth/refresh",
-            json!({ "refresh_token": g["refresh_token"] }),
-        )
+        .signed_refresh(g["refresh_token"].as_str().unwrap(), "logical-key-00000007")
         .await;
     assert_eq!(r.status, StatusCode::OK);
     let me = h

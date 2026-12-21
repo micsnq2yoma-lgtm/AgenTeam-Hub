@@ -35,6 +35,31 @@ use super::runtime::{AdmissionError, StreamPermit};
 use super::service::{shanghai_day, LlmGateway};
 use super::usage::{cost_micro, estimate_aborted, usage_from_body, SseUsageTap, TokenUsage};
 
+// Reserve both wire and decoded ceilings before reading an untrusted body.
+const BODY_BUDGET: usize = 256 * 1024 * 1024;
+static BODY_BYTES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(BODY_BUDGET);
+pub(super) fn reserve_body(
+    limit: usize,
+) -> Result<tokio::sync::SemaphorePermit<'static>, LlmError> {
+    let bytes = u32::try_from(limit).map_err(|_| LlmError::unavailable())?;
+    BODY_BYTES
+        .try_acquire_many(bytes)
+        .map_err(|_| LlmError::unavailable())
+}
+
+#[test]
+fn concurrent_requests_cannot_exceed_body_budget() {
+    let permits: Vec<_> = (0..16)
+        .map(|_| reserve_body(16 * 1024 * 1024).unwrap())
+        .collect();
+    assert_eq!(
+        reserve_body(1).unwrap_err().status,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    drop(permits);
+    assert_eq!(BODY_BYTES.available_permits(), BODY_BUDGET);
+}
+
 const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
 /// Status recorded when the client closed the connection mid-stream.
 const STATUS_CLIENT_CLOSED: u16 = 499;
@@ -132,6 +157,27 @@ pub async fn forward(
             } => LlmError::rate_limited(retry_after_seconds),
         })?;
 
+    // Register before rechecking so a revocation cannot slip between the
+    // membership lookup and registration of the cancellation token.
+    permit.bind_device(ctx.device_id);
+    if store
+        .llm_member_org(ctx.user_id, slug)
+        .await
+        .map_err(LlmError::internal)?
+        .is_none_or(|m| m.team_id != org.team_id)
+        || store
+            .get_user(ctx.user_id)
+            .await
+            .map_err(LlmError::internal)?
+            .is_none_or(|u| u.disabled_at.is_some())
+        || !store
+            .get_device(ctx.device_id)
+            .await
+            .map_err(LlmError::internal)?
+            .is_some_and(|d| d.revoked_at.is_none() && d.user_id == ctx.user_id)
+    {
+        return Err(LlmError::not_a_member());
+    }
     let upstream = store
         .llm_get_upstream(org.team_id, &model.vendor, &model.protocol)
         .await
@@ -181,7 +227,16 @@ pub async fn forward(
         request = request.header("anthropic-beta", beta);
     }
 
-    let response = match request.send().await {
+    let token = permit.token();
+    let sent = tokio::select! {
+        biased;
+        _ = token.cancelled() => {
+            settlement.interrupt(STATUS_CLIENT_CLOSED);
+            return Err(LlmError::not_a_member());
+        }
+        result = request.send() => result,
+    };
+    let response = match sent {
         Ok(response) => response,
         Err(err) => {
             tracing::warn!(error = %err, "llm upstream request failed");
@@ -215,15 +270,25 @@ pub async fn forward(
             status.as_u16(),
         ))
     } else {
-        let bytes = match response.bytes().await {
+        let result = tokio::select! {
+            biased;
+            _ = token.cancelled() => {
+                settlement.interrupt(STATUS_CLIENT_CLOSED);
+                return Err(LlmError::not_a_member());
+            }
+            result = response.bytes() => result,
+        };
+        let bytes = match result {
             Ok(bytes) => bytes,
             Err(err) => {
                 tracing::warn!(error = %err, "llm upstream body read failed");
-                settlement.fail(StatusCode::BAD_GATEWAY.as_u16());
+                settlement.interrupt(StatusCode::BAD_GATEWAY.as_u16());
                 return Err(LlmError::upstream_unavailable());
             }
         };
-        settlement.set_usage(usage_from_body(&bytes).unwrap_or_default(), true);
+        if let Some(usage) = usage_from_body(&bytes).filter(|u| !u.is_empty()) {
+            settlement.set_usage(usage, true);
+        }
         settlement.complete(status.as_u16());
         let mut out = Response::new(Body::from(bytes));
         out.headers_mut().insert(
@@ -394,7 +459,7 @@ impl Settlement {
                 usage: TokenUsage::default(),
                 exact: false,
                 failed: false,
-                status: StatusCode::OK.as_u16(),
+                status: STATUS_CLIENT_CLOSED,
                 tap: SseUsageTap::new(),
                 settled: false,
             })),
@@ -425,9 +490,17 @@ impl Settlement {
         let mut state = self.lock();
         if !state.exact {
             state.usage = state.tap.usage();
-            state.exact = state.tap.saw_usage();
+            state.exact = state.tap.saw_usage()
+                && !state.usage.is_empty()
+                && (state.usage.output_tokens > 0 || state.tap.emitted_delta_bytes() == 0);
         }
         state.status = status;
+    }
+
+    // Once the upstream accepted the request, preserve observed usage even
+    // on cancellation, timeout or a broken response.
+    fn interrupt(&self, status: u16) {
+        self.lock().status = status;
     }
 
     fn fail(&self, status: u16) {
@@ -456,18 +529,12 @@ impl Settlement {
                 SettlementKind::AbortedEstimated => estimate_aborted(
                     self.request_body_bytes,
                     state.tap.emitted_delta_bytes(),
-                    state.usage,
+                    state.tap.usage(),
                 ),
             };
             let cost = cost_micro(&tokens, &self.prices);
             let latency_ms = self.started.elapsed().as_millis().min(i64::MAX as u128) as i64;
-            // A body dropped without reaching `complete`/`fail` means the client
-            // went away mid-stream; record that rather than a misleading 200.
-            let status = if state.failed || state.exact {
-                state.status
-            } else {
-                STATUS_CLIENT_CLOSED
-            };
+            let status = state.status;
             LlmUsageRecord {
                 team_id: self.base.team_id,
                 user_id: self.base.user_id,
@@ -562,7 +629,7 @@ fn chunk_stream(state: SseStreamState) -> impl Stream<Item = Result<Bytes, io::E
             permit,
             status,
         } = state;
-        let step = tokio::select! {
+        let step = tokio::select! {biased;
             _ = token.cancelled() => Step::Cancelled,
             result = tokio::time::timeout(idle, inner.next()) => match result {
                 Err(_) => Step::Idle,
@@ -591,15 +658,15 @@ fn chunk_stream(state: SseStreamState) -> impl Stream<Item = Result<Bytes, io::E
                 None
             }
             Step::Idle => {
-                settlement.fail(StatusCode::GATEWAY_TIMEOUT.as_u16());
+                settlement.interrupt(StatusCode::GATEWAY_TIMEOUT.as_u16());
                 None
             }
             Step::Cancelled => {
-                settlement.fail(STATUS_CLIENT_CLOSED);
+                settlement.interrupt(STATUS_CLIENT_CLOSED);
                 None
             }
             Step::Broken => {
-                settlement.fail(StatusCode::BAD_GATEWAY.as_u16());
+                settlement.interrupt(StatusCode::BAD_GATEWAY.as_u16());
                 None
             }
         }

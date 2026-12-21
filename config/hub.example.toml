@@ -20,7 +20,8 @@ registration_mode = "invite_only"
 # How /v1/auth/{sms,email}/send handles requests without PoW+PoP challenge:
 # "existing_or_invited" (default transition) | "deny" (strict).
 legacy_unchallenged_send_policy = "existing_or_invited"
-access_ttl_seconds = 900            # 15 min
+access_ttl_seconds = 3600           # 60 min
+refresh_grace_seconds = 600         # fixed from first rotation
 refresh_ttl_seconds = 2592000       # 30 days
 email_code_ttl_seconds = 600        # 10 min
 email_code_max_attempts = 5

@@ -67,6 +67,7 @@ fn prices() -> LlmPrices {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
+    MissingUsage,
     Sse,
     Json,
     Stall,
@@ -159,6 +160,7 @@ async fn handle(State(state): State<UpstreamState>, headers: HeaderMap, body: By
     });
     let mode = *state.mode.lock().expect("mode lock");
     match mode {
+        Mode::MissingUsage => axum::Json(serde_json::json!({"content":"hello"})).into_response(),
         Mode::Json => (
             StatusCode::OK,
             [("content-type", "application/json")],
@@ -604,6 +606,8 @@ async fn exhausted_member_quota_blocks_the_upstream() {
         .await;
     assert_eq!(resp.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(resp.code(), "org_quota_exceeded");
+    assert_eq!(resp.body["error"]["scope"], "member_daily");
+    assert_eq!(resp.headers["x-should-retry"], "false");
     assert!(ctx.upstream.last_request().is_none(), "upstream not called");
 
     let catalog = ctx.h.get("/v1/me/llm-catalog", &ctx.access).await;
@@ -819,7 +823,80 @@ fn caddyfile_hardens_llm_proxy_timeouts_and_keeps_default_64kb_limit() {
     assert!(caddyfile.contains("write_timeout 180s"));
     assert!(caddyfile.contains("response_header_timeout 180s"));
     assert!(caddyfile.contains("read_timeout 600s"));
-    assert!(caddyfile.contains("flush_interval -1"));
+    assert!(!caddyfile.contains("flush_interval -1"));
     assert!(caddyfile.contains("max_size 16MB"));
     assert!(caddyfile.contains("max_size 64KB"));
+}
+
+#[tokio::test]
+async fn disabled_catalog_is_unavailable() {
+    let h = common::Harness::new();
+    h.invite("doc@example.com").await;
+    let g = h.email_login("doc@example.com").await;
+    assert_eq!(
+        h.get("/v1/me/llm-catalog", g["access_token"].as_str().unwrap())
+            .await
+            .status,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}
+
+#[tokio::test]
+async fn missing_usage_is_estimated() {
+    let ctx = setup(None).await;
+    ctx.upstream.set_mode(Mode::MissingUsage);
+    let resp = ctx
+        .h
+        .raw(
+            signed_request(&ctx, &stream_body(false), "nonce-no-usage-0000001"),
+            IP,
+        )
+        .await;
+    assert_eq!(resp.status, StatusCode::OK);
+    settle_wait().await;
+    let events = ctx.memory.llm_usage_events_snapshot();
+    let e = events.last().unwrap();
+    assert_eq!(e.settlement, SettlementKind::AbortedEstimated);
+    assert_eq!(e.status_code, 200);
+    assert!(e.totals.input_tokens > 0);
+}
+
+#[tokio::test]
+async fn leaving_team_cancels_stalled_response_and_preserves_usage() {
+    let ctx = setup(None).await;
+    ctx.upstream.set_mode(Mode::Stall);
+    let request = signed_request(&ctx, &stream_body(true), "nonce-leave-0000000001");
+    let mut body = ctx
+        .h
+        .app
+        .clone()
+        .oneshot(request)
+        .await
+        .unwrap()
+        .into_body();
+    body.frame().await.unwrap().unwrap();
+    let resp = ctx
+        .h
+        .call(
+            Method::DELETE,
+            &format!("/v1/me/teams/{}", ctx.team_id),
+            None,
+            Some(&ctx.access),
+            IP,
+        )
+        .await;
+    assert_eq!(resp.status, StatusCode::NO_CONTENT);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), body.frame())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    drop(body);
+    settle_wait().await;
+    let events = ctx.memory.llm_usage_events_snapshot();
+    let e = events.last().unwrap();
+    assert_eq!(e.settlement, SettlementKind::AbortedEstimated);
+    assert_eq!(e.totals.input_tokens, 1);
+    assert!(e.totals.output_tokens > 0);
 }

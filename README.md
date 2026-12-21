@@ -17,7 +17,7 @@
 | POST | `/v1/auth/sms/verify` | `{phone, code, device}` → 登录，返回 token 与新设备。`device.client_id`（可选）为客户端安装 id：同一 id 再次登录会先吊销该用户带同一 id 的旧设备 |
 | POST | `/v1/auth/email/send` | `{email}`，Hub 生成 6 位码，只存加盐哈希，10 分钟，最多 5 次尝试 |
 | POST | `/v1/auth/email/verify` | `{email, code, device}` → 登录 |
-| POST | `/v1/auth/refresh` | 轮换 refresh token；重复使用旧 token 会吊销该设备所有会话 |
+| POST | `/v1/auth/refresh` | 已绑设备签名轮换。同一幂等键可在固定窗口内找回未消费后继 |
 | POST | `/v1/auth/logout` | 注销当前设备 |
 | GET | `/v1/me` | 当前用户（含昵称、头像摘要）、登录方式、当前设备 id |
 | PATCH | `/v1/me` | `{display_name}`：1–32 字符；`null` 或空白清除 |
@@ -40,7 +40,7 @@ Skills 中心（成员需登录；`/v1/admin/*` 需管理员角色；`/v1/publis
 
 错误统一为 `{"error":{"code","message","retry_after_seconds?"}}`，`code` 列表见契约。客户端规则：只有 `401` 表示凭据失效。
 
-组织模型网关（ISS-008；需 Hub 配置 `HUB_LLM_MASTER_KEY`，未配置时自动关闭且目录为空）：
+组织模型网关（ISS-008；需 Hub 配置 `HUB_LLM_MASTER_KEY`，未配置时关闭，目录接口返回 503）：
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -56,7 +56,8 @@ Skills 中心（成员需登录；`/v1/admin/*` 需管理员角色；`/v1/publis
 - **阿里云核验结果**：只有 `Code=OK` 且 `VerifyResult=PASS` 才算通过；`VerifyResult=UNKNOWN` 或 `isv.ValidateFail` 是验证码错误。欠费（`isv.OUT_OF_SERVICE`）、限流（`isp.QPS_LIMIT`、`isv.BUSINESS_LIMIT_CONTROL`、`biz.FREQUENCY`）、签名 / 模板缺失等返回 `upstream_unavailable`，不计入用户失败次数，不会因账户问题锁住成员。
 - **频率限制**（`[auth]` 可调）：同一号码 / 邮箱 60 秒冷却、每 24 小时 10 次；同一 IP 每小时发送 30 次、校验 60 次；同一标识 15 分钟内失败 5 次即锁定；全站每 24 小时最多 300 条短信。
 - **响应不暴露账号是否存在**：限流先于名单判断，未知与已知标识得到相同响应和相同冷却。
-- **Token**：access 15 分钟、refresh 30 天，均为 256 位随机串，库里只存 SHA-256；邮箱验证码存 `HMAC(pepper, salt‖email‖code)`，比较用常量时间。
+- **刷新协议**：每次逻辑刷新生成一个 16–128 位可见 ASCII 的 `Idempotency-Key`。用已绑设备 Ed25519 密钥签署 `POST\n/v1/auth/refresh\n{timestamp}\n{nonce}\n{body_sha256}\n{Idempotency-Key}`，发送 `x-hub-timestamp`、`x-hub-nonce`、`x-hub-body-sha256`、`x-hub-device-sig`。重试沿用同一幂等键，更新 nonce 并重新签名。找回窗口从首次轮换起算，默认 600 秒（HUB_REFRESH_GRACE_SECONDS）。收到 409 `refresh_version_conflict` 时重读共享凭据。部署前需同步升级客户端，旧版无签名刷新将被拒绝。
+- **Token**：access 默认 60 分钟（HUB_ACCESS_TTL_SECONDS）、refresh 家族最长默认 30 天，均为 256 位随机串，库里只存 SHA-256；邮箱验证码存 `HMAC(pepper, salt‖email‖code)`，比较用常量时间。
 - **日志**：手机号 / 邮箱只以脱敏形式出现（`+86 138****5678`、`a***@example.com`），从不记录验证码、token、请求体或请求头；有测试守护。
 - **Skill 包签名**：AgenTeam-Skills 的 CI 用只存在于 CI 密钥里的 Ed25519 私钥签名每个包，Hub 在发布时按 `[skills] trusted_keys` 校验，客户端安装前再用内置公钥校验一次。Hub 不持有私钥、不需要 GitHub 凭据，被攻破也只能扣住或回退 Skill，无法伪造或篡改。同一版本号不能换内容；内容与当前版本相同的发布不产生新版本。
 - **组织模型网关零留存**：`/v1/orgs/*/llm/*` 只解析顶层 `model / max_tokens / stream`，其余字节原样转发；响应经 16 KiB 行缓冲旁路只取 `message_start` / `message_delta` 的 4 个整数字段，随即丢弃。全库无任何 Prompt / Response / 上游报错原文列，上游 4xx/5xx 只记录状态码。上游 Key 以 AES-256-GCM 封存并绑定 `AAD = agenteam-org-llm-v1:{team}:{vendor}`，明文只在单次转发期间存在于内存。

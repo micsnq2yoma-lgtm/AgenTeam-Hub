@@ -116,6 +116,8 @@ struct Inner {
     /// user -> (mime, bytes, meta)
     avatars: HashMap<Uuid, (String, Vec<u8>, AvatarMeta)>,
     sessions: HashMap<Uuid, SessionRecord>,
+    rotations: HashMap<Uuid, (Vec<u8>, Uuid)>,
+    proofs: HashMap<(Uuid, Vec<u8>), DateTime<Utc>>,
     email_codes: HashMap<String, EmailCode>,
     // Anti-abuse & tombstones
     auth_challenges: HashMap<Uuid, AuthChallenge>,
@@ -179,6 +181,8 @@ impl Inner {
             display_names: HashMap::new(),
             avatars: HashMap::new(),
             sessions: HashMap::new(),
+            rotations: HashMap::new(),
+            proofs: HashMap::new(),
             email_codes: HashMap::new(),
             auth_challenges: HashMap::new(),
             rate_buckets: HashMap::new(),
@@ -867,6 +871,7 @@ impl Store for MemoryStore {
         refresh_hash: &[u8],
         t: NewTokens,
         now: DateTime<Utc>,
+        proof: crate::store::RefreshProof,
     ) -> StoreResult<RotateOutcome> {
         let mut g = self.lock();
         let Some(old) = g
@@ -877,24 +882,56 @@ impl Store for MemoryStore {
         else {
             return Ok(RotateOutcome::Invalid);
         };
-        if old.rotated_at.is_some() {
-            g.revoke_device_sessions(old.device_id, now);
-            return Ok(RotateOutcome::Reused {
-                device_id: old.device_id,
-            });
-        }
-        if old.revoked_at.is_some() || old.refresh_expires_at <= now {
-            return Ok(RotateOutcome::Invalid);
-        }
-        if g.users
-            .get(&old.user_id)
-            .is_some_and(|u| u.disabled_at.is_some())
+        if old.revoked_at.is_some()
+            || old.refresh_expires_at <= now
+            || g.users
+                .get(&old.user_id)
+                .is_none_or(|u| u.disabled_at.is_some())
+            || !g.devices.get(&old.device_id).is_some_and(|d| {
+                d.revoked_at.is_none()
+                    && d.user_id == old.user_id
+                    && d.device_pubkey
+                        .as_deref()
+                        .is_some_and(|pk| proof.verified(pk))
+            })
         {
             return Ok(RotateOutcome::Invalid);
         }
-        if let Some(s) = g.sessions.get_mut(&old.id) {
+        g.proofs.retain(|_, expiry| *expiry >= now);
+        if g.proofs
+            .insert(
+                (old.device_id, proof.nonce_hash.clone()),
+                now + chrono::Duration::seconds(121),
+            )
+            .is_some()
+        {
+            return Ok(RotateOutcome::Invalid);
+        }
+        if let Some(start) = old.rotated_at {
+            let Some((key, id)) = g.rotations.get(&old.id) else {
+                return Ok(RotateOutcome::Invalid);
+            };
+            if !proof.recoverable(start, now, key) {
+                return Ok(RotateOutcome::Invalid);
+            }
+            let id = *id;
+            let Some(child) = g.sessions.get_mut(&id) else {
+                return Ok(RotateOutcome::Invalid);
+            };
+            if child.rotated_at.is_some() {
+                return Ok(RotateOutcome::Conflict);
+            }
+            if child.revoked_at.is_some() {
+                return Ok(RotateOutcome::Invalid);
+            }
+            child.revoked_at = Some(now);
+        } else if let Some(s) = g.sessions.get_mut(&old.id) {
             s.rotated_at = Some(now);
         }
+        g.rotations.insert(old.id, (proof.key_hash, t.session_id));
+        let mut t = t;
+        t.refresh_expires_at = old.refresh_expires_at;
+        t.access_expires_at = t.access_expires_at.min(old.refresh_expires_at);
         let new = SessionRecord {
             id: t.session_id,
             user_id: old.user_id,
