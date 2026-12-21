@@ -86,7 +86,12 @@ impl PgStore {
     }
 
     pub async fn migrate(&self) -> anyhow::Result<()> {
-        MIGRATOR.run(&self.pool).await.context("running migrations")
+        MIGRATOR
+            .run(&self.pool)
+            .await
+            .context("running migrations")?;
+        sqlx::query("UPDATE llm_intents SET status='pending_reconcile' WHERE status='open' AND created_at < now()-interval '15 minutes'").execute(&self.pool).await?;
+        Ok(())
     }
 
     pub fn pool(&self) -> &PgPool {
@@ -2493,6 +2498,62 @@ fn llm_totals_from(row: &PgRow) -> StoreResult<LlmUsageTotals> {
 
 #[async_trait]
 impl LlmStore for PgStore {
+    async fn llm_reserve(
+        &self,
+        r: &super::gateway::Admission<'_>,
+    ) -> StoreResult<Result<super::gateway::Hold, &'static str>> {
+        super::gateway::reserve(&self.pool, r).await
+    }
+    async fn llm_route(
+        &self,
+        team: Uuid,
+        model: &str,
+    ) -> StoreResult<Option<super::gateway::Route>> {
+        let selected=sqlx::query("SELECT m.*,coalesce(c.key_version,u.key_version) AS key_version,
+ coalesce(c.key_nonce,u.key_nonce) AS key_nonce,coalesce(c.encrypted_api_key,u.encrypted_api_key) AS encrypted_api_key
+ FROM llm_effective m LEFT JOIN llm_credentials c ON c.id=m.credential_id
+ LEFT JOIN team_llm_upstreams u ON m.credential_id IS NULL AND u.id=m.upstream_id AND u.team_id=m.team_id
+ WHERE m.team_id=$1 AND m.model_id=$2")
+.bind(team)
+.bind(model)
+.fetch_optional(&self.pool).await?;
+        let Some(row) = selected else { return Ok(None) };
+        let m = llm_model_from(&row)?;
+        let (owner, aad) = match row.try_get::<Option<Uuid>, _>("credential_id")? {
+            Some(id) => (
+                id,
+                format!(
+                    "route-v2:{}:{}",
+                    row.try_get::<Uuid, _>("endpoint_id")?,
+                    m.base_url
+                ),
+            ),
+            None => (team, m.vendor.clone()),
+        };
+        let upstream = LlmUpstreamRow {
+            id: m.upstream_id,
+            team_id: owner,
+            vendor: aad,
+            protocol: m.protocol.clone(),
+            base_url: m.base_url.clone(),
+            key_version: row.try_get("key_version")?,
+            key_nonce: row.try_get("key_nonce")?,
+            encrypted_api_key: row.try_get("encrypted_api_key")?,
+            key_hint: String::new(),
+            enabled: true,
+        };
+        Ok(Some(super::gateway::Route {
+            model: m,
+            upstream,
+            target: row.try_get("upstream_model_id")?,
+            group: row.try_get("group_key")?,
+            cost: super::gateway::prices(row.try_get("cost_rates")?)?,
+            currency: row.try_get("currency")?,
+            cost_version: row.try_get("cost_version")?,
+            billing_version: row.try_get("billing_version")?,
+        }))
+    }
+
     async fn llm_put_upstream(&self, upstream: &NewLlmUpstream<'_>) -> StoreResult<Uuid> {
         let row = sqlx::query(
             "INSERT INTO team_llm_upstreams
@@ -2749,19 +2810,10 @@ impl LlmStore for PgStore {
     }
 
     async fn llm_user_catalog(&self, user_id: Uuid) -> StoreResult<Vec<LlmOrgCatalog>> {
-        let sql = format!(
-            "SELECT t.id AS team_id, t.slug, t.name, ms.joined_at, {LLM_MODEL_COLUMNS}
-             FROM team_memberships ms
-             JOIN teams t ON t.id = ms.team_id
-             JOIN team_llm_models m ON m.team_id = t.id AND m.enabled
-             JOIN team_llm_upstreams u ON u.id = m.upstream_id AND u.enabled
-             WHERE ms.user_id = $1 AND t.archived_at IS NULL
-             ORDER BY ms.joined_at, t.slug, m.sort_order, m.model_id"
-        );
-        let rows = sqlx::query(&sql)
-            .bind(user_id)
-            .fetch_all(&self.pool)
-            .await?;
+        let sql = "SELECT t.slug,t.name,ms.joined_at,m.* FROM team_memberships ms
+ JOIN teams t ON t.id=ms.team_id JOIN llm_effective m ON m.team_id=t.id
+ WHERE ms.user_id=$1 AND t.archived_at IS NULL ORDER BY ms.joined_at,t.slug,m.sort_order,m.model_id";
+        let rows = sqlx::query(sql).bind(user_id).fetch_all(&self.pool).await?;
         let mut catalogs: Vec<LlmOrgCatalog> = Vec::new();
         for row in &rows {
             let team_id: Uuid = row.try_get("team_id")?;
@@ -2845,6 +2897,9 @@ impl LlmStore for PgStore {
 
     async fn llm_record_usage(&self, record: &LlmUsageRecord) -> StoreResult<()> {
         let mut tx = self.pool.begin().await?;
+        if let Some(id) = record.intent_id {
+            super::gateway::settle(&mut tx, id, record).await?;
+        }
         sqlx::query(
             "INSERT INTO llm_usage_daily
              (team_id, user_id, usage_day, model_id, request_count, input_tokens,
@@ -2874,8 +2929,9 @@ impl LlmStore for PgStore {
             "INSERT INTO llm_usage_events
              (id, team_id, user_id, device_id, model_id, settlement_kind, status_code,
               input_tokens, cache_read_tokens, cache_write_tokens, output_tokens,
-              cost_micro_cny, latency_ms, stream, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW())",
+              cost_micro_cny, latency_ms, stream, created_at,intent_id,usage_day,cost_original_micro,cost_currency,procurement_micro_cny)
+             SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,NOW(),$15,$16,i.cost_original_micro,i.currency,i.cost_cny_micro
+ FROM (SELECT 1) x LEFT JOIN llm_intents i ON i.id=$15",
         )
         .bind(Uuid::new_v4())
         .bind(record.team_id)
@@ -2890,7 +2946,7 @@ impl LlmStore for PgStore {
         .bind(record.totals.output_tokens)
         .bind(record.totals.cost_micro_cny)
         .bind(record.latency_ms)
-        .bind(record.stream)
+        .bind(record.stream).bind(record.intent_id).bind(record.usage_day)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;

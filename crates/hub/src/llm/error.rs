@@ -104,8 +104,10 @@ impl LlmError {
 
     pub fn quota_exceeded(scope: &'static str) -> Self {
         let message = match scope {
-            "team_daily" | "team_monthly" => "Organization quota exceeded",
-            _ => "Your daily quota for this organization is exhausted",
+            "org" | "team_daily" | "team_monthly" => "Organization quota exceeded",
+            "group" => "Model group quota exceeded",
+            "model" => "Model quota exceeded",
+            _ => "Member quota exceeded",
         };
         Self {
             scope: Some(scope),

@@ -204,6 +204,7 @@ pub struct LlmOrgCatalog {
 /// One settled request, ready to be folded into the ledger.
 #[derive(Clone, Debug)]
 pub struct LlmUsageRecord {
+    pub intent_id: Option<Uuid>,
     pub team_id: Uuid,
     pub user_id: Uuid,
     pub device_id: Uuid,
@@ -226,6 +227,15 @@ pub struct LlmUsageBreakdownRow {
 
 #[async_trait]
 pub trait LlmStore: Send + Sync {
+    async fn llm_route(
+        &self,
+        team: Uuid,
+        model: &str,
+    ) -> StoreResult<Option<super::gateway::Route>>;
+    async fn llm_reserve(
+        &self,
+        req: &super::gateway::Admission<'_>,
+    ) -> StoreResult<Result<super::gateway::Hold, &'static str>>;
     /// Insert or replace the credential for `(team, vendor, protocol)`.
     async fn llm_put_upstream(&self, upstream: &NewLlmUpstream<'_>) -> StoreResult<Uuid>;
     async fn llm_get_upstream(

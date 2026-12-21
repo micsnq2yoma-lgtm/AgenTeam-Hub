@@ -140,7 +140,7 @@ impl Upstream {
 async fn handle(State(state): State<UpstreamState>, headers: HeaderMap, body: Bytes) -> Response {
     let hub_headers = headers
         .keys()
-        .filter(|name| name.as_str().starts_with("x-hub-"))
+        .filter(|name| name.as_str().starts_with("x-hub-") || name.as_str() == "anthropic-beta")
         .count();
     state.seen.lock().expect("seen lock").push(Seen {
         authorization: headers
@@ -362,6 +362,7 @@ fn signed_raw_request(
         .header("content-type", "application/json")
         .header("x-hub-timestamp", timestamp.to_string())
         .header("x-hub-nonce", nonce)
+        .header("anthropic-beta", "internal-test")
         .header("x-hub-body-sha256", digest)
         .header("x-hub-device-sig", signature);
     if let Some(encoding) = content_encoding {
@@ -576,6 +577,7 @@ async fn exhausted_member_quota_blocks_the_upstream() {
     let day = shanghai_day(ctx.gateway.clock().now());
     ctx.memory
         .llm_record_usage(&LlmUsageRecord {
+            intent_id: None,
             team_id: ctx.team_id,
             user_id: ctx.user_id,
             device_id: Uuid::new_v4(),
@@ -606,7 +608,7 @@ async fn exhausted_member_quota_blocks_the_upstream() {
         .await;
     assert_eq!(resp.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(resp.code(), "org_quota_exceeded");
-    assert_eq!(resp.body["error"]["scope"], "member_daily");
+    assert_eq!(resp.body["error"]["scope"], "member");
     assert_eq!(resp.headers["x-should-retry"], "false");
     assert!(ctx.upstream.last_request().is_none(), "upstream not called");
 
@@ -899,4 +901,36 @@ async fn leaving_team_cancels_stalled_response_and_preserves_usage() {
     assert_eq!(e.settlement, SettlementKind::AbortedEstimated);
     assert_eq!(e.totals.input_tokens, 1);
     assert!(e.totals.output_tokens > 0);
+}
+
+#[tokio::test]
+async fn clamps_actual_output_and_refuses_below_floor() {
+    for n in [300, 255] {
+        let ctx = setup(Some(LlmPolicy {
+            team_daily_cap_micro: 131072 * 2 + 8 * n,
+            ..Default::default()
+        }))
+        .await;
+        let resp = ctx
+            .h
+            .raw(
+                signed_request(&ctx, &stream_body(false), "nonce-budget-floor-check"),
+                IP,
+            )
+            .await;
+        if n == 255 {
+            assert_eq!(resp.status, StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(resp.body["error"]["scope"], "org");
+            assert_eq!(resp.headers["x-should-retry"], "false");
+            assert!(ctx.upstream.last_request().is_none());
+        } else {
+            assert_eq!(resp.status, StatusCode::OK);
+            assert_eq!(resp.headers["x-hub-max-tokens-clamped"], "300");
+            let (_, _, wire) = ctx.upstream.last_request().unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&wire).unwrap()["max_tokens"],
+                300
+            );
+        }
+    }
 }

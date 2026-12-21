@@ -18,6 +18,7 @@ use crate::teams::{Team, TeamJoinCode, TeamMemberRecord, TeamMembershipSummary, 
 
 pub mod blobs;
 pub mod desktop_updates;
+pub mod gateway;
 pub mod llm;
 pub mod memory;
 pub mod postgres;

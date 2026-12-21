@@ -179,6 +179,7 @@ impl LlmGateway {
         settings: LlmSettings,
     ) -> anyhow::Result<Self> {
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(settings.connect_timeout)
             .timeout(settings.total_timeout)
             .pool_idle_timeout(Duration::from_secs(90))
