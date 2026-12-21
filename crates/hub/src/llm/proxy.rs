@@ -209,6 +209,7 @@ pub async fn forward(
             day,
             policy,
             requested,
+            body_bytes: body.len(),
         })
         .await
         .map_err(LlmError::internal)?
@@ -273,6 +274,12 @@ pub async fn forward(
         settlement.fail(status.as_u16());
         return Err(if status == StatusCode::TOO_MANY_REQUESTS {
             LlmError::upstream_rate_limited()
+        } else if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            LlmError::new(
+                StatusCode::BAD_GATEWAY,
+                "upstream_auth_error",
+                "Model provider authentication or authorization failed",
+            )
         } else if status.is_client_error() {
             LlmError::invalid_request("The model provider rejected the request")
         } else {

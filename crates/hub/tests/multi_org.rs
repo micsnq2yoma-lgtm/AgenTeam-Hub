@@ -83,6 +83,7 @@ async fn postgres_route_and_budget_contract() -> anyhow::Result<()> {
         day,
         policy: Default::default(),
         requested: 1024,
+        body_bytes: 300,
     };
     for (scope, subject) in [
         ("org", ""),

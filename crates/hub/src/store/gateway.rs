@@ -25,6 +25,8 @@ pub struct Admission<'a> {
     pub day: NaiveDate,
     pub policy: LlmPolicy,
     pub requested: i32,
+    /// Decompressed wire bytes, before the public model alias is replaced.
+    pub body_bytes: usize,
 }
 pub struct Hold {
     pub id: Uuid,
@@ -49,8 +51,8 @@ impl Admission<'_> {
         }
         v
     }
-    // Context capacity bounds the entire input including framing, images and cache.
-    // Only fixed-rate Messages models with thinking included in max_tokens are supported.
+    // Fixed-rate Messages routes must bound tokenized text by UTF-8 bytes plus
+    // framing. Context capacity is the ceiling, not the size of every prompt.
     pub fn fit(&self, remaining: i64, scope: &'static str) -> Result<Hold, &'static str> {
         let m = &self.route.model;
         let p = m.prices;
@@ -58,10 +60,16 @@ impl Admission<'_> {
             .input_per_1m_micro
             .max(p.cache_read_per_1m_micro)
             .max(p.cache_write_per_1m_micro);
+        const FRAMING_TOKENS: usize = 1024;
+        let input_tokens = self
+            .body_bytes
+            .saturating_add(FRAMING_TOKENS)
+            .saturating_add(self.route.target.len().saturating_sub(m.model_id.len()))
+            .min(m.context_window as usize) as i64;
         let bound = |n: i32| {
             cost_micro(
                 &TokenUsage {
-                    input_tokens: m.context_window.into(),
+                    input_tokens,
                     output_tokens: n.into(),
                     ..Default::default()
                 },

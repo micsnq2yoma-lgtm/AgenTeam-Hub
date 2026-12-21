@@ -67,6 +67,7 @@ fn prices() -> LlmPrices {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
+    Rejected(StatusCode),
     MissingUsage,
     Sse,
     Json,
@@ -160,6 +161,7 @@ async fn handle(State(state): State<UpstreamState>, headers: HeaderMap, body: By
     });
     let mode = *state.mode.lock().expect("mode lock");
     match mode {
+        Mode::Rejected(status) => (status, "private provider detail").into_response(),
         Mode::MissingUsage => axum::Json(serde_json::json!({"content":"hello"})).into_response(),
         Mode::Json => (
             StatusCode::OK,
@@ -218,6 +220,10 @@ struct Ctx {
 }
 
 async fn setup(policy: Option<LlmPolicy>) -> Ctx {
+    setup_model(policy, 131072, prices()).await
+}
+
+async fn setup_model(policy: Option<LlmPolicy>, context_window: i32, rates: LlmPrices) -> Ctx {
     let memory = Arc::new(MemoryStore::new());
     let store: Arc<dyn Store> = memory.clone();
     let hub_store: Arc<dyn HubStore> = memory.clone();
@@ -276,13 +282,13 @@ async fn setup(policy: Option<LlmPolicy>) -> Ctx {
             upstream_id,
             display_name: "DeepSeek Chat",
             vendor: "deepseek",
-            context_window: 131072,
+            context_window,
             max_output_tokens: 8192,
             supports_vision: false,
             supports_thinking: false,
             is_default: true,
             sort_order: 0,
-            prices: prices(),
+            prices: rates,
             enabled: true,
         })
         .await
@@ -907,7 +913,7 @@ async fn leaving_team_cancels_stalled_response_and_preserves_usage() {
 async fn clamps_actual_output_and_refuses_below_floor() {
     for n in [300, 255] {
         let ctx = setup(Some(LlmPolicy {
-            team_daily_cap_micro: 131072 * 2 + 8 * n,
+            team_daily_cap_micro: (stream_body(false).len() as i64 + 1024) * 2 + 8 * n,
             ..Default::default()
         }))
         .await;
@@ -933,4 +939,79 @@ async fn clamps_actual_output_and_refuses_below_floor() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn high_price_short_requests_share_member_budget() {
+    for (window, rate) in [(200_000, 150_000_000), (1_000_000, 50_000_000)] {
+        let ctx = setup_model(
+            None,
+            window,
+            LlmPrices {
+                input_per_1m_micro: rate,
+                ..prices()
+            },
+        )
+        .await;
+        ctx.upstream.set_mode(Mode::Stall);
+        let body=json!({"model":DEEPSEEK_CHAT,"messages":[{"role":"user","content":"hello".repeat(60)}],"stream":true,"max_tokens":1024}).to_string();
+        let send = |n| {
+            ctx.h.app.clone().oneshot(signed_request(
+                &ctx,
+                &body,
+                &format!("nonce-budget-parallel-{n}"),
+            ))
+        };
+        let (a, b, c) = tokio::join!(send(1), send(2), send(3));
+        let responses = [a.unwrap(), b.unwrap(), c.unwrap()];
+        assert_eq!(
+            responses.each_ref().map(|r| r.status()),
+            [StatusCode::OK; 3]
+        );
+        assert_eq!(ctx.upstream.state.seen.lock().unwrap().len(), 3);
+    }
+}
+
+#[tokio::test]
+async fn upstream_auth_is_a_gateway_failure() {
+    for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+        let ctx = setup(None).await;
+        ctx.upstream.set_mode(Mode::Rejected(status));
+        let resp = ctx
+            .h
+            .raw(
+                signed_request(&ctx, &stream_body(false), "nonce-provider-auth-error"),
+                IP,
+            )
+            .await;
+        assert_eq!(resp.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(resp.code(), "upstream_auth_error");
+        assert!(!resp.body.to_string().contains("private provider detail"));
+    }
+}
+
+#[tokio::test]
+async fn high_price_large_request_still_exhausts_member_budget() {
+    let ctx = setup_model(
+        None,
+        1_000_000,
+        LlmPrices {
+            input_per_1m_micro: 50_000_000,
+            ..prices()
+        },
+    )
+    .await;
+    let body=json!({"model":DEEPSEEK_CHAT,"messages":[{"role":"user","content":"x".repeat(1_000_000)}],"max_tokens":1024}).to_string();
+    let resp = ctx
+        .h
+        .raw(
+            signed_request(&ctx, &body, "nonce-budget-large-request"),
+            IP,
+        )
+        .await;
+    assert_eq!(resp.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(resp.code(), "org_quota_exceeded");
+    assert_eq!(resp.body["error"]["scope"], "member");
+    assert_eq!(resp.headers["x-should-retry"], "false");
+    assert!(ctx.upstream.last_request().is_none());
 }

@@ -47,7 +47,7 @@ Skills 中心（成员需登录；`/v1/admin/*` 需管理员角色；`/v1/publis
 | GET | `/v1/me/llm-catalog` | 当前用户所属、且已配置上游与模型的全部组织，含模型白名单与今日（UTC+8）个人 / 全科微元用量 |
 | POST | `/v1/orgs/{slug}/llm/anthropic/v1/messages` | Anthropic 协议零翻译直通；需 Hub 令牌 + 设备 Ed25519 PoP 签名头 |
 
-组织网关的错误体是 Anthropic 结构 `{"type":"error","error":{"type","code","message"}}`，`code` 取 `device_pop_invalid`、`forbidden`、`model_not_allowed`、`concurrency_limit_exceeded`、`rate_limit_exceeded`、`org_quota_exceeded`、`upstream_unavailable`。
+组织网关的错误体是 Anthropic 结构 `{"type":"error","error":{"type","code","message"}}`，`code` 取 `device_pop_invalid`、`forbidden`、`model_not_allowed`、`concurrency_limit_exceeded`、`rate_limit_exceeded`、`org_quota_exceeded`、`upstream_unavailable`、`upstream_auth_error`。上游 401/403 统一映射为 502 `upstream_auth_error`，不返回上游错误正文。
 
 ## 安全与防滥用要点
 
@@ -150,7 +150,7 @@ crontab -e   # 17 3 * * * cd /opt/agenteam-hub && ./deploy/backup.sh >> backups/
 
 - 新路由只支持 Anthropic Messages。接入点填 HTTPS 根路径，例如 DeepSeek `/anthropic`、百炼 `/apps/anthropic`、火山方舟 `/api/compatible`、ZenMux `https://zenmux.ai/api/anthropic`，Hub 追加 `/v1/messages`。共享凭据用 `MasterKey::seal_route` 绑定凭据 ID、接入点 ID 和完整根路径。换址须重封。
 - 每个机构必须同时启用模型绑定和路由授权，含 overseas_premium。专属优先；绑定失效时拒绝请求。仅无新绑定时读取旧密文。旧管理命令仅操作旧表。
-- 限单实例。按组织串行准入，出站前持久化预占。预算规则 subject 为组织空串、成员 UUID、分组名或公开模型 ID，按上海准入日/月叠加。只配置固定价、输入含缓存不超过上下文、输出含思考不超过 max_tokens 的端点。以完整上下文乘最贵输入单价预占，小请求也可能提前触发限额。尾额下调由 x-hub-max-tokens-clamped 返回实际上限。
+- 限单实例。按组织串行准入，出站前持久化预占。预算规则 subject 为组织空串、成员 UUID、分组名或公开模型 ID，按上海准入日/月叠加。只配置固定价、输入含缓存不超过上下文、输出含思考不超过 max_tokens 的端点。输入预占取上下文窗口与「解压后请求字节数 + 模型别名增长字节数 + 1024 个封装余量」的较小值，按最贵输入或缓存单价计算。仅适用于满足这一字节分词上界的端点，不适用于按外部引用展开计费的输入。尾额下调由 x-hub-max-tokens-clamped 返回实际上限。
 - 结算价用人民币，采购按原币与月初锁定汇率记账，人民币汇率恒为 1。旧日表 cost_micro_cny 仍为客户账。启动时超过 15 分钟的未结意图进入 pending_reconcile，未对账前持续占用额度。SQLx 0.8.6 回滚需保留 0014 原校验和并构建兼容版本，禁止直接部署缺少迁移的旧镜像。
 
 ### 组织模型网关（DeepSeek）
