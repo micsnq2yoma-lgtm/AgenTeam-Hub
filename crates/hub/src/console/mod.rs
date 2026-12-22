@@ -1,6 +1,7 @@
 //! Dedicated listener. No client bearer tokens or trust in forwarded identity.
 mod admin;
 mod billing;
+mod management;
 #[cfg(target_os = "linux")]
 mod passkey;
 use crate::{
@@ -33,6 +34,7 @@ fn bad(_: impl std::fmt::Display) -> S {
     S::BAD_REQUEST
 }
 struct Console {
+    pepper: Option<Vec<u8>>,
     pool: PgPool,
     gateway: Option<Arc<LlmGateway>>,
     #[cfg(target_os = "linux")]
@@ -65,12 +67,7 @@ pub fn auth_key() -> anyhow::Result<MasterKey> {
     MasterKey::from_env("HUB_CONSOLE_KEY", "HUB_CONSOLE_KEY_PREV")?
         .ok_or_else(|| anyhow::anyhow!("missing HUB_CONSOLE_KEY"))
 }
-pub async fn create(
-    pool: &PgPool,
-    name: &str,
-    team: Option<Uuid>,
-    password: &str,
-) -> anyhow::Result<()> {
+fn password_hash(name: &str, password: &str) -> anyhow::Result<String> {
     anyhow::ensure!(
         (16..=256).contains(&password.chars().count())
             && password.chars().any(char::is_alphabetic)
@@ -83,6 +80,16 @@ pub async fn create(
         .hash_password(password.as_bytes(), &SaltString::generate(&mut OsRng))
         .map_err(|_| anyhow::anyhow!("hash failed"))?
         .to_string();
+    Ok(hash)
+}
+
+pub async fn create(
+    pool: &PgPool,
+    name: &str,
+    team: Option<Uuid>,
+    password: &str,
+) -> anyhow::Result<()> {
+    let hash = password_hash(name, password)?;
     let id = Uuid::new_v4();
     let mut tx = pool.begin().await?;
     sqlx::query("LOCK TABLE console_accounts IN EXCLUSIVE MODE")
@@ -98,11 +105,21 @@ pub async fn create(
             "already bootstrapped"
         );
     }
-    // 0015 requires the legacy OTP columns. No seed or nonce is provisioned.
-    sqlx::query("INSERT INTO console_accounts(id,username,role,team_id,password_hash,totp_secret_enc,key_version,nonce) VALUES($1,$2,$3,$4,$5,''::bytea,0,''::bytea)")
-        .bind(id).bind(name).bind(if team.is_some(){"org_viewer"}else{"super_admin"}).bind(team).bind(hash).execute(&mut *tx).await?;
+    insert_account(&mut tx, id, name, team, &hash).await?;
     audit(&mut tx, id, "cli.create", json!({"team":team})).await?;
     tx.commit().await?;
+    Ok(())
+}
+async fn insert_account(
+    tx: &mut sqlx::PgConnection,
+    id: Uuid,
+    name: &str,
+    team: Option<Uuid>,
+    hash: &str,
+) -> sqlx::Result<()> {
+    // 0015 requires the legacy OTP columns. No seed or nonce is provisioned.
+    sqlx::query("INSERT INTO console_accounts(id,username,role,team_id,password_hash,totp_secret_enc,key_version,nonce) VALUES($1,$2,$3,$4,$5,''::bytea,0,''::bytea)")
+        .bind(id).bind(name).bind(if team.is_some(){"org_viewer"}else{"super_admin"}).bind(team).bind(hash).execute(tx).await?;
     Ok(())
 }
 async fn audit(
@@ -124,13 +141,22 @@ pub fn router(
     _key: MasterKey,
     gateway: Option<Arc<LlmGateway>>,
 ) -> anyhow::Result<Router> {
+    router_with_pepper(pool, _key, gateway, None)
+}
+pub fn router_with_pepper(
+    pool: PgPool,
+    _key: MasterKey,
+    gateway: Option<Arc<LlmGateway>>,
+    pepper: Option<Vec<u8>>,
+) -> anyhow::Result<Router> {
     let state = Arc::new(Console {
+        pepper,
         pool,
         gateway,
         #[cfg(target_os = "linux")]
         web: passkey::Web::from_env()?,
     });
-    let routes = Router::new()
+    let routes = management::routes()
         .route("/api/session", get(session).delete(logout))
         .route("/api/bills/{team}", get(billing::report))
         .route(
@@ -201,8 +227,27 @@ async fn guard(State(c): State<C>, mut req: Request, next: Next) -> Result<Respo
     {
         return Err(S::FORBIDDEN);
     }
+    // Log only route templates. Never record query strings, inputs or secrets.
+    let read = (req.method() == axum::http::Method::GET
+        && req.uri().path().starts_with("/api/admin/"))
+    .then(|| {
+        req.extensions()
+            .get::<axum::extract::MatchedPath>()
+            .map(|p| p.as_str().to_owned())
+    })
+    .flatten();
+    let actor_id = actor.id;
     req.extensions_mut().insert(actor);
-    Ok(next.run(req).await)
+    let response = next.run(req).await;
+    if response.status().is_success() {
+        if let Some(route) = read {
+            let mut conn = c.pool.acquire().await.map_err(db)?;
+            audit(&mut conn, actor_id, "admin.read", json!({"route":route}))
+                .await
+                .map_err(db)?;
+        }
+    }
+    Ok(response)
 }
 async fn session(Extension(a): Extension<Actor>) -> Json<Value> {
     Json(json!({"team_id":a.team,"csrf":csrf(&a.digest)}))

@@ -1596,20 +1596,9 @@ impl Store for PgStore {
 
     async fn remove_team_member(&self, team_id: Uuid, user_id: Uuid) -> StoreResult<bool> {
         let mut tx = self.pool.begin().await?;
-        let grant_id: Option<Uuid> = sqlx::query_scalar(
-            "DELETE FROM team_memberships
-             WHERE team_id = $1 AND user_id = $2
-             RETURNING grant_id",
-        )
-        .bind(team_id)
-        .bind(user_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(grant_id) = grant_id else {
-            tx.rollback().await?;
+        if !remove_team_member_tx(&mut tx, team_id, user_id).await? {
             return Ok(false);
-        };
-        freeze_bundles_for_grant_tx(&mut tx, grant_id, None, "member_removed", Utc::now()).await?;
+        }
         tx.commit().await?;
         Ok(true)
     }
@@ -2941,6 +2930,28 @@ impl LlmStore for PgStore {
         };
         Ok(row.try_get::<Option<Vec<u8>>, _>("device_pubkey")?)
     }
+}
+
+/// Keep grant-owned bundle revocation atomic with console audit or CLI removal.
+pub(crate) async fn remove_team_member_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    team_id: Uuid,
+    user_id: Uuid,
+) -> StoreResult<bool> {
+    let grant_id: Option<Uuid> = sqlx::query_scalar(
+        "DELETE FROM team_memberships
+             WHERE team_id = $1 AND user_id = $2
+             RETURNING grant_id",
+    )
+    .bind(team_id)
+    .bind(user_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(grant_id) = grant_id else {
+        return Ok(false);
+    };
+    freeze_bundles_for_grant_tx(tx, grant_id, None, "member_removed", Utc::now()).await?;
+    Ok(true)
 }
 
 async fn freeze_bundles_for_grant_tx(

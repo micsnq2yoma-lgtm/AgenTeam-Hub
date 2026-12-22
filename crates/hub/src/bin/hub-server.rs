@@ -23,7 +23,12 @@ async fn main() -> anyhow::Result<()> {
     let console = if let Ok(addr) = std::env::var("HUB_CONSOLE_BIND") {
         let listener = tokio::net::TcpListener::bind(addr).await?;
         let key = hub::console::auth_key()?;
-        let router = hub::console::router(services.pool.clone(), key, services.llm.clone())?;
+        let router = hub::console::router_with_pepper(
+            services.pool.clone(),
+            key,
+            services.llm.clone(),
+            Some(hub::app::pepper(&cfg)?),
+        )?;
         Some((listener, router))
     } else {
         None
