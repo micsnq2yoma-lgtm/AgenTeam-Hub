@@ -125,6 +125,17 @@ async fn edit_team(
     one(sqlx::query("UPDATE teams SET name=coalesce($2,name),speech_daily_minutes=coalesce($3,speech_daily_minutes),speech_monthly_minutes=coalesce($4,speech_monthly_minutes),
  archived_at=CASE $5::boolean WHEN true THEN coalesce(archived_at,now()) WHEN false THEN NULL ELSE archived_at END WHERE id=$1")
  .bind(t).bind(v.name.as_deref().map(str::trim)).bind(v.speech_daily_minutes).bind(v.speech_monthly_minutes).bind(v.archived).execute(&mut *tx).await.map_err(write_error)?)?;
+    if v.archived == Some(true) {
+        sqlx::query(
+            "DELETE FROM console_sessions WHERE account_id IN (
+                SELECT id FROM console_accounts WHERE team_id=$1 AND role='org_viewer'
+            )",
+        )
+        .bind(t)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+    }
     finish(tx, a, "team.update", json!({"id":t,"archived":v.archived})).await
 }
 

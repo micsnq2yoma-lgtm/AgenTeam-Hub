@@ -274,7 +274,18 @@ async fn login(State(c): State<C>, h: HeaderMap, Json(form): Json<Login>) -> Res
     static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
     let _slot = SLOTS.try_acquire().map_err(|_| S::TOO_MANY_REQUESTS)?;
     let mut tx = c.pool.begin().await.map_err(db)?;
-    let row=sqlx::query("SELECT id,password_hash,coalesce(locked_until>now(),false) AS locked FROM console_accounts WHERE username=$1 AND status='active' FOR UPDATE").bind(&form.username).fetch_optional(&mut *tx).await.map_err(db)?;
+    // Hold the team lock until session creation commits so archival cannot miss a racing login.
+    let row = sqlx::query(
+        "SELECT id,password_hash,coalesce(locked_until>now(),false) AS locked
+         FROM console_accounts a WHERE username=$1 AND status='active'
+         AND (a.team_id IS NULL OR EXISTS (
+             SELECT FROM teams t WHERE t.id=a.team_id AND t.archived_at IS NULL FOR SHARE
+         )) FOR UPDATE OF a",
+    )
+    .bind(&form.username)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db)?;
     let Some(row) = row else {
         audit(&mut tx, Uuid::nil(), "login.denied", json!({}))
             .await

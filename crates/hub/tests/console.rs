@@ -511,6 +511,29 @@ async fn management(
     req!("POST","console-accounts",{"username":"root2","password":PW,"team_id":t,"role":"super_admin"},403);
     let account =
         req!("POST","console-accounts",{"username":"tenant","password":PW,"team_id":t},200);
+    let (old_cookie, _) = login(app, "tenant").await;
+    req!("PATCH",&base,{"archived":true},200);
+    let old_status = call(app, "GET", "/api/session", &old_cookie, "", Value::Null)
+        .await
+        .status();
+    let denied = call(
+        app,
+        "POST",
+        "/api/login",
+        "",
+        "login",
+        json!({"username":"tenant","password":PW}),
+    )
+    .await;
+    req!("PATCH",&base,{"archived":false},200);
+    let restored = call(app, "GET", "/api/session", &old_cookie, "", Value::Null)
+        .await
+        .status();
+    assert_eq!(
+        [old_status, denied.status(), restored],
+        [S::UNAUTHORIZED; 3]
+    );
+    assert!(denied.headers().get("set-cookie").is_none());
     let (cookie, _) = login(app, "tenant").await;
     let accounts = req!("GET", "console-accounts", null, 200);
     assert!(!accounts.to_string().contains("password"));
