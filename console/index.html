@@ -6,7 +6,6 @@
 <form id="login" hidden><h1>管理登录</h1>
 <label>账号<input name="username" autocomplete="username" required></label>
 <label>口令<input name="password" type="password" autocomplete="current-password" required></label>
-<label>动态验证码<input name="totp" autocomplete="one-time-code" inputmode="numeric" pattern="[0-9]{6}" required></label>
 <button>登录</button><button id="pass" type="button" hidden>使用通行密钥</button></form>
 <div id="layout" hidden><nav></nav><main></main></div>
 <dialog><form id="editor"></form></dialog><script type="module" src="/app.js"></script></html>

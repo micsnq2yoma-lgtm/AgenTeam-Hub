@@ -15,7 +15,8 @@ async function api(path, method='GET', data){
  return r.status===204?null:r.json()
 }
 async function enter(passkey){
- const data=Object.fromEntries(new FormData(login))
+ const form=new FormData(login)
+ const data={username:form.get('username'),password:form.get('password')}
  if(passkey){
   const start=await api('passkey/start','POST',{username:data.username})
   const publicKey=PublicKeyCredential.parseRequestOptionsFromJSON(start.publicKey)
