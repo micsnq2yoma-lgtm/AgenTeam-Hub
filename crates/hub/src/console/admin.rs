@@ -18,8 +18,8 @@ fn resource(name: &str) -> Result<(&'static str, &'static str, &'static str)> {
 }
 pub(super) async fn list(State(c): State<C>, Path(name): Path<String>) -> Result<Json<Vec<Value>>> {
     let sql=match name.as_str(){
- "teams"=>"SELECT id,name,slug,icon_mode,icon_preset FROM teams WHERE archived_at IS NULL".into(),
- "members"=>"SELECT m.team_id,m.user_id,m.role,m.member_note,u.display_name,NOT m.gateway_disabled AS enabled FROM team_memberships m JOIN users u ON u.id=m.user_id".into(),
+
+ "members"=>"SELECT m.team_id,m.user_id,m.role,m.member_note,u.display_name,m.gateway_disabled,(SELECT value FROM identities WHERE user_id=m.user_id AND verified ORDER BY created_at,kind LIMIT 1) AS identifier,NOT m.gateway_disabled AS enabled FROM team_memberships m JOIN users u ON u.id=m.user_id".into(),
  "pending"=>"SELECT id,team_id,user_id,usage_day,model_id,reserved_micro FROM llm_intents WHERE status='pending_reconcile'".into(),
  _=>{let (table,pk,cols)=resource(&name)?;format!("SELECT {pk},{cols} FROM {table}")}
  };

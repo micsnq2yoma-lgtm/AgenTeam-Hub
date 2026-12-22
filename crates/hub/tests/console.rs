@@ -137,7 +137,18 @@ async fn postgres_console_and_private_icon() -> anyhow::Result<()> {
         .status()?;
     assert!(created.success());
     console::create(p, "viewer", Some(t), PW).await?;
-    let app = console::router(p.clone(), MasterKey::from_bytes([92; 32], None), None)?;
+    let gateway = Arc::new(hub::llm::LlmGateway::new(
+        pg.clone(),
+        h.clock.clone(),
+        MasterKey::from_bytes([93; 32], None),
+        Default::default(),
+    )?);
+    let app = console::router_with_pepper(
+        p.clone(),
+        MasterKey::from_bytes([92; 32], None),
+        Some(gateway.clone()),
+        Some(vec![14; 32]),
+    )?;
     let (admin, csrf) = login(&app, "operator").await;
     // Simulate an existing admin whose last OTP step would reject a replay.
     let id =
@@ -149,6 +160,7 @@ async fn postgres_console_and_private_icon() -> anyhow::Result<()> {
         .bind(sealed.ciphertext).bind(sealed.key_version).bind(sealed.nonce.as_slice()).bind(id).execute(p).await?;
     login(&app, "operator").await;
     let (viewer, vc) = login(&app, "viewer").await;
+    management(&app, &admin, &csrf, (&viewer, &vc), p, uid, (&h, &gateway)).await?;
     let icon = format!("/api/admin/icons/{t}");
     let preset = json!({"icon_mode":"preset","icon_preset":"hospital"});
     assert_eq!(
@@ -346,5 +358,236 @@ async fn postgres_console_and_private_icon() -> anyhow::Result<()> {
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(root.pool())
         .await?;
+    Ok(())
+}
+
+async fn management(
+    app: &Router,
+    admin: &str,
+    csrf: &str,
+    (viewer, vc): (&str, &str),
+    p: &sqlx::PgPool,
+    uid: Uuid,
+    (h, gateway): (&common::Harness, &hub::llm::LlmGateway),
+) -> anyhow::Result<()> {
+    macro_rules! req {
+        ($method:literal,$path:expr,$data:tt,$expected:literal) => {{
+            let path = format!("/api/admin/{}", $path);
+            let r = call(app, $method, &path, admin, csrf, json!($data)).await;
+            assert_eq!(r.status().as_u16(), $expected, "{} {}", $method, path);
+            if $expected == 200 {
+                body(r).await
+            } else {
+                Value::Null
+            }
+        }};
+    }
+    for path in [
+        "teams",
+        "console-accounts",
+        "publisher-tokens",
+        "audit-logs",
+        "skills",
+        "invites",
+        "members",
+    ] {
+        assert_eq!(
+            call(
+                app,
+                "GET",
+                &format!("/api/admin/{path}"),
+                viewer,
+                vc,
+                Value::Null
+            )
+            .await
+            .status(),
+            S::NOT_FOUND
+        );
+    }
+    let create = json!({"slug":"clinic","name":"Clinic","speech_daily_minutes":20});
+    assert_eq!(
+        call(
+            app,
+            "POST",
+            "/api/admin/teams",
+            admin,
+            "bad",
+            create.clone()
+        )
+        .await
+        .status(),
+        S::FORBIDDEN
+    );
+    let team = req!("POST", "teams", create, 200);
+    let t = team["id"].as_str().unwrap();
+    let base = format!("teams/{t}");
+    req!("PATCH",&base,{"archived":true,"name":"Hospital","speech_monthly_minutes":300},200);
+    assert!(!req!("GET", "teams", null, 200).to_string().contains(t));
+    assert!(req!("GET", "teams?include_archived=true", null, 200)
+        .to_string()
+        .contains("Hospital"));
+    req!("PATCH",&base,{"archived":false},200);
+    let endpoint = req!("PUT","endpoints",{"vendor":"demo","base_url":"https://demo.example.org","protocol":"anthropic_messages","region":"local","compliance":"test","enabled":true},200);
+    let cred = req!("PUT","credentials",{"endpoint_id":endpoint["id"],"key":"sk-synthetic-test-secret","enabled":true},200);
+    let route = req!("PUT","routes",{"endpoint_id":endpoint["id"],"credential_id":cred["id"],"group_key":"domestic_default","enabled":true},200);
+    req!("PUT","grants",{"team_id":t,"route_id":route["id"],"enabled":true,"is_exclusive_override":false},200);
+    for name in ["model1", "model2"] {
+        let model = req!("PUT","models",{"public_model_id":name,"upstream_model_id":name,"display_name":name,"supports_thinking":false,"group_key":"domestic_default","context_window":1000,"max_output_tokens":500,"cost_version":1,"billing_version":1,"currency":"CNY","cost_rates":[1,1,1,1],"billing_rates":[1,1,1,1],"enabled":true},200);
+        req!("PUT","bindings",{"team_id":t,"route_id":route["id"],"model":model["id"],"group_key":"domestic_default","enabled":true},200);
+    }
+    assert_eq!(
+        req!("GET", "bindings", null, 200).as_array().unwrap().len(),
+        2
+    );
+    assert!(!req!("GET", "credentials", null, 200)
+        .to_string()
+        .contains("synthetic"));
+    let codes = format!("{base}/codes");
+    let first = req!("POST",&codes,{"max_uses":2,"expires_in_hours":2},200);
+    let second = req!("POST",&codes,{"rotate":true},200);
+    let list = req!("GET", &codes, null, 200);
+    assert!(!list.to_string().contains(first["code"].as_str().unwrap()));
+    assert!(!list.to_string().contains("code_hash"));
+    assert!(list
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|x| x["id"] == first["id"] && !x["revoked_at"].is_null()));
+    req!(
+        "DELETE",
+        format!("{codes}/{}", second["id"].as_str().unwrap()),
+        null,
+        204
+    );
+    let members = format!("{base}/members");
+    assert_eq!(
+        req!("POST",&members,{"identifier":"new@example.com"},200)["status"],
+        "invited"
+    );
+    assert!(req!("GET", "invites", null, 200)
+        .to_string()
+        .contains("new@example.com"));
+    req!("DELETE","invites",{"identifier":"new@example.com"},204);
+    assert_eq!(
+        req!("POST",&members,{"identifier":"demo@example.com","role":"owner"},200)["status"],
+        "added"
+    );
+    let user = format!("{members}/{uid}");
+    let team_id = t.parse::<Uuid>()?;
+    let stream = gateway
+        .runtime()
+        .admit(team_id, uid, 4, 10, std::time::Instant::now())
+        .unwrap();
+    req!("PATCH",&user,{"gateway_disabled":true,"member_note":"test"},200);
+    assert!(stream.token().is_cancelled());
+    assert!(req!("GET", "members", null, 200)
+        .to_string()
+        .contains("demo@example.com"));
+    req!("PATCH",&user,{"role":"admin"},409);
+    req!("POST",&members,{"identifier":"demo@example.com","role":"member"},409);
+    req!("DELETE", &user, null, 409);
+    req!("POST",&members,{"identifier":"tmp@example.com","invite_if_unregistered":false},404);
+    req!("POST",&members,{"identifier":"tmp@example.com"},200);
+    let g = h.email_login("tmp@example.com").await;
+    let other = g["user"]["id"].as_str().unwrap().parse::<Uuid>()?;
+    let stream = gateway
+        .runtime()
+        .admit(team_id, other, 4, 10, std::time::Instant::now())
+        .unwrap();
+    sqlx::query("INSERT INTO llm_usage_daily(team_id,user_id,usage_day,model_id,cost_micro_cny) VALUES($1,$2,current_date,'demo',42)").bind(team_id).bind(other).execute(p).await?;
+    req!("DELETE", format!("{members}/{other}"), null, 204);
+    assert!(stream.token().is_cancelled());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT cost_micro_cny FROM llm_usage_daily WHERE team_id=$1 AND user_id=$2"
+        )
+        .bind(team_id)
+        .bind(other)
+        .fetch_one(p)
+        .await?,
+        42
+    );
+    req!("POST","console-accounts",{"username":"root2","password":PW,"team_id":t,"role":"super_admin"},403);
+    let account =
+        req!("POST","console-accounts",{"username":"tenant","password":PW,"team_id":t},200);
+    let (old_cookie, _) = login(app, "tenant").await;
+    req!("PATCH",&base,{"archived":true},200);
+    let old_status = call(app, "GET", "/api/session", &old_cookie, "", Value::Null)
+        .await
+        .status();
+    let denied = call(
+        app,
+        "POST",
+        "/api/login",
+        "",
+        "login",
+        json!({"username":"tenant","password":PW}),
+    )
+    .await;
+    req!("PATCH",&base,{"archived":false},200);
+    let restored = call(app, "GET", "/api/session", &old_cookie, "", Value::Null)
+        .await
+        .status();
+    assert_eq!(
+        [old_status, denied.status(), restored],
+        [S::UNAUTHORIZED; 3]
+    );
+    assert!(denied.headers().get("set-cookie").is_none());
+    let (cookie, _) = login(app, "tenant").await;
+    let accounts = req!("GET", "console-accounts", null, 200);
+    assert!(!accounts.to_string().contains("password"));
+    let root = accounts
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["role"] == "super_admin")
+        .unwrap();
+    req!("PATCH",format!("console-accounts/{}",root["id"].as_str().unwrap()),{"status":"disabled"},403);
+    let a = format!("console-accounts/{}", account["id"].as_str().unwrap());
+    req!("PATCH",&a,{"password":"weak"},400);
+    req!("PATCH",&a,{"password":"Other-pass-123456789!","unlock":true},200);
+    assert_eq!(
+        call(app, "GET", "/api/session", &cookie, "", Value::Null)
+            .await
+            .status(),
+        S::UNAUTHORIZED
+    );
+    req!("PATCH",&a,{"password":PW},200);
+    let (cookie, _) = login(app, "tenant").await;
+    req!("PATCH",&a,{"status":"disabled"},200);
+    assert_eq!(
+        call(app, "GET", "/api/session", &cookie, "", Value::Null)
+            .await
+            .status(),
+        S::UNAUTHORIZED
+    );
+    let token = req!("POST","publisher-tokens",{"team_slug":"clinic","note":"ci"},200);
+    let tokens = req!("GET", "publisher-tokens", null, 200).to_string();
+    assert!(!tokens.contains(token["token"].as_str().unwrap()) && !tokens.contains("hash"));
+    req!(
+        "DELETE",
+        format!("publisher-tokens/{}", token["id"].as_str().unwrap()),
+        null,
+        204
+    );
+    sqlx::query(
+        "INSERT INTO skills(name,description,created_at,team_id) VALUES('example','demo',now(),$1)",
+    )
+    .bind(t.parse::<Uuid>()?)
+    .execute(p)
+    .await?;
+    sqlx::query("INSERT INTO skill_versions(skill_name,version,sha256,size,signature,key_id,source_commit,bundle,published_at) VALUES('example','1','sha',1,'sig','key','commit','x',now())").execute(p).await?;
+    req!("PATCH","skills/example",{"policy":"required","version":"1","yank":true,"reason":"old"},200);
+    let skills = req!("GET", "skills", null, 200);
+    assert_eq!(skills[0]["policy"], "required");
+    assert_eq!(skills[0]["versions"][0]["yanked"], true);
+    req!("PATCH","skills/example",{"version":"1","yank":false},200);
+    let logs = req!("GET", "audit-logs?limit=100", null, 200).to_string();
+    assert!(
+        logs.contains("operator")
+            && !logs.contains(PW)
+            && !logs.contains(token["token"].as_str().unwrap())
+    );
     Ok(())
 }
