@@ -1,191 +1,1504 @@
-const $ = s => document.querySelector(s)
-const main = $('main'), login = $('#login'), editor = $('#editor'), dialog = $('dialog')
-let session, page, cache = {}, generation = 0
-const el = (tag,text) => {const n=document.createElement(tag); if(text!=null)n.textContent=text;return n}
-const button=(name,action)=>{const b=el('button',name);b.type='button';b.onclick=action;return b}
-function message(text){$('#notice').textContent=text; if(dialog.open)editor.querySelector('output').textContent=text}
-window.onunhandledrejection=e=>message(e.reason.message || '操作失败')
-async function api(path, method='GET', data){
- const file=data instanceof File
- const r=await fetch('/api/'+path,{method,headers:{'X-Console-CSRF':session?.csrf||'login','Content-Type':file?data.type||'application/octet-stream':'application/json'},body:file?data:JSON.stringify(data)})
- if(!r.ok){
-  if(r.status===401 && session)location.reload()
-  throw Error(({400:'请检查填写内容',401:'账号或验证信息有误',403:'请重新登录',404:'未找到资源',409:'记录已变化',413:'文件过大',415:'仅支持 PNG、JPEG、WebP',429:'请求过多，请稍后重试'})[r.status]||'操作失败')
- }
- return r.status===204?null:r.json()
+"use strict";
+const $ = (s) => document.querySelector(s),
+  main = $(".pane-inner"),
+  dialog = $("dialog"),
+  editor = $("#editor"),
+  login = $("#login");
+let session,
+  keys,
+  seq = 0,
+  cache = {},
+  page = 0,
+  team = "",
+  tab = 0,
+  archived = false,
+  timer;
+function n(tag, cls, ...children) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  e.append(...children.flat().filter((c) => c != null));
+  return e;
 }
-async function enter(passkey){
- const form=new FormData(login)
- const data={username:form.get('username'),password:form.get('password')}
- if(passkey){
-  const start=await api('passkey/start','POST',{username:data.username})
-  const publicKey=PublicKeyCredential.parseRequestOptionsFromJSON(start.publicKey)
-  data.assertion=(await navigator.credentials.get({publicKey})).toJSON()
-  data.password=''
- }
- await api('login','POST',data); location.reload()
+const icon = (k) =>
+  $("#icons")
+    .content.querySelector('[data-icon="' + k + '"]')
+    .cloneNode(true);
+const box = (cls, ...c) => n("div", cls, ...c),
+  row = (...c) => box("row", ...c),
+  stack = (...c) => box("stack", ...c),
+  muted = (t) => n("small", "muted", t);
+function btn(t, fn, c = "btn btn-sm", i) {
+  const b = n("button", c, i ? icon(i) : null, t);
+  b.type = "button";
+  b.addEventListener("click", async () => {
+    b.disabled = true;
+    try {
+      await fn();
+    } finally {
+      b.disabled = false;
+    }
+  });
+  return b;
 }
-login.onsubmit=e=>{e.preventDefault();return enter(false)}
-$('#pass').onclick=()=>enter(true)
-async function enroll(){
- const start=await api('passkey/register','POST',null)
- const publicKey=PublicKeyCredential.parseCreationOptionsFromJSON(start.publicKey)
- await api('passkey/register','POST',(await navigator.credentials.create({publicKey})).toJSON())
- message('已添加通行密钥')
-}
-const names={bills:'机构账单',teams:'组织图标',members:'成员',endpoints:'上游接入',credentials:'密钥',routes:'路由',grants:'白名单',models:'模型',bindings:'模型绑定',budgets:'预算',fx:'月汇率',pending:'待对账'}
-const fields={
- endpoints:'vendor base_url protocol region compliance enabled',
- credentials:'endpoint_id key enabled',
- routes:'endpoint_id credential_id group_key enabled',
- grants:'team_id route_id is_exclusive_override enabled',
- models:'public_model_id upstream_model_id display_name supports_thinking group_key context_window max_output_tokens cost_version billing_version currency cost_rates billing_rates enabled',
- bindings:'team_id route_id model group_key enabled',
- budgets:'team_id scope subject period cap_micro',
- fx:'month_start currency cny_micro_per_unit',
- members:'member_note', pending:'input output read write'
-}
-const labels={team_id:'机构',name:'名称',role:'角色',member_note:'成员备注',vendor:'厂商',base_url:'接入地址',protocol:'协议',region:'地区',compliance:'合规标记',enabled:'启用',key:'新密钥',key_hint:'密钥提示',endpoint_id:'接入点',credential_id:'密钥',route_id:'路由',group_key:'分组',is_exclusive_override:'专属优先',public_model_id:'公开模型名',upstream_model_id:'上游模型名',display_name:'显示名',supports_thinking:'推理',model:'模型',context_window:'上下文',max_output_tokens:'输出上限',cost_version:'采购版本',billing_version:'结算版本',currency:'原币',cost_rates:'采购单价',billing_rates:'结算单价',scope:'范围',subject:'对象',period:'周期',cap_micro:'限额（微元）',month_start:'月初',cny_micro_per_unit:'每单位原币折合微元',usage_day:'准入日',model_id:'模型',reserved_micro:'预占（微元）',input:'输入',output:'输出',read:'缓存读取',write:'缓存写入',requests:'请求数',billing_micro_cny:'结算（元）',icon_mode:'图标',icon_preset:'预设'}
-const refs={team_id:'teams',endpoint_id:'endpoints',credential_id:'credentials',route_id:'routes',model:'models'}
-const choices={protocol:['anthropic_messages'],scope:['org','group','model','member'],period:['day','month'],group_key:['domestic_default','overseas_premium']}
-const words={none:'无',preset:'预设',uploaded:'自定义',org:'机构',group:'分组',model:'模型',member:'成员',day:'日',month:'月',domestic_default:'国内',overseas_premium:'海外高级',owner:'所有者',admin:'管理员'}
-const uuid=/^[a-f0-9]{8}-[a-f0-9-]{27}$/i
-function title(r){
- if(!r)return '—'
- if(r.route_id===undefined && r.credential_id)return show('endpoint_id',r.endpoint_id)+' · '+show('credential_id',r.credential_id)+' · '+show('group_key',r.group_key)
- return r.name||r.display_name||r.key_hint||r.vendor+' · '+r.region
-}
-function show(k,v){
- if(typeof v==='boolean')return v?'已启用':'未启用'
- if(k==='billing_micro_cny')return (v/1e6).toFixed(6)
- if(k==='subject'&&uuid.test(v))return cache.members?.find(x=>x.user_id===v)?.member_note||'未备注成员'
- if(refs[k]&&uuid.test(v))return title(cache[refs[k]]?.find(x=>x.id===v))
- return Object.hasOwn(words,v)?words[v]:v??'—'
-}
-function select(pairs){
- const s=el('select');for(const [key,text] of pairs)s.add(new Option(text,key));return s
-}
-function table(rows,cols,actions){
- if(!rows.length){main.append(el('p','暂无记录'));return}
- const t=el('table'),head=t.insertRow()
- for(const k of cols)head.append(el('th',labels[k]))
- if(actions)head.append(el('th','操作'))
- for(const r of rows){
-  const line=t.insertRow()
-  for(const k of cols)line.insertCell().textContent=show(k,r[k])
-  if(actions)actions(r,line.insertCell())
- }
- main.append(t)
-}
-function field(k,n){const l=el('label',labels[k]||k);l.append(n);editor.append(l);return n}
-function edit(row){
- const section=page
- editor.replaceChildren(el('h1',names[section]))
- const values={...row},controls={}
- for(const k of fields[section].split(' ')){
-  let n=el('input')
-  if(refs[k])n=select(cache[refs[k]].map(r=>[r.id,title(r)]))
-  else if(choices[k])n=select(choices[k].map(x=>[x,show(k,x)]))
-  else if(['enabled','is_exclusive_override','supports_thinking'].includes(k)){n.type='checkbox';n.checked=!!row?.[k]}
-  else if(k==='key')n.type='password'
-  else if(k==='month_start')n.type='date'
-  else if(k.endsWith('_rates'))n.placeholder='输入,缓存读,缓存写,输出（微单位/百万）'
-  else if(['input','output','read','write','context_window','max_output_tokens','cost_version','billing_version','cap_micro','cny_micro_per_unit'].includes(k)){n.type='number';n.min=0;n.value=0}
-  if(row?.[k]!=null)n.value=row[k]
-  n.required=n.type!=='checkbox' && k!=='subject' && k!=='member_note' && !(row&&k==='key')
-  controls[k]=field(k,n)
- }
- if(section==='budgets'){
-  const refresh=()=>{
-   const s=controls.scope.value
-   const opts=s==='member'?cache.members.filter(m=>m.team_id===controls.team_id.value).map(m=>[m.user_id,m.member_note||m.display_name||'未备注成员']):s==='model'?cache.models.map(m=>[m.public_model_id,m.display_name]):s==='group'?choices.group_key.map(x=>[x,show('group_key',x)]):[['','全部']]
-   const n=select(opts);n.required=s!=='org';if(row&&row.scope===s)n.value=row.subject
-   controls.subject.replaceWith(n);controls.subject=n
+const add = (t, f) => btn(t, f, "btn btn-primary", "Plus");
+function message(t) {
+  const o = dialog.open ? editor.querySelector("output") : $("output.toast");
+  o.textContent = t;
+  if (!dialog.open) {
+    clearTimeout(timer);
+    o.classList.add("show");
+    timer = setTimeout(() => o.classList.remove("show"), 4500);
   }
-  controls.scope.onchange=controls.team_id.onchange=refresh;refresh()
- }
- if(row)for(const k of ({bindings:['team_id','model','route_id'],budgets:['team_id','scope','subject','period'],grants:['team_id','route_id']})[section]||[])controls[k].disabled=true
- finish(async()=>{
-  for(const [k,n] of Object.entries(controls)){
-   values[k]=n.type==='checkbox'?n.checked:n.type==='number'?Number(n.value):k.endsWith('_rates')?n.value.split(',').map(Number):n.value
+}
+window.addEventListener("unhandledrejection", (e) => {
+  e.preventDefault();
+  message(e.reason.message || "操作失败");
+});
+const strength = "密码须为 16–256 位，含字母、数字和符号，不能包含账号名";
+async function api(path, method = "GET", data) {
+  const file = data instanceof File;
+  const r = await fetch("/api/" + path, {
+    method,
+    cache: "no-store",
+    headers: {
+      "X-Console-CSRF": session?.csrf || "login",
+      "Content-Type": file ? data.type : "application/json",
+    },
+    body: file ? data : JSON.stringify(data),
+  });
+  if (!r.ok) {
+    if (r.status === 401 && session) {
+      sessionStorage.removeItem("signed");
+      location.reload();
+    }
+    const err = await r.text();
+    if (r.status === 409 && path.endsWith("/members"))
+      throw Error("预邀请已被占用，或该成员是最后一名所有者");
+    if (err.includes("strong_password_required")) throw Error(strength);
+    if (err.includes("team_code_pepper_unavailable"))
+      throw Error("服务尚未配置邀请码密钥");
+    throw Error(
+      {
+        400: file
+          ? "请检查图片格式和尺寸（最大 2048 × 2048）"
+          : "请检查输入格式与关联配置",
+        401: "账号或密码错误，请重新登录",
+        403: "没有操作权限，请检查登录状态",
+        404: "记录不存在或组织已归档",
+        409: path.includes("/members")
+          ? "不能移除或降级最后一名所有者，请检查成员状态"
+          : path === "admin/teams"
+            ? "组织标识已占用"
+            : "记录冲突或仍被引用",
+        413: "图片过大，请压缩后重试",
+        415: "仅支持 PNG、JPEG、WebP",
+        429: "尝试过多，请稍后再试",
+      }[r.status] || "请求失败，请稍后重试",
+    );
   }
-  if(section==='pending'&&!confirm('按填写用量核销？'))return false
-  await api('admin/'+section,'PUT',values)
- })
+  return r.status === 204 ? null : r.json();
 }
-function finish(save){
- editor.append(el('output'),el('button','保存'),button('取消',()=>dialog.close()))
- editor.onsubmit=async e=>{e.preventDefault();if(await save()===false)return;dialog.close();await openPage(page)}
- dialog.showModal()
+const admin = (k, ...args) => api("admin/" + k, ...args),
+  put = (k, v) => admin(k, "PUT", v);
+async function enter(passkey) {
+  const data = Object.fromEntries(new FormData(login));
+  if (passkey) {
+    const start = await api("passkey/start", "POST", {
+      username: data.username,
+    });
+    data.assertion = (
+      await navigator.credentials.get({
+        publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(
+          start.publicKey,
+        ),
+      })
+    ).toJSON();
+    data.password = "";
+  }
+  await api("login", "POST", data);
+  sessionStorage.setItem("signed", "1");
+  location.reload();
 }
-function icon(r){
- const path='admin/icons/'+r.id
- editor.replaceChildren(el('h1',r.name))
- if(r.icon_mode==='uploaded'){const img=el('img');img.src='/api/'+path;editor.append(img)}
- const preset=field('图标',select(Object.entries({none:'无',building:'楼宇',hospital:'医院',flask:'实验室',graduation:'学校',briefcase:'公文包',shield:'盾牌',globe:'地球',cpu:'芯片',stethoscope:'听诊器',sparkles:'星光',uploaded:'上传图片'})))
- preset.value=r.icon_preset||r.icon_mode
- const f=field('PNG / JPEG / WebP',el('input'));f.type='file';f.accept='image/png,image/jpeg,image/webp'
- f.onchange=()=>{preset.value='uploaded'}
- finish(async()=>{
-  if(preset.value==='uploaded'&&!f.files.length)throw Error('请选择图片')
-  await api(path,'PUT',preset.value==='uploaded'?f.files[0]:preset.value==='none'?{icon_mode:'none'}:{icon_mode:'preset',icon_preset:preset.value})
- })
+login.addEventListener("submit", (e) => {
+  e.preventDefault();
+  enter(false);
+});
+$("#pass").addEventListener("click", () => enter(true));
+async function enroll() {
+  const start = await api("passkey/register", "POST", null);
+  const publicKey = PublicKeyCredential.parseCreationOptionsFromJSON(
+    start.publicKey,
+  );
+  await api(
+    "passkey/register",
+    "POST",
+    (await navigator.credentials.create({ publicKey })).toJSON(),
+  );
+  message("已添加通行密钥");
 }
-async function bills(){
- const bar=el('div');bar.className='bar';main.append(bar)
- const org=select(session.team_id?[[session.team_id,'本机构']]:cache.teams.map(t=>[t.id,t.name]))
- const month=el('input');month.type='month';month.value=new Date(Date.now()+8*3600000).toISOString().slice(0,7)
- const period=select([['month','月汇总'],['day','日明细']])
- const url=()=>'/bills/'+org.value+'?month='+month.value+'&period='+period.value
- let version=0
- async function load(){
-  const v=++version
-  main.querySelectorAll('p,table').forEach(n=>n.remove())
-  if(!org.value||!month.value)return
-  const rows=await api(url().slice(1))
-  if(v!==version||!bar.isConnected)return
-  main.append(el('p','合计 ¥ '+(rows.reduce((a,r)=>a+r.billing_micro_cny,0)/1e6).toFixed(6)))
-  table(rows,['period','member_note','model','requests','billing_micro_cny'])
- }
- bar.append(org,month,period)
- bar.onchange=load
- for(const fmt of ['xlsx','csv'])bar.append(button('导出 '+fmt.toUpperCase(),()=>location.assign('/api'+url()+'&format='+fmt)))
- await load()
+const pages = [
+  "组织管理",
+  "上游渠道与路由",
+  "模型目录与定价",
+  "全平台账单与对账",
+  "平台插件与令牌",
+  "控制台账号与安全",
+];
+const tabs = [
+  "概览与图标",
+  "成员与邀请码",
+  "路由与模型授权",
+  "预算与限额",
+  "账单与对账",
+  "只读账号与插件",
+];
+const brand = () =>
+  box(
+    "rail-brand",
+    n("span", "brand-mark", "A"),
+    stack(
+      box("rail-brand-title", "AgenTeam"),
+      box("rail-brand-host", "机构管理平台"),
+    ),
+  );
+const bindKey = () =>
+  keys ? btn("绑定通行密钥", enroll, "btn", "KeyRound") : null;
+async function init() {
+  keys =
+    (await api("features")).passkeys &&
+    window.PublicKeyCredential?.parseRequestOptionsFromJSON &&
+    window.PublicKeyCredential?.parseCreationOptionsFromJSON;
+  $("#pass").hidden = !keys;
+  if (sessionStorage.getItem("signed"))
+    try {
+      session = await api("session");
+    } catch {
+      sessionStorage.removeItem("signed");
+    }
+  if (!session) {
+    $(".login-screen").hidden = false;
+    return;
+  }
+  const exit = btn(
+    "退出",
+    async () => {
+      await api("session", "DELETE");
+      sessionStorage.removeItem("signed");
+      location.reload();
+    },
+    "btn btn-sm",
+    "LogOut",
+  );
+  $(".console-shell").hidden = false;
+  if (session.team_id != null) {
+    main.append(
+      box("viewer-topbar", brand(), row(bindKey(), exit)),
+      head("机构账单"),
+      bills(session.team_id),
+    );
+    return;
+  }
+  const rail = n("nav", "left-rail", brand());
+  for (const [title, ids] of [
+    ["组织工作台", [0]],
+    ["模型网关", [1, 2]],
+    ["财务与平台", [3, 4, 5]],
+  ]) {
+    rail.append(
+      box(
+        "rail-group",
+        box("rail-group-label", title),
+        ids.map((i) =>
+          btn(
+            row(
+              icon(
+                [
+                  "Building2",
+                  "Route",
+                  "Layers",
+                  "Wallet",
+                  "Package",
+                  "ShieldCheck",
+                ][i],
+              ),
+              pages[i],
+            ),
+            () => go(i),
+            "rail-nav-btn",
+          ),
+        ),
+      ),
+    );
+  }
+  rail.append(box("rail-footer", row(box("actor-chip", "总控管理员"), exit)));
+  $(".console-shell").prepend(rail);
+  await render();
 }
-async function openPage(k){
- const v=++generation;page=k;message('')
- for(const b of $('nav').children)b.classList.toggle('active',b.textContent===names[k])
- main.replaceChildren(el('h1',names[k]))
- if(!session.team_id){
-  const data=await Promise.all(['teams','members','endpoints','credentials','routes','models',k].filter((x,i,l)=>x!=='bills'&&l.indexOf(x)===i).map(async x=>[x,await api('admin/'+x)]))
-  if(v!==generation)return
-  cache=Object.fromEntries(data)
- }
- if(k==='bills')return bills()
- if(!['teams','members','pending'].includes(k))main.append(button('新增',()=>edit(null)))
- const cols=Object.keys(cache[k][0]||{}).filter(s=>labels[s])
- table(cache[k],cols,(r,cell)=>{
-  if(k==='teams'){cell.append(button('设置图标',()=>icon(r)));return}
-  if(k==='fx')return
-  cell.append(button(k==='pending'?'核销':'编辑',()=>edit(r)))
-  if(k==='members'&&!r.enabled){cell.append(button('恢复',async()=>{await api('admin/members','PUT',{team_id:r.team_id,user_id:r.user_id,restore:true});await openPage(k)}));return}
-  const action=k==='pending'?'释放预占':k==='members'?'停用网关':'删除'
-  cell.append(button(action,async()=>{
-   if(!confirm('确认'+action+'？'))return
-   await api('admin/'+k,k==='pending'?'PUT':'DELETE',k==='pending'?{id:r.id,release:true}:r)
-   await openPage(k)
-  }))
- })
+const head = (t, ...b) => box("page-head", n("h1", "page-title", t), row(...b));
+const panel = (t, b, ...c) =>
+  box(
+    "card card-pad stack",
+    box("card-head", n("h2", "card-title", t), b),
+    ...c,
+  );
+const badge = (v, t = "已启用", f = "已停用") =>
+  n("span", "badge " + (v ? "badge-ok" : "badge-neutral"), v ? t : f);
+function table(h, rows) {
+  if (!rows.length) return box("muted", "暂无记录");
+  const tr = (cells, tag) =>
+    n(
+      "tr",
+      "",
+      cells.map((x) => n(tag, "", x ?? "—")),
+    );
+  return box(
+    "scroll",
+    n(
+      "table",
+      "data-table",
+      n("thead", "", tr(h.split(" "), "th")),
+      n(
+        "tbody",
+        "",
+        rows.map((r) => tr(r, "td")),
+      ),
+    ),
+  );
 }
-async function init(){
- const capabilities=await api('features')
- const keys=capabilities.passkeys && window.PublicKeyCredential?.parseRequestOptionsFromJSON && window.PublicKeyCredential?.parseCreationOptionsFromJSON
- $('#pass').hidden=!keys
- try{session=await api('session')}catch{login.hidden=false;return}
- login.hidden=true;$('#layout').hidden=false
- if(keys)$('#account').append(button('添加通行密钥',enroll))
- $('#account').append(button('退出',async()=>{await api('session','DELETE');location.reload()}))
- for(const k of session.team_id?['bills']:Object.keys(names))$('nav').append(button(names[k],()=>openPage(k)))
- await openPage('bills')
+function input(type = "text", value = "", required = true) {
+  const x = n("input", "input");
+  x.type = type;
+  x.value = value ?? "";
+  x.required = required;
+  if (type === "number") {
+    x.min = 0;
+    x.step = 1;
+  }
+  return x;
 }
-init()
+const num = (v) => input("number", v);
+function amount(v) {
+  const x = num(v == null ? "" : v / 1e6);
+  x.step = "0.000001";
+  x.max = 9007199254;
+  return x;
+}
+function micro(x) {
+  const v = Math.round(Number(x.value) * 1e6);
+  if (!Number.isSafeInteger(v)) throw Error("金额过大");
+  return v;
+}
+const money = (v) =>
+  "¥ " +
+  (v / 1e6).toLocaleString("zh-CN", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 6,
+  });
+const field = (t, x) => n("label", "form-field", t, x);
+const pair = (...a) => box("two-col-grid", ...a);
+function select(opts, v) {
+  const s = n("select", "select");
+  for (const [k, t] of opts) s.add(new Option(t, k));
+  if (v != null) s.value = v;
+  return s;
+}
+function check(t, v = false) {
+  const x = input("checkbox", "", false);
+  x.className = "";
+  x.checked = v;
+  return n("label", "row", x, t);
+}
+const checked = (l) => l.firstChild.checked;
+const date = (s) => (s ? new Date(s).toLocaleString("zh-CN") : "—");
+const teamName = (id) => cache.teams.find((t) => t.id === id)?.name || "平台";
+const member = (m) =>
+  m.member_note || m.display_name || m.identifier || "未备注成员";
+const scoped = (k, id = team) =>
+  cache[k].filter((x) => !id || x.team_id === id);
+const teamSelect = () =>
+  select(cache.teams.filter((t) => !t.archived_at).map((t) => [t.id, t.name]));
+const details = (title, ...c) =>
+  n("details", "", n("summary", "", title), stack(...c));
+function drawer(title, body, save, label = "保存") {
+  const submit = n("button", "btn btn-primary", label),
+    close = btn("关闭", () => dialog.close());
+  editor.replaceChildren(
+    box("drawer-head", n("h2", "drawer-title", title), close),
+    box("drawer-body", body),
+    box("drawer-foot", n("output", "output"), save ? submit : null),
+  );
+  editor.onsubmit = async (e) => {
+    e.preventDefault();
+    if (!save || submit.disabled) return;
+    submit.disabled = close.disabled = true;
+    dialog.oncancel = (e) => e.preventDefault();
+    try {
+      const result = await save();
+      if (result === false) return;
+      dialog.close();
+      if (result?.secret) reveal(result.secret);
+      await render();
+    } finally {
+      submit.disabled = close.disabled = false;
+      dialog.oncancel = null;
+    }
+  };
+  if (!dialog.open) dialog.showModal();
+}
+dialog.addEventListener("close", () => {
+  if (!dialog.open) {
+    editor.replaceChildren();
+    editor.onsubmit = null;
+  }
+});
+function reveal(s) {
+  drawer(
+    "仅显示一次",
+    box(
+      "secret-reveal stack",
+      box("secret-code", s),
+      btn(
+        "复制",
+        async () => {
+          await navigator.clipboard.writeText(s);
+          message("已复制");
+        },
+        "btn",
+        "Copy",
+      ),
+    ),
+  );
+}
+function action(t, k, v, method = "PATCH", question) {
+  return btn(t, async () => {
+    if (question && !confirm(question)) return;
+    await admin(k, method, v);
+    await render();
+  });
+}
+function go(i, id = "", index = 0) {
+  page = i;
+  team = id;
+  tab = index;
+  return render();
+}
+async function render() {
+  const ticket = ++seq;
+  main.replaceChildren(muted("正在加载…"));
+  document
+    .querySelectorAll(".rail-nav-btn")
+    .forEach((b, i) => b.classList.toggle("active", i === page));
+  const path = "teams/" + team;
+  const list = team
+    ? [
+        [],
+        ["members", "invites", "codes"],
+        ["endpoints", "credentials", "routes", "models", "grants", "bindings"],
+        ["budgets", "models", "members", "routes"],
+        ["pending"],
+        ["console-accounts", "skills", "publisher-tokens"],
+      ][tab]
+    : [
+        ["routes", "endpoints", "credentials", "models"],
+        ["endpoints", "credentials", "routes"],
+        ["models"],
+        ["pending", "fx"],
+        ["skills", "publisher-tokens"],
+        ["console-accounts", "audit-logs"],
+      ][page];
+  const entries = await Promise.all(
+    ["teams", ...list].map(async (k) => [
+      k,
+      await admin(
+        k === "teams"
+          ? "teams?include_archived=true"
+          : k === "codes"
+            ? path + "/codes"
+            : k,
+      ),
+    ]),
+  );
+  if (ticket !== seq) return;
+  cache = Object.fromEntries(entries);
+  main.replaceChildren();
+  if (team) {
+    const t = cache.teams.find((x) => x.id === team);
+    if (!t) return go(0);
+    main.append(
+      btn("‹ 组织管理", () => go(0), "bc-back"),
+      box(
+        "org-hero",
+        row(
+          emblem(t),
+          n("h1", "page-title", t.name),
+          n("span", "org-slug-pill", t.slug),
+          badge(!t.archived_at, "活跃", "已归档"),
+        ),
+      ),
+      box(
+        "subtabs",
+        tabs.map((x, i) =>
+          btn(
+            x,
+            () => go(0, t.id, i),
+            "subtab-btn" + (i === tab ? " active" : ""),
+          ),
+        ),
+      ),
+    );
+    [overview, members, grants, budgets, finance, security][tab](t);
+  } else [organizations, channels, models, finance, plugins, security][page]();
+}
+
+const presets = {
+  building: "Building2",
+  hospital: "Hospital",
+  flask: "FlaskConical",
+  graduation: "GraduationCap",
+  briefcase: "Briefcase",
+  shield: "Shield",
+  globe: "Globe",
+  cpu: "Cpu",
+  stethoscope: "Stethoscope",
+  sparkles: "Sparkles",
+};
+function emblem(t) {
+  const img = n("img");
+  if (t.icon_mode === "uploaded") img.src = "/api/admin/icons/" + t.id;
+  return box(
+    "org-emblem",
+    img.src ? img : icon(presets[t.icon_preset] || "Building2"),
+  );
+}
+function organizations() {
+  const search = input("search", "", false);
+  search.placeholder = "搜索组织或标识";
+  const filter = select(
+    [
+      ["0", "活跃组织"],
+      ["1", "含已归档"],
+    ],
+    Number(archived),
+  );
+  const list = box("card");
+  function update() {
+    archived = filter.value === "1";
+    list.replaceChildren(
+      table(
+        "组织 成员 语音分钟（日/月） 状态 操作",
+        cache.teams
+          .filter(
+            (t) =>
+              (archived || !t.archived_at) &&
+              (t.name + " " + t.slug)
+                .toLowerCase()
+                .includes(search.value.trim().toLowerCase()),
+          )
+          .map((t) => {
+            const open = () => go(0, t.id);
+            return [
+              btn(
+                row(emblem(t), stack(n("strong", "", t.name), muted(t.slug))),
+                open,
+                "btn org-link",
+              ),
+              t.member_count,
+              t.speech_daily_minutes + " / " + t.speech_monthly_minutes,
+              badge(!t.archived_at, "活跃", "已归档"),
+              btn("管理", open),
+            ];
+          }),
+      ),
+    );
+  }
+  filter.onchange = search.oninput = update;
+  update();
+  main.append(
+    head(
+      pages[0],
+      add("新建组织", () => editOrg()),
+    ),
+    row(search, filter),
+    list,
+  );
+}
+function overview(t) {
+  main.append(
+    panel(
+      "概览与图标",
+      btn("编辑组织", () => editOrg(t)),
+      row(emblem(t), t.name, muted(t.slug)),
+      row(
+        "语音额度",
+        t.speech_daily_minutes + " 分钟 / 日",
+        t.speech_monthly_minutes + " 分钟 / 月",
+      ),
+      muted("创建于 " + date(t.created_at)),
+    ),
+    panel(
+      "组织状态",
+      action(
+        t.archived_at ? "恢复组织" : "归档组织",
+        "teams/" + t.id,
+        { archived: !t.archived_at },
+        "PATCH",
+        t.archived_at ? "确认恢复组织？" : "确认归档组织并注销只读账号会话？",
+      ),
+      badge(!t.archived_at, "活跃", "已归档"),
+    ),
+  );
+}
+const groups = { domestic_default: "国内默认", overseas_premium: "海外高级" };
+const group = (g) => (Object.hasOwn(groups, g) ? groups[g] : g);
+function routeName(r) {
+  return [
+    cache.endpoints.find((e) => e.id === r.endpoint_id)?.vendor,
+    group(r.group_key),
+    cache.credentials.find((c) => c.id === r.credential_id)?.key_hint,
+  ].join(" · ");
+}
+const modelsFor = (r) =>
+  cache.models.filter((m) => m.enabled && m.group_key === r.group_key);
+async function saveRoute(id, r, enabled, exclusive, selected) {
+  const ref = { team_id: id, route_id: r.id };
+  const grant = { ...ref, is_exclusive_override: exclusive, enabled };
+  if (!enabled) await put("grants", grant);
+  for (const m of modelsFor(r))
+    await put("bindings", {
+      ...ref,
+      group_key: r.group_key,
+      model: m.id,
+      enabled: selected.includes(m.id),
+    });
+  if (enabled) await put("grants", grant);
+}
+function editOrg(t) {
+  const name = input("text", t?.name),
+    slug = input(),
+    day = num(t?.speech_daily_minutes ?? 0),
+    month = num(t?.speech_monthly_minutes ?? 0);
+  slug.pattern = "[a-z0-9][a-z0-9\\-]{1,31}";
+  slug.title = "2–32 位小写字母、数字和连字符";
+  const fallback = "org-" + crypto.randomUUID().slice(0, 8);
+  let manual = false;
+  slug.oninput = () => (manual = !!slug.value);
+  name.oninput = () => {
+    if (!manual) {
+      const s = name.value
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-|-$/g, "");
+      slug.value = s.length >= 2 ? s.slice(0, 32) : fallback;
+    }
+  };
+  const file = input("file", "", false);
+  file.accept = "image/png,image/jpeg,image/webp";
+  let preset = t?.icon_preset || (!t ? "building" : null);
+  const tiles = Object.entries(presets).map(([k, i]) => {
+    const radio = input("radio", k, false);
+    radio.name = "preset";
+    radio.checked = preset === k;
+    radio.onchange = () => {
+      preset = k;
+      file.value = "";
+    };
+    const l = n("label", "preset-tile", radio, icon(i));
+    l.title = [
+      "楼宇",
+      "医院",
+      "实验室",
+      "学校",
+      "公文包",
+      "盾牌",
+      "地球",
+      "芯片",
+      "听诊器",
+      "星光",
+    ][Object.keys(presets).indexOf(k)];
+    radio.setAttribute("aria-label", l.title);
+    return l;
+  });
+  const clear = () => {
+    tiles.forEach((l) => (l.firstChild.checked = false));
+    preset = null;
+  };
+  file.onchange = () => {
+    if (file.files.length) clear();
+  };
+  const body = stack(
+    field("组织名称", name),
+    t ? null : field("组织标识 Slug", slug),
+    box("preset-grid-10", tiles),
+    field("上传图标 · PNG / JPEG / WebP", file),
+    btn("清除图标", () => {
+      clear();
+      file.value = "";
+      preset = "none";
+    }),
+    pair(field("语音分钟 / 日", day), field("语音分钟 / 月", month)),
+  );
+  const caps = [amount(), amount()],
+    invite = check("创建后立即生成首枚邀请码", true),
+    routes = [];
+  if (!t) {
+    for (const c of caps) c.required = false;
+    for (const r of cache.routes.filter((r) => r.enabled)) {
+      const l = check(routeName(r) + " · " + modelsFor(r).length + " 个模型");
+      routes.push([r, l]);
+    }
+    body.append(
+      stack(
+        "默认授权路由",
+        routes.length ? routes.map((a) => a[1]) : muted("暂无启用路由"),
+      ),
+      pair(field("日预算（元）", caps[0]), field("月预算（元）", caps[1])),
+      invite,
+    );
+  }
+  drawer(
+    t ? "编辑组织" : "新建组织",
+    body,
+    async () => {
+      const f = file.files[0];
+      if (f && f.size > 2097152) throw Error("图片不能超过 2 MiB");
+      const v = {
+        name: name.value.trim(),
+        speech_daily_minutes: +day.value,
+        speech_monthly_minutes: +month.value,
+      };
+      const id = t
+        ? t.id
+        : (await admin("teams", "POST", { ...v, slug: slug.value })).id;
+      if (t) await admin("teams/" + id, "PATCH", v);
+      team = id;
+      tab = 0;
+      let step = "图标";
+      try {
+        if (f || preset)
+          await put(
+            "icons/" + id,
+            f ||
+              (preset === "none"
+                ? { icon_mode: "none" }
+                : { icon_mode: "preset", icon_preset: preset }),
+          );
+        if (t) return;
+        step = "路由与模型";
+        for (const [r, l] of routes)
+          if (checked(l))
+            await saveRoute(
+              id,
+              r,
+              true,
+              false,
+              modelsFor(r).map((m) => m.id),
+            );
+        step = "预算";
+        for (const [i, c] of caps.entries())
+          if (c.value)
+            await put("budgets", {
+              team_id: id,
+              scope: "org",
+              subject: "",
+              period: ["day", "month"][i],
+              cap_micro: micro(c),
+            });
+        step = "邀请码";
+        if (checked(invite))
+          return {
+            secret: (
+              await admin("teams/" + id + "/codes", "POST", { rotate: false })
+            ).code,
+          };
+      } catch (e) {
+        dialog.close();
+        await render();
+        throw Error("组织已保存，" + step + "未完成。" + e.message);
+      }
+    },
+    t ? "保存" : "创建组织",
+  );
+}
+function grants() {
+  for (const r of cache.routes) {
+    const id = team;
+    const g = scoped("grants").find((x) => x.route_id === r.id);
+    const on = check("授权路由", g?.enabled),
+      exclusive = check("专属优先", g?.is_exclusive_override);
+    const opts = modelsFor(r).map((m) => [
+      m.id,
+      check(
+        m.display_name,
+        scoped("bindings").some(
+          (x) => x.route_id === r.id && x.model === m.id && x.enabled,
+        ),
+      ),
+    ]);
+    on.onchange = () => {
+      if (checked(on)) opts.forEach(([, l]) => (l.firstChild.checked = true));
+    };
+    main.append(
+      panel(
+        routeName(r),
+        btn("保存授权", async () => {
+          await saveRoute(
+            id,
+            r,
+            checked(on),
+            checked(exclusive),
+            opts.filter(([, l]) => checked(l)).map(([id]) => id),
+          );
+          await render();
+          message("授权已保存");
+        }),
+        row(badge(r.enabled), on, exclusive),
+        box(
+          "model-check-grid",
+          opts.map((a) => a[1]),
+        ),
+      ),
+    );
+  }
+  if (!cache.routes.length) main.append(muted("请先创建上游渠道"));
+}
+function members() {
+  const base = "teams/" + team,
+    code = base + "/codes",
+    path = base + "/members";
+  function issue() {
+    const uses = num(1),
+      hours = num(24),
+      note = input("text", "", false),
+      rotate = check("同时吊销全部旧码");
+    uses.min = hours.min = 1;
+    drawer(
+      "签发邀请码",
+      stack(
+        pair(field("使用上限", uses), field("有效小时", hours)),
+        field("备注", note),
+        rotate,
+      ),
+      async () => {
+        if (checked(rotate) && !confirm("确认吊销全部旧码？")) return false;
+        return {
+          secret: (
+            await admin(code, "POST", {
+              max_uses: +uses.value,
+              expires_in_hours: +hours.value,
+              note: note.value,
+              rotate: checked(rotate),
+            })
+          ).code,
+        };
+      },
+      "签发",
+    );
+  }
+  const roles = { member: "成员", admin: "管理员", owner: "所有者" };
+  function edit(m) {
+    const id = input(),
+      role = select(Object.entries(roles), m?.role),
+      note = input("text", m?.member_note, false),
+      invite = check("未注册时预邀为普通成员", true);
+    drawer(
+      m ? "编辑成员" : "添加成员",
+      stack(
+        m ? member(m) : field("手机号或邮箱", id),
+        field("角色", role),
+        field("成员备注", note),
+        m ? null : invite,
+      ),
+      async () => {
+        const v = { role: role.value, member_note: note.value };
+        if (m) return admin(path + "/" + m.user_id, "PATCH", v);
+        const result = await admin(path, "POST", {
+          ...v,
+          identifier: id.value.trim(),
+          invite_if_unregistered: checked(invite),
+        });
+        if (result.status === "invited") {
+          dialog.close();
+          message("已添加预邀请");
+        }
+      },
+    );
+  }
+  main.append(
+    panel(
+      "成员",
+      add("添加成员", () => edit()),
+      table(
+        "成员 账号 角色 网关 操作",
+        scoped("members").map((m) => {
+          const k = path + "/" + m.user_id;
+          return [
+            member(m),
+            m.identifier,
+            roles[m.role],
+            badge(m.enabled),
+            row(
+              btn("编辑", () => edit(m)),
+              action(m.enabled ? "停用" : "恢复", k, {
+                gateway_disabled: m.enabled,
+              }),
+              action("移出", k, undefined, "DELETE", "确认移出成员？"),
+            ),
+          ];
+        }),
+      ),
+    ),
+    panel(
+      "预邀请",
+      null,
+      table(
+        "账号 备注 操作",
+        scoped("invites")
+          .filter((v) => !v.used_at && !v.revoked_at)
+          .map((v) => [
+            v.identifier,
+            v.note,
+            action(
+              "撤回",
+              "invites",
+              { identifier: v.identifier },
+              "DELETE",
+              "撤回预邀请？",
+            ),
+          ]),
+      ),
+    ),
+    panel(
+      "邀请码",
+      add("签发邀请码", issue),
+      table(
+        "前缀 已用/上限 到期 备注 状态",
+        cache.codes.map((c) => [
+          c.code_prefix,
+          c.uses_count + " / " + (c.max_uses ?? "不限"),
+          date(c.expires_at),
+          c.note,
+          c.revoked_at
+            ? "已吊销"
+            : action(
+                "吊销",
+                code + "/" + c.id,
+                undefined,
+                "DELETE",
+                "确认吊销？",
+              ),
+        ]),
+      ),
+    ),
+  );
+}
+function budgets() {
+  const scopes = { org: "机构", group: "分组", model: "模型", member: "成员" };
+  const subjects = {
+    org: [["", "全部"]],
+    group: [
+      ...new Set([
+        ...Object.keys(groups),
+        ...cache.routes.map((r) => r.group_key),
+        ...cache.models.map((m) => m.group_key),
+      ]),
+    ].map((g) => [g, group(g)]),
+    model: cache.models.map((m) => [m.public_model_id, m.display_name]),
+    member: scoped("members").map((m) => [m.user_id, member(m)]),
+  };
+  function edit(b) {
+    const scope = select(Object.entries(scopes), b?.scope),
+      period = select(
+        [
+          ["day", "日"],
+          ["month", "月"],
+        ],
+        b?.period,
+      ),
+      cap = amount(b?.cap_micro);
+    let subject;
+    const slot = box();
+    function update() {
+      subject = select(subjects[scope.value], b?.subject);
+      subject.disabled = !!b;
+      slot.replaceChildren(field("对象", subject));
+    }
+    scope.onchange = update;
+    scope.disabled = period.disabled = !!b;
+    update();
+    drawer(
+      "设置预算",
+      stack(
+        field("范围", scope),
+        slot,
+        pair(field("周期", period), field("预算（元）", cap)),
+      ),
+      () => {
+        if (!subject.value && scope.value !== "org")
+          throw Error("请选择预算对象");
+        return put("budgets", {
+          team_id: team,
+          scope: scope.value,
+          subject: subject.value,
+          period: period.value,
+          cap_micro: micro(cap),
+        });
+      },
+    );
+  }
+  main.append(
+    panel(
+      "预算与限额",
+      add("设置预算", () => edit()),
+      table(
+        "范围 对象 周期 限额 操作",
+        scoped("budgets").map((b) => [
+          scopes[b.scope],
+          subjects[b.scope].find((x) => x[0] === b.subject)?.[1] || "已失效",
+          b.period === "day" ? "日" : "月",
+          money(b.cap_micro),
+          row(
+            btn("编辑", () => edit(b)),
+            remove("budgets", b),
+          ),
+        ]),
+      ),
+    ),
+  );
+}
+
+const remove = (k, v) => action("删除", k, v, "DELETE", "确定删除此配置？");
+const toggle = (k, v) =>
+  action(
+    v.enabled ? "停用" : "启用",
+    k,
+    { ...v, enabled: !v.enabled },
+    "PUT",
+    v.enabled ? "确定停用？" : null,
+  );
+function channels() {
+  function create() {
+    const vendor = input(),
+      url = input("url"),
+      region = input("text", "cn"),
+      compliance = input(),
+      key = input("password"),
+      g = select(Object.entries(groups));
+    url.pattern = "https://.+";
+    drawer(
+      "新建渠道",
+      stack(
+        field("厂商", vendor),
+        field("HTTPS 接入地址", url),
+        pair(field("地区", region), field("合规标记", compliance)),
+        field("API Key", key),
+        field("路由分组", g),
+      ),
+      async () => {
+        const { id: endpoint_id } = await put("endpoints", {
+          vendor: vendor.value,
+          base_url: url.value,
+          region: region.value,
+          compliance: compliance.value,
+          protocol: "anthropic_messages",
+          enabled: true,
+        });
+        let saved = "接入点";
+        try {
+          const { id: credential_id } = await put("credentials", {
+            endpoint_id,
+            key: key.value,
+            enabled: true,
+          });
+          saved += "和密钥";
+          await put("routes", {
+            endpoint_id,
+            credential_id,
+            group_key: g.value,
+            enabled: true,
+          });
+        } catch (e) {
+          dialog.close();
+          await render();
+          throw Error(saved + "已保存，请展开渠道继续配置。" + e.message);
+        }
+      },
+      "创建渠道",
+    );
+  }
+  main.append(head(pages[1], add("新建渠道", create)));
+  for (const e of cache.endpoints) {
+    const creds = cache.credentials.filter((c) => c.endpoint_id === e.id),
+      routes = cache.routes.filter((r) => r.endpoint_id === e.id);
+    const keyName = (id) => creds.find((c) => c.id === id)?.key_hint;
+    function addKey() {
+      const k = input("password");
+      drawer("追加密钥", field("API Key", k), () =>
+        put("credentials", { endpoint_id: e.id, key: k.value, enabled: true }),
+      );
+    }
+    function route(r) {
+      const key = select(
+          creds.map((c) => [c.id, c.key_hint]),
+          r?.credential_id,
+        ),
+        g = select(Object.entries(groups), r?.group_key);
+      key.required = true;
+      g.disabled = !!r;
+      drawer(
+        r ? "切换密钥" : "追加路由",
+        stack(field("密钥", key), field("分组", g)),
+        () =>
+          put("routes", {
+            enabled: true,
+            endpoint_id: e.id,
+            ...r,
+            credential_id: key.value,
+            group_key: r?.group_key || g.value,
+          }),
+      );
+    }
+    main.append(
+      panel(
+        e.vendor,
+        row(badge(e.enabled), toggle("endpoints", e), remove("endpoints", e)),
+        row(e.base_url, muted(e.region + " · " + e.compliance)),
+        details(
+          "密钥与路由（" + creds.length + " / " + routes.length + "）",
+          row(
+            add("追加密钥", addKey),
+            add("追加路由", () => route()),
+          ),
+          table(
+            "密钥 状态 操作",
+            creds.map((c) => [
+              c.key_hint,
+              badge(c.enabled),
+              row(toggle("credentials", c), remove("credentials", c)),
+            ]),
+          ),
+          table(
+            "分组 密钥 状态 操作",
+            routes.map((r) => [
+              group(r.group_key),
+              keyName(r.credential_id),
+              badge(r.enabled),
+              row(
+                btn("切换密钥", () => route(r)),
+                toggle("routes", r),
+                remove("routes", r),
+              ),
+            ]),
+          ),
+        ),
+      ),
+    );
+  }
+}
+const units = ["输入", "缓存读", "缓存写", "输出"];
+function models() {
+  function edit(m) {
+    const body = stack(),
+      fields = {};
+    for (const [k, t, d] of [
+      ["display_name", "显示名称"],
+      ["public_model_id", "公开模型 ID"],
+      ["upstream_model_id", "上游模型 ID"],
+      ["group_key", "分组", Object.entries(groups)],
+      ["context_window", "上下文", 128000],
+      ["max_output_tokens", "输出上限", 8192],
+      ["currency", "原币代码", "CNY"],
+      ["cost_version", "采购版本", 1],
+      ["billing_version", "结算版本", 1],
+    ]) {
+      const x = (fields[k] = Array.isArray(d)
+        ? select(d, m?.[k])
+        : typeof d === "number"
+          ? num(m?.[k] ?? d)
+          : input("text", m?.[k] ?? d));
+      if (k === "group_key" && m) {
+        x.disabled = true;
+        if (!x.value) x.add(new Option(m[k], m[k], true, true));
+      }
+      body.append(field(t, x));
+      if (k === "context_window")
+        body.append(
+          row(
+            ...[128000, 200000, 1000000].map((v) =>
+              btn(v === 1e6 ? "1M" : v / 1000 + "K", () => {
+                x.value = v;
+              }),
+            ),
+          ),
+        );
+    }
+    const thinking = check("支持推理", m?.supports_thinking),
+      enabled = check("启用", m?.enabled ?? true);
+    body.append(row(thinking, enabled));
+    const rates = {};
+    for (const [k, title] of [
+      ["cost_rates", "采购"],
+      ["billing_rates", "结算"],
+    ]) {
+      rates[k] = units.map((_, i) => amount(m?.[k][i]));
+      body.append(
+        title + "价 · 原币 / 百万 Token",
+        box(
+          "price-grid-4",
+          rates[k].map((x, i) => field(units[i], x)),
+        ),
+      );
+    }
+    drawer(m ? "编辑模型" : "新增模型", body, () => {
+      const v = {
+        id: m?.id,
+        supports_thinking: checked(thinking),
+        enabled: checked(enabled),
+      };
+      for (const [k, x] of Object.entries(fields))
+        v[k] = x.type === "number" ? +x.value : x.value.trim();
+      for (const [k, a] of Object.entries(rates)) v[k] = a.map(micro);
+      return put("models", v);
+    });
+  }
+  const price = (a) => a.map((x) => x / 1e6).join(" / ");
+  main.append(
+    head(
+      pages[2],
+      add("新增模型", () => edit()),
+    ),
+    muted("原币 / 百万 Token · 输入 / 缓存读 / 缓存写 / 输出"),
+    box(
+      "card",
+      table(
+        "模型 分组 原币 采购 结算 操作",
+        cache.models.map((m) => [
+          stack(n("strong", "", m.display_name), muted(m.public_model_id)),
+          group(m.group_key),
+          m.currency,
+          price(m.cost_rates),
+          price(m.billing_rates),
+          row(
+            btn("编辑", () => edit(m)),
+            toggle("models", m),
+            remove("models", m),
+          ),
+        ]),
+      ),
+    ),
+  );
+}
+const monthNow = () =>
+  new Date(Date.now() + 28800000).toISOString().slice(0, 7);
+function bills(id) {
+  const org = id ? null : select(cache.teams.map((t) => [t.id, t.name])),
+    month = input("month", monthNow()),
+    period = select([
+      ["month", "月汇总"],
+      ["day", "日明细"],
+    ]);
+  const target = () => id || org.value;
+  const path = () =>
+    "bills/" + target() + "?month=" + month.value + "&period=" + period.value;
+  const result = stack(),
+    bar = row(org, month, period);
+  let version = 0;
+  async function load() {
+    const v = ++version;
+    result.replaceChildren();
+    if (!target() || !month.value) return;
+    const rows = await api(path());
+    if (v !== version) return;
+    result.append(
+      n(
+        "h2",
+        "card-title",
+        "合计 " + money(rows.reduce((s, r) => s + r.billing_micro_cny, 0)),
+      ),
+      table(
+        "账期 成员 模型 请求数 结算金额",
+        rows.map((r) => [
+          r.period,
+          r.member_note,
+          r.model,
+          r.requests,
+          money(r.billing_micro_cny),
+        ]),
+      ),
+    );
+  }
+  for (const fmt of ["xlsx", "csv"])
+    bar.append(
+      btn("导出 " + fmt.toUpperCase(), () => {
+        if (target() && month.value)
+          return api("session").then(() =>
+            location.assign("/api/" + path() + "&format=" + fmt),
+          );
+      }),
+    );
+  bar.onchange = load;
+  load();
+  return box("card card-pad stack", bar, result);
+}
+function finance() {
+  if (!team) main.append(head(pages[3]));
+  function settle(r) {
+    const values = units.map(() => num(0));
+    drawer(
+      "按实际 Token 核销",
+      stack(...values.map((x, i) => field(units[i], x))),
+      () =>
+        confirm("确认核销？")
+          ? put("pending", {
+              id: r.id,
+              ...Object.fromEntries(
+                ["input", "read", "write", "output"].map((k, i) => [
+                  k,
+                  +values[i].value,
+                ]),
+              ),
+            })
+          : false,
+    );
+  }
+  main.append(
+    bills(team),
+    panel(
+      "待对账",
+      null,
+      table(
+        "机构 日期 模型 预占 操作",
+        scoped("pending").map((r) => [
+          teamName(r.team_id),
+          r.usage_day,
+          r.model_id,
+          money(r.reserved_micro),
+          row(
+            btn("核销", () => settle(r)),
+            action(
+              "释放",
+              "pending",
+              { id: r.id, release: true },
+              "PUT",
+              "确认释放预占？",
+            ),
+          ),
+        ]),
+      ),
+    ),
+  );
+  if (team) return;
+  function fx() {
+    const month = input("month", monthNow()),
+      currency = input("text", "USD"),
+      value = amount();
+    drawer(
+      "月固定汇率",
+      stack(
+        field("月份", month),
+        field("原币代码", currency),
+        field("1 原币折合人民币（元）", value),
+      ),
+      () =>
+        put("fx", {
+          month_start: month.value + "-01",
+          currency: currency.value.toUpperCase(),
+          cny_micro_per_unit: micro(value),
+        }),
+    );
+  }
+  main.append(
+    panel(
+      "月固定汇率",
+      add("设置汇率", fx),
+      table(
+        "月份 汇率",
+        cache.fx.map((f) => [
+          f.month_start.slice(0, 7),
+          "1 " + f.currency + " = " + f.cny_micro_per_unit / 1e6 + " 元",
+        ]),
+      ),
+    ),
+  );
+}
+function plugins() {
+  if (!team) main.append(head(pages[4]));
+  const policies = {
+    required: "必须安装",
+    recommended: "推荐安装",
+    optional: "可选安装",
+  };
+  function policy(s, path) {
+    const x = select(Object.entries(policies), s.policy);
+    drawer("调整策略", field(s.name, x), () =>
+      admin(path, "PATCH", { policy: x.value }),
+    );
+  }
+  function issue() {
+    const note = input(),
+      org = team ? null : teamSelect(),
+      pub = check("允许公开发布");
+    if (org) org.add(new Option("仅公开发布", ""));
+    drawer(
+      "签发发布令牌",
+      stack(
+        field("备注", note),
+        org ? field("所属机构", org) : null,
+        org ? pub : null,
+      ),
+      async () => {
+        const team_id = team || org.value || null;
+        return {
+          secret: (
+            await admin("publisher-tokens", "POST", {
+              team_id,
+              note: note.value,
+              allow_public: !team_id || checked(pub),
+            })
+          ).token,
+        };
+      },
+      "签发",
+    );
+  }
+  main.append(
+    panel(
+      "插件目录",
+      null,
+      table(
+        "名称 机构 策略 安装设备 版本",
+        cache.skills
+          .filter((s) => !team || s.team_id === team || !s.team_id)
+          .map((s) => {
+            const path = "skills/" + encodeURIComponent(s.name);
+            const editable = !team || s.team_id === team;
+            return [
+              s.name,
+              teamName(s.team_id),
+              editable
+                ? btn(policies[s.policy], () => policy(s, path))
+                : policies[s.policy],
+              s.install_count,
+              details(
+                s.current_version || "无可用版本",
+                ...s.versions.map((v) =>
+                  row(
+                    v.version,
+                    v.yanked ? "已撤回" : "可用",
+                    editable
+                      ? btn(v.yanked ? "恢复" : "撤回", async () => {
+                          const reason = v.yanked
+                            ? undefined
+                            : prompt("撤回原因");
+                          if (!v.yanked && !reason?.trim()) return;
+                          await admin(path, "PATCH", {
+                            version: v.version,
+                            yank: !v.yanked,
+                            reason,
+                          });
+                          await render();
+                        })
+                      : null,
+                  ),
+                ),
+              ),
+            ];
+          }),
+      ),
+    ),
+    panel(
+      "CI 发布令牌",
+      add("签发令牌", issue),
+      table(
+        "备注 机构 公开发布 创建时间 状态",
+        scoped("publisher-tokens").map((t) => [
+          t.note,
+          teamName(t.team_id),
+          t.allow_public ? "允许" : "禁止",
+          date(t.created_at),
+          t.revoked_at
+            ? "已吊销"
+            : action(
+                "吊销",
+                "publisher-tokens/" + t.id,
+                undefined,
+                "DELETE",
+                "确认吊销发布令牌？",
+              ),
+        ]),
+      ),
+    ),
+  );
+}
+function security() {
+  if (!team) main.append(head(pages[5], bindKey()));
+  const k = "console-accounts";
+  function edit(a) {
+    const org = team || a ? null : teamSelect(),
+      name = input(),
+      password = input("password");
+    password.autocomplete = "new-password";
+    password.minLength = 16;
+    password.maxLength = 256;
+    drawer(
+      a ? "重置密码" : "创建只读账号",
+      stack(
+        org ? field("机构", org) : null,
+        a ? a.username : field("账号", name),
+        field("密码", password),
+        muted(strength),
+      ),
+      () =>
+        a
+          ? admin(k + "/" + a.id, "PATCH", { password: password.value })
+          : admin(k, "POST", {
+              team_id: team || org.value,
+              username: name.value,
+              password: password.value,
+            }),
+    );
+  }
+  main.append(
+    panel(
+      "只读账号",
+      add("创建只读账号", () => edit()),
+      table(
+        "账号 机构 状态 操作",
+        scoped(k)
+          .filter((a) => a.role === "org_viewer")
+          .map((a) => {
+            const path = k + "/" + a.id,
+              active = a.status === "active";
+            return [
+              a.username,
+              teamName(a.team_id),
+              badge(active),
+              row(
+                action(active ? "停用" : "启用", path, {
+                  status: active ? "disabled" : "active",
+                }),
+                btn("重置密码", () => edit(a)),
+                action("解锁", path, { unlock: true }),
+              ),
+            ];
+          }),
+      ),
+    ),
+  );
+  if (team) return plugins();
+  main.append(
+    panel(
+      "审计流水",
+      null,
+      table(
+        "时间 操作者 操作 目标",
+        cache["audit-logs"].map((a) => [
+          date(a.created_at),
+          a.username,
+          a.action,
+          JSON.stringify(a.target),
+        ]),
+      ),
+    ),
+  );
+}
+init();
