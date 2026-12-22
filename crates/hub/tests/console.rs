@@ -54,19 +54,8 @@ async fn body(r: Response) -> Value {
     serde_json::from_slice(&to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap()
 }
 async fn login(app: &Router, name: &str) -> (String, String) {
-    let otp = totp_rs::TOTP::new(
-        totp_rs::Algorithm::SHA1,
-        6,
-        0,
-        30,
-        totp_rs::Secret::Encoded(SEED.into()).to_bytes().unwrap(),
-    )
-    .unwrap();
-    if chrono::Utc::now().timestamp() % 30 >= 28 {
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-    }
-    let v = json!({"username":name,"password":PW,"totp":otp.generate_current().unwrap()});
-    let r = call(app, "POST", "/api/login", "", "login", v.clone()).await;
+    let v = json!({"username":name,"password":PW});
+    let r = call(app, "POST", "/api/login", "", "login", v).await;
     assert_eq!(r.status(), S::OK);
     let h = r.headers()["set-cookie"].to_str().unwrap();
     for s in ["Secure", "SameSite=Strict", "HttpOnly", "__Host-"] {
@@ -74,12 +63,34 @@ async fn login(app: &Router, name: &str) -> (String, String) {
     }
     let cookie = h.split(';').next().unwrap().to_owned();
     assert_eq!(
-        call(app, "POST", "/api/login", "", "login", v)
-            .await
-            .status(),
+        call(
+            app,
+            "POST",
+            "/api/login",
+            "",
+            "login",
+            json!({"username":name,"password":"incorrect"})
+        )
+        .await
+        .status(),
         S::UNAUTHORIZED
     );
-    let session = body(call(app, "GET", "/api/session", &cookie, "", Value::Null).await).await;
+    let r = call(app, "GET", "/api/session", &cookie, "", Value::Null).await;
+    assert_eq!(r.status(), S::OK);
+    let session = body(r).await;
+    assert_eq!(
+        call(
+            app,
+            "POST",
+            "/api/login",
+            "",
+            "login",
+            json!({"username":name,"password":PW,"totp":""})
+        )
+        .await
+        .status(),
+        S::OK
+    );
     (cookie, session["csrf"].as_str().unwrap().into())
 }
 #[tokio::test]
@@ -108,10 +119,35 @@ async fn postgres_console_and_private_icon() -> anyhow::Result<()> {
         .unwrap()
         .id;
     let key = MasterKey::from_bytes([91; 32], None);
-    console::create(p, &key, "operator", None, PW, SEED).await?;
-    console::create(p, &key, "viewer", Some(t), PW, SEED).await?;
-    let app = console::router(p.clone(), key, None)?;
+    // Provision through the real binary without a seed, in this test's isolated schema.
+    let created = std::process::Command::new(env!("CARGO_BIN_EXE_hub-admin"))
+        .args(["console-create", "operator"])
+        .env_remove("HUB_CONFIG")
+        .env_remove("HUB_CONSOLE_TOTP")
+        .env_remove("HUB_CONSOLE_KEY_PREV")
+        .env("HUB_CONSOLE_PASSWORD", PW)
+        .env(
+            "HUB_CONSOLE_KEY",
+            "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=",
+        )
+        .env(
+            "HUB_DATABASE_URL",
+            format!("{url}{sep}options=-c%20search_path%3D{schema}"),
+        )
+        .status()?;
+    assert!(created.success());
+    console::create(p, "viewer", Some(t), PW).await?;
+    let app = console::router(p.clone(), MasterKey::from_bytes([92; 32], None), None)?;
     let (admin, csrf) = login(&app, "operator").await;
+    // Simulate an existing admin whose last OTP step would reject a replay.
+    let id =
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM console_accounts WHERE username='operator'")
+            .fetch_one(p)
+            .await?;
+    let sealed = key.encrypt(id, "console-totp", SEED)?;
+    sqlx::query("UPDATE console_accounts SET totp_secret_enc=$1,key_version=$2,nonce=$3,last_step=9223372036854775807 WHERE id=$4")
+        .bind(sealed.ciphertext).bind(sealed.key_version).bind(sealed.nonce.as_slice()).bind(id).execute(p).await?;
+    login(&app, "operator").await;
     let (viewer, vc) = login(&app, "viewer").await;
     let icon = format!("/api/admin/icons/{t}");
     let preset = json!({"icon_mode":"preset","icon_preset":"hospital"});
@@ -259,6 +295,48 @@ async fn postgres_console_and_private_icon() -> anyhow::Result<()> {
         S::OK
     );
     assert_eq!(fetch(tag).await?.status(), S::NOT_MODIFIED);
+    for _ in 0..5 {
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/api/login",
+                "",
+                "login",
+                json!({"username":"viewer","password":"bad"})
+            )
+            .await
+            .status(),
+            S::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            "/api/login",
+            "",
+            "login",
+            json!({"username":"viewer","password":PW})
+        )
+        .await
+        .status(),
+        S::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        call(&app, "GET", "/api/session", &admin, "", Value::Null)
+            .await
+            .status(),
+        S::OK
+    );
+    assert!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM console_audit_log WHERE action='login.denied'"
+        )
+        .fetch_one(p)
+        .await?
+            >= 5
+    );
     for sql in [
         "UPDATE console_audit_log SET action='x'",
         "DELETE FROM console_audit_log",

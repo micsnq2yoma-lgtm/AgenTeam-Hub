@@ -14,14 +14,12 @@ async fn main() -> anyhow::Result<()> {
     let now = chrono::Utc::now();
     match cli.command {
         Command::ConsoleCreate { username, team } => {
-            let key = hub::console::auth_key()?;
+            hub::console::auth_key()?;
             hub::console::create(
                 store.pool(),
-                &key,
                 &username,
                 team,
                 &std::env::var("HUB_CONSOLE_PASSWORD")?,
-                &std::env::var("HUB_CONSOLE_TOTP")?,
             )
             .await?;
         }
