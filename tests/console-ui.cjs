@@ -138,6 +138,17 @@ function inspect() {
         posts = 0,
         previews = 0;
       const org = fixtures.teams[0];
+      const holds = (prefix) =>
+        ["settle", "release"].map((op) => ({
+          id: prefix + "-" + op,
+          team_id: org.id,
+          model_id: prefix + "-" + op,
+          usage_day: "2026-01-01",
+          reserved_micro: 80000,
+        }));
+      let pending = holds("history");
+      const writes = [];
+      p.on("dialog", (d) => d.accept());
       const preview = () => ({
         id: org.id,
         name: org.name,
@@ -154,7 +165,7 @@ function inspect() {
         publisher_count: 2,
         skill_count: 5,
         bundle_count: 6,
-        pending_reconcile: 1,
+        pending_reconcile: 2,
       });
       p.on("pageerror", (e) => issues.add(e.message));
       p.on("console", (e) => {
@@ -228,17 +239,16 @@ function inspect() {
               : [...(deleted ? [] : [org]), archived],
           });
         }
-        if (u.pathname === "/api/admin/pending" && deleted)
-          return r.fulfill({
-            json: [
-              {
-                team_id: "one",
-                model_id: "test",
-                usage_day: "2026-01-01",
-                reserved_micro: 80000,
-              },
-            ],
-          });
+        if (u.pathname === "/api/admin/pending" && deleted) {
+          const req = r.request();
+          if (req.method() === "GET") return r.fulfill({ json: pending });
+          assert.equal(req.method(), "PUT");
+          assert.equal(req.headers()["x-console-csrf"], "mock");
+          const data = req.postDataJSON();
+          writes.push(data);
+          pending = pending.filter((x) => x.id !== data.id);
+          return r.fulfill({ json: {} });
+        }
         if (u.pathname === "/api/admin/audit-logs" && deleted)
           return r.fulfill({
             json: [
@@ -282,6 +292,16 @@ function inspect() {
           .getByText("正在加载…", { exact: true })
           .waitFor({ state: "hidden" });
         await p.waitForLoadState("networkidle");
+        // Measure resting colors, independent of the last click's hover transition.
+        await p.mouse.move(0, 0);
+        await p.evaluate(() =>
+          Promise.allSettled(
+            document
+              .getAnimations()
+              .filter((a) => a instanceof CSSTransition)
+              .map((a) => a.finished),
+          ),
+        );
         for (const width of [1100, 1440]) {
           await p.setViewportSize({
             width,
@@ -459,8 +479,38 @@ function inspect() {
         "‹ 已删除组织",
         "导出 XLSX",
         "导出 CSV",
+        "核销",
+        "释放",
+        "核销",
+        "释放",
       ]);
       await snap("history");
+      async function reconcile(prefix) {
+        const row = (op) =>
+          p.locator("tbody tr").filter({ hasText: prefix + "-" + op });
+        await row("settle").getByRole("button", { name: "核销" }).click();
+        await p.locator("dialog[open] input").first().fill("42");
+        await button("保存").evaluate((b) => {
+          b.click();
+          b.click();
+        });
+        await p.locator("dialog[open]").waitFor({ state: "hidden" });
+        await row("settle").waitFor({ state: "detached" });
+        await row("release")
+          .getByRole("button", { name: "释放" })
+          .evaluate((b) => {
+            b.click();
+            b.click();
+          });
+        await row("release").waitFor({ state: "detached" });
+        await button("导出 CSV").waitFor();
+        assert.deepEqual(writes.splice(0), [
+          { id: prefix + "-settle", input: 42, read: 0, write: 0, output: 0 },
+          { id: prefix + "-release", release: true },
+        ]);
+      }
+      await reconcile("history");
+      await button("‹ 已删除组织").waitFor();
       for (const fmt of ["csv", "xlsx"]) {
         const [download] = await Promise.all([
           p.waitForEvent("download"),
@@ -469,13 +519,43 @@ function inspect() {
         assert.equal(download.suggestedFilename(), "history." + fmt);
         assert.equal(await download.failure(), null);
       }
+      pending = holds("global");
       await p.locator(".rail-nav-btn").nth(3).click();
       await button("导出 CSV").waitFor();
       assert.equal(
         await p.locator(".bill-tools select").first().locator("option").count(),
         0,
       );
+      const hold = p.locator("tbody tr").filter({ hasText: "global-settle" });
+      assert.match(await hold.innerText(), /示例组织/);
+      assert.match(await hold.innerText(), /已删除/);
+      assert.doesNotMatch(await hold.innerText(), /平台/);
+      await p
+        .locator(".toast")
+        .first()
+        .waitFor({ state: "hidden", timeout: 6000 });
+      await snap("global-pending");
+      await reconcile("global");
+      await button("设置汇率").waitFor();
       assert.equal(await button("核销").count(), 0);
+      pending = [{ ...holds("unknown")[0], team_id: "12345678-abcd-9876" }];
+      await p.locator(".rail-nav-btn").nth(3).click();
+      const unknown = p
+        .locator("tbody tr")
+        .filter({ hasText: "unknown-settle" });
+      assert.equal(await unknown.locator("td").first().innerText(), "12345678");
+      for (const [index, name] of [
+        [4, "签发令牌"],
+        [5, "创建只读账号"],
+      ]) {
+        await p.locator(".rail-nav-btn").nth(index).click();
+        await button(name).click();
+        const options = await p
+          .locator("dialog[open] select option")
+          .allTextContents();
+        assert.deepEqual(options, index === 4 ? ["仅公开发布"] : []);
+        await p.keyboard.press("Escape");
+      }
       deleted = false;
       for (mode of ["protected", "old"]) {
         await p.reload();

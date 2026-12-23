@@ -389,7 +389,7 @@ const teamSelect = () =>
   );
 const details = (title, ...c) =>
   n("details", "", n("summary", "", title), stack(...c));
-function drawer(title, body, save, label = "保存") {
+function drawer(title, body, save, label = "保存", afterSave = render) {
   const submit = n("button", "btn btn-primary", label),
     close = btn("关闭", () => dialog.close());
   editor.replaceChildren(
@@ -407,7 +407,7 @@ function drawer(title, body, save, label = "保存") {
       if (result === false) return;
       dialog.close();
       if (result?.secret) reveal(result.secret);
-      await render();
+      await afterSave();
     } finally {
       submit.disabled = close.disabled = false;
       dialog.oncancel = null;
@@ -493,8 +493,19 @@ async function render() {
     ]),
   );
   if (ticket !== seq) return;
-  cache = Object.fromEntries(entries);
-  cache.teams = cache.teams.filter((t) => Boolean(t.deleted_at) === history);
+  const next = Object.fromEntries(entries);
+  next.teams = next.teams.filter((t) => Boolean(t.deleted_at) === history);
+  // Reconciliation may outlive membership. Keep historical labels out of team selectors.
+  if (!team && page === 3) {
+    const labels = new Map(next.teams.map((t) => [t.id, t]));
+    if (next.pending.some((r) => !labels.has(r.team_id))) {
+      const removed = await admin("teams?include_deleted=true");
+      if (ticket !== seq) return;
+      for (const t of removed) if (t.deleted_at) labels.set(t.id, t);
+    }
+    next.pendingLabels = labels;
+  }
+  cache = next;
   main.replaceChildren();
   if (team) {
     const t = cache.teams.find((x) => x.id === team);
@@ -845,10 +856,10 @@ async function deletedHistory(t) {
         "待核销",
         null,
         table(
-          "日期 模型 预占",
+          "日期 模型 预占 操作",
           pending
             .filter((r) => r.team_id === t.id)
-            .map((r) => [r.usage_day, r.model_id, money(r.reserved_micro)]),
+            .map((r) => pendingCells(r, () => deletedHistory(t))),
           [0, 2],
         ),
       ),
@@ -1569,9 +1580,13 @@ function bills(id) {
   load();
   return box("card card-pad stack", bar, result);
 }
-function finance() {
-  if (!team) main.append(head(pages[3]));
-  function settle(r) {
+function pendingCells(r, refresh) {
+  const ticket = seq;
+  async function done(text) {
+    message(text);
+    if (ticket === seq) await refresh();
+  }
+  function settle() {
     const values = units.map(() => num(0));
     drawer(
       "按实际 Token 核销",
@@ -1588,8 +1603,30 @@ function finance() {
               ),
             })
           : false,
+      "保存",
+      () => done("已核销"),
     );
   }
+  const reconcile = btn("核销", settle);
+  const release = btn("释放", async () => {
+    if (!confirm("确认释放预占？")) return;
+    reconcile.disabled = true;
+    try {
+      await put("pending", { id: r.id, release: true });
+      await done("已释放预占");
+    } finally {
+      reconcile.disabled = false;
+    }
+  });
+  return [
+    r.usage_day,
+    r.model_id,
+    money(r.reserved_micro),
+    row(reconcile, release),
+  ];
+}
+function finance() {
+  if (!team) main.append(head(pages[3]));
   main.append(
     bills(team),
     panel(
@@ -1597,24 +1634,16 @@ function finance() {
       null,
       table(
         "机构 日期 模型 预占 操作",
-        scoped("pending")
-          .filter((r) => cache.teams.some((t) => t.id === r.team_id))
-          .map((r) => [
-            teamName(r.team_id),
-            r.usage_day,
-            r.model_id,
-            money(r.reserved_micro),
-            row(
-              btn("核销", () => settle(r)),
-              action(
-                "释放",
-                "pending",
-                { id: r.id, release: true },
-                "PUT",
-                "确认释放预占？",
-              ),
-            ),
-          ]),
+        scoped("pending").map((r) => {
+          const org = team
+            ? cache.teams.find((t) => t.id === team)
+            : cache.pendingLabels.get(r.team_id);
+          const name = org?.name || r.team_id.slice(0, 8);
+          return [
+            org?.deleted_at ? row(name, badge(false, "", "已删除")) : name,
+            ...pendingCells(r, render),
+          ];
+        }),
         [1, 3],
       ),
     ),
