@@ -210,7 +210,15 @@ pub async fn reserve(
         Err(s) => return Ok(Err(s)),
     };
     // Keep the stripe through commit even when the HTTP future is dropped.
-    let pool = pool.clone();
+    let mut tx = pool.begin().await?;
+    if sqlx::query("SELECT id FROM teams WHERE id=$1 AND archived_at IS NULL FOR SHARE")
+        .bind(team)
+        .fetch_optional(&mut *tx)
+        .await?
+        .is_none()
+    {
+        return Ok(Err("org"));
+    }
     let insert=sqlx::query("INSERT INTO llm_intents(id,team_id,user_id,usage_day,model_id,group_key,route_id,cost_version,billing_version,currency,cost_rates,billing_rates,fx,reserved_micro,max_tokens)
  VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::bigint[],$12::bigint[],$13,$14,$15)")
 .bind(h.id)
@@ -230,7 +238,8 @@ pub async fn reserve(
 .bind(h.tokens);
     tokio::spawn(async move {
         let _guard = guard;
-        insert.execute(&pool).await
+        insert.execute(&mut *tx).await?;
+        tx.commit().await
     })
     .await??;
     Ok(Ok(h))

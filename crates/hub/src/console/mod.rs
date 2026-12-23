@@ -92,6 +92,12 @@ pub async fn create(
     let hash = password_hash(name, password)?;
     let id = Uuid::new_v4();
     let mut tx = pool.begin().await?;
+    if let Some(t) = team {
+        sqlx::query("SELECT id FROM teams WHERE id=$1 AND archived_at IS NULL FOR SHARE")
+            .bind(t)
+            .fetch_one(&mut *tx)
+            .await?;
+    }
     sqlx::query("LOCK TABLE console_accounts IN EXCLUSIVE MODE")
         .execute(&mut *tx)
         .await?;
@@ -212,6 +218,12 @@ async fn guard(State(c): State<C>, mut req: Request, next: Next) -> Result<Respo
     let (id,team)=sqlx::query_as::<_,(Uuid,Option<Uuid>)>("SELECT a.id,a.team_id FROM console_sessions s JOIN console_accounts a ON a.id=s.account_id WHERE s.digest=$1 AND s.expires_at>now() AND a.status='active' AND (a.team_id IS NULL OR EXISTS(SELECT FROM teams WHERE id=a.team_id AND archived_at IS NULL))").bind(&digest).fetch_optional(&c.pool).await.map_err(db)?.ok_or(S::UNAUTHORIZED)?;
     let actor = Actor { id, team, digest };
     if req.uri().path().starts_with("/api/admin/") {
+        if actor.team.is_some()
+            && (req.uri().path().ends_with("/delete")
+                || req.uri().path().ends_with("/deletion-preview"))
+        {
+            return Err(S::FORBIDDEN);
+        }
         actor.admin()?;
     }
     if let (Some(team), Some(path)) = (actor.team, req.uri().path().strip_prefix("/api/bills/")) {

@@ -275,6 +275,22 @@ impl Store for PgStore {
                 exists.then_some(FOUNDERS_TEAM_ID)
             }
         };
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1 || ':' || $2, 0))")
+            .bind(id.kind().as_str())
+            .bind(id.value())
+            .execute(&mut *tx)
+            .await?;
+        let previous: Option<Uuid> = sqlx::query_scalar(
+            "SELECT team_id FROM invites WHERE kind=$1 AND value=$2 AND team_id IS NOT NULL",
+        )
+        .bind(id.kind().as_str())
+        .bind(id.value())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(t) = team_id.or(previous).or(effective_team) {
+            lock_active(&mut tx, t).await?;
+        }
         let row = sqlx::query(
             "INSERT INTO invites (kind, value, note, team_id, created_at) VALUES ($1, $2, $3, $4, $5)
              ON CONFLICT (kind, value) DO UPDATE SET
@@ -291,8 +307,9 @@ impl Store for PgStore {
         .bind(effective_team)
         .bind(now)
         .bind(team_id)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
         invite_from(&row)
     }
 
@@ -325,7 +342,7 @@ impl Store for PgStore {
         let row = sqlx::query(
             "SELECT EXISTS (SELECT 1 FROM identities WHERE kind = $1 AND value = $2)
                  OR EXISTS (SELECT 1 FROM invites WHERE kind = $1 AND value = $2
-                            AND revoked_at IS NULL AND used_at IS NULL) AS ok",
+                            AND revoked_at IS NULL AND used_at IS NULL AND (team_id IS NULL OR EXISTS(SELECT FROM teams WHERE id=team_id AND archived_at IS NULL))) AS ok",
         )
         .bind(id.kind().as_str())
         .bind(id.value())
@@ -388,9 +405,10 @@ impl Store for PgStore {
             return Ok(LoginOutcome::Existing(user));
         }
 
+        sqlx::query("SELECT id FROM teams WHERE id=(SELECT team_id FROM invites WHERE kind=$1 AND value=$2) FOR SHARE").bind(id.kind().as_str()).bind(id.value()).fetch_optional(&mut *tx).await?;
         let invite_row = sqlx::query(
             "SELECT team_id FROM invites WHERE kind = $1 AND value = $2
-             AND revoked_at IS NULL AND used_at IS NULL FOR UPDATE",
+             AND revoked_at IS NULL AND used_at IS NULL AND (team_id IS NULL OR EXISTS(SELECT FROM teams WHERE id=team_id AND archived_at IS NULL)) FOR UPDATE",
         )
         .bind(id.kind().as_str())
         .bind(id.value())
@@ -1302,7 +1320,7 @@ impl Store for PgStore {
     async fn get_team(&self, team_id: Uuid) -> StoreResult<Option<Team>> {
         sqlx::query(
             "SELECT id, slug, name, speech_daily_minutes, speech_monthly_minutes, created_at, archived_at
-             FROM teams WHERE id = $1",
+             FROM teams WHERE id = $1 AND deleted_at IS NULL",
         )
         .bind(team_id)
         .fetch_optional(&self.pool)
@@ -1315,7 +1333,7 @@ impl Store for PgStore {
     async fn get_team_by_slug(&self, slug: &str) -> StoreResult<Option<Team>> {
         sqlx::query(
             "SELECT id, slug, name, speech_daily_minutes, speech_monthly_minutes, created_at, archived_at
-             FROM teams WHERE slug = $1",
+             FROM teams WHERE slug = $1 AND deleted_at IS NULL",
         )
         .bind(slug)
         .fetch_optional(&self.pool)
@@ -1328,7 +1346,7 @@ impl Store for PgStore {
     async fn list_teams(&self) -> StoreResult<Vec<Team>> {
         sqlx::query(
             "SELECT id, slug, name, speech_daily_minutes, speech_monthly_minutes, created_at, archived_at
-             FROM teams ORDER BY created_at, slug",
+             FROM teams WHERE deleted_at IS NULL ORDER BY created_at, slug",
         )
         .fetch_all(&self.pool)
         .await?
@@ -1347,6 +1365,8 @@ impl Store for PgStore {
         expires_at: Option<DateTime<Utc>>,
         now: DateTime<Utc>,
     ) -> StoreResult<TeamJoinCode> {
+        let mut tx = self.pool.begin().await?;
+        lock_active(&mut tx, team_id).await?;
         let row = sqlx::query(
             "INSERT INTO team_join_codes
              (id, team_id, code_prefix, code_hash, max_uses, note, expires_at, created_at)
@@ -1361,8 +1381,9 @@ impl Store for PgStore {
         .bind(note)
         .bind(expires_at)
         .bind(now)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
         team_join_code_from(&row)
     }
 
@@ -1420,6 +1441,7 @@ impl Store for PgStore {
         now: DateTime<Utc>,
     ) -> StoreResult<JoinTeamOutcome> {
         let mut tx = self.pool.begin().await?;
+        if sqlx::query("SELECT id FROM teams WHERE id=(SELECT team_id FROM team_join_codes WHERE code_hash=$1) AND archived_at IS NULL FOR SHARE").bind(code_hash).fetch_optional(&mut *tx).await?.is_none(){return Ok(JoinTeamOutcome::InvalidCode)}
         let Some(row) = sqlx::query(
             "SELECT c.id AS code_id, c.team_id, c.max_uses, c.uses_count, c.expires_at, c.revoked_at,
                     t.slug, t.name, t.archived_at
@@ -1495,6 +1517,14 @@ impl Store for PgStore {
 
     async fn leave_team(&self, user_id: Uuid, team_id: Uuid) -> StoreResult<LeaveTeamOutcome> {
         let mut tx = self.pool.begin().await?;
+        if sqlx::query("SELECT id FROM teams WHERE id=$1 AND archived_at IS NULL FOR SHARE")
+            .bind(team_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_none()
+        {
+            return Ok(LeaveTeamOutcome::NotMember);
+        }
         let row: Option<(String, Uuid)> = sqlx::query_as(
             "SELECT role, grant_id FROM team_memberships
              WHERE team_id = $1 AND user_id = $2 FOR UPDATE",
@@ -1582,7 +1612,7 @@ impl Store for PgStore {
         let r = sqlx::query(
             "INSERT INTO team_memberships (team_id, user_id, role, joined_at)
              SELECT t.id, u.id, $3, $4 FROM teams t, users u
-             WHERE t.id = $1 AND u.id = $2
+             WHERE t.id = $1 AND u.id = $2 AND t.archived_at IS NULL FOR SHARE OF t
              ON CONFLICT (team_id, user_id) DO UPDATE SET role = EXCLUDED.role",
         )
         .bind(team_id)
@@ -1596,6 +1626,7 @@ impl Store for PgStore {
 
     async fn remove_team_member(&self, team_id: Uuid, user_id: Uuid) -> StoreResult<bool> {
         let mut tx = self.pool.begin().await?;
+        lock_active(&mut tx, team_id).await?;
         if !remove_team_member_tx(&mut tx, team_id, user_id).await? {
             return Ok(false);
         }
@@ -1778,6 +1809,10 @@ impl SkillStore for PgStore {
         allow_public: bool,
         now: DateTime<Utc>,
     ) -> StoreResult<PublisherToken> {
+        let mut tx = self.pool.begin().await?;
+        if let Some(t) = allowed_team_id {
+            lock_active(&mut tx, t).await?;
+        }
         let row = sqlx::query(
             "INSERT INTO publisher_tokens
              (id, token_hash, note, allowed_team_id, allow_public, created_at)
@@ -1790,8 +1825,9 @@ impl SkillStore for PgStore {
         .bind(allowed_team_id)
         .bind(allow_public)
         .bind(now)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
         publisher_token_from(&row)
     }
 
@@ -1801,7 +1837,7 @@ impl SkillStore for PgStore {
     ) -> StoreResult<Option<PublisherToken>> {
         sqlx::query(
             "SELECT id, note, allowed_team_id, allow_public, created_at, revoked_at
-             FROM publisher_tokens WHERE token_hash = $1 AND revoked_at IS NULL",
+             FROM publisher_tokens WHERE token_hash = $1 AND revoked_at IS NULL AND (allowed_team_id IS NULL OR EXISTS(SELECT FROM teams WHERE id=allowed_team_id AND archived_at IS NULL))",
         )
         .bind(token_hash)
         .fetch_optional(&self.pool)
@@ -1840,6 +1876,20 @@ impl SkillStore for PgStore {
         now: DateTime<Utc>,
     ) -> StoreResult<PublishOutcome> {
         let mut tx = self.pool.begin().await?;
+        if let Some(t) = v.team_id {
+            lock_active(&mut tx, t).await?;
+        }
+        if let Some((id, scope)) = v.publisher {
+            if let Some(t) = scope {
+                lock_active(&mut tx, t).await?;
+            }
+            sqlx::query(
+                "SELECT id FROM publisher_tokens WHERE id=$1 AND revoked_at IS NULL FOR SHARE",
+            )
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+        }
         sqlx::query(
             "INSERT INTO skills (name, display_name, description, icon_url, visibility, team_id, created_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7)
@@ -1926,7 +1976,7 @@ impl SkillStore for PgStore {
     }
 
     async fn list_skills(&self) -> StoreResult<Vec<SkillRecord>> {
-        sqlx::query(&format!("SELECT {SKILL_COLS} FROM skills ORDER BY name"))
+        sqlx::query(&format!("SELECT {SKILL_COLS} FROM skills WHERE (visibility='public' OR EXISTS(SELECT FROM teams WHERE id=skills.team_id AND archived_at IS NULL)) ORDER BY name"))
             .fetch_all(&self.pool)
             .await?
             .iter()
@@ -1956,7 +2006,7 @@ impl SkillStore for PgStore {
     }
 
     async fn get_skill(&self, name: &str) -> StoreResult<Option<SkillRecord>> {
-        sqlx::query(&format!("SELECT {SKILL_COLS} FROM skills WHERE name = $1"))
+        sqlx::query(&format!("SELECT {SKILL_COLS} FROM skills WHERE name = $1 AND (visibility='public' OR EXISTS(SELECT FROM teams WHERE id=skills.team_id AND archived_at IS NULL))"))
             .bind(name)
             .fetch_optional(&self.pool)
             .await?
@@ -2001,10 +2051,11 @@ impl SkillStore for PgStore {
     }
 
     async fn resolve_team_ref(&self, team_id: Uuid) -> StoreResult<Option<TeamRef>> {
-        let row = sqlx::query("SELECT id, slug, name FROM teams WHERE id = $1")
-            .bind(team_id)
-            .fetch_optional(&self.pool)
-            .await?;
+        let row =
+            sqlx::query("SELECT id, slug, name FROM teams WHERE id = $1 AND deleted_at IS NULL")
+                .bind(team_id)
+                .fetch_optional(&self.pool)
+                .await?;
         row.map(|r| {
             Ok(TeamRef {
                 id: r.try_get("id")?,
@@ -2017,7 +2068,7 @@ impl SkillStore for PgStore {
 
     async fn list_versions(&self, name: &str) -> StoreResult<Vec<VersionRecord>> {
         sqlx::query(&format!(
-            "SELECT {VERSION_COLS} FROM skill_versions WHERE skill_name = $1 ORDER BY seq DESC"
+            "SELECT {VERSION_COLS} FROM skill_versions WHERE skill_name = $1 AND EXISTS(SELECT FROM skills WHERE name=$1 AND (visibility='public' OR EXISTS(SELECT FROM teams WHERE id=skills.team_id AND archived_at IS NULL))) ORDER BY seq DESC"
         ))
         .bind(name)
         .fetch_all(&self.pool)
@@ -2034,7 +2085,7 @@ impl SkillStore for PgStore {
     ) -> StoreResult<Option<(VersionRecord, Vec<u8>)>> {
         let Some(row) = sqlx::query(&format!(
             "SELECT {VERSION_COLS}, bundle FROM skill_versions \
-             WHERE skill_name = $1 AND version = $2"
+             WHERE skill_name = $1 AND EXISTS(SELECT FROM skills WHERE name=$1 AND (visibility='public' OR EXISTS(SELECT FROM teams WHERE id=skills.team_id AND archived_at IS NULL))) AND version = $2"
         ))
         .bind(name)
         .bind(version)
@@ -2047,11 +2098,22 @@ impl SkillStore for PgStore {
     }
 
     async fn set_policy(&self, name: &str, policy: Policy) -> StoreResult<bool> {
+        let mut tx = self.pool.begin().await?;
+        if let Some(t) = sqlx::query_scalar::<_, Uuid>(
+            "SELECT team_id FROM skills WHERE name=$1 AND visibility='team'",
+        )
+        .bind(name)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            lock_active(&mut tx, t).await?;
+        }
         let r = sqlx::query("UPDATE skills SET policy = $2 WHERE name = $1")
             .bind(name)
             .bind(policy.as_str())
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(r.rows_affected() == 1)
     }
 
@@ -2061,12 +2123,26 @@ impl SkillStore for PgStore {
         visibility: Visibility,
         team_id: Option<Uuid>,
     ) -> StoreResult<bool> {
+        let mut tx = self.pool.begin().await?;
+        if let Some(t) = team_id {
+            lock_active(&mut tx, t).await?;
+        }
+        if let Some(t) = sqlx::query_scalar::<_, Uuid>(
+            "SELECT team_id FROM skills WHERE name=$1 AND visibility='team'",
+        )
+        .bind(name)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            lock_active(&mut tx, t).await?;
+        }
         let r = sqlx::query("UPDATE skills SET visibility = $2, team_id = $3 WHERE name = $1")
             .bind(name)
             .bind(visibility.as_str())
             .bind(team_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(r.rows_affected() == 1)
     }
 
@@ -2077,6 +2153,16 @@ impl SkillStore for PgStore {
         reason: Option<&str>,
         now: DateTime<Utc>,
     ) -> StoreResult<bool> {
+        let mut tx = self.pool.begin().await?;
+        if let Some(t) = sqlx::query_scalar::<_, Uuid>(
+            "SELECT team_id FROM skills WHERE name=$1 AND visibility='team'",
+        )
+        .bind(name)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            lock_active(&mut tx, t).await?;
+        }
         let r = match reason {
             Some(reason) => {
                 sqlx::query(
@@ -2087,7 +2173,7 @@ impl SkillStore for PgStore {
                 .bind(version)
                 .bind(now)
                 .bind(reason)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await?
             }
             None => {
@@ -2097,10 +2183,11 @@ impl SkillStore for PgStore {
                 )
                 .bind(name)
                 .bind(version)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await?
             }
         };
+        tx.commit().await?;
         Ok(r.rows_affected() == 1)
     }
 
@@ -2121,7 +2208,7 @@ impl SkillStore for PgStore {
             "INSERT INTO device_skills (device_id, skill_name, version, reported_at) \
              SELECT $1, r.name, r.version, $4 \
              FROM UNNEST($2::text[], $3::text[]) AS r(name, version) \
-             JOIN skills s ON s.name = r.name",
+             JOIN skills s ON s.name = r.name WHERE s.visibility='public' OR EXISTS(SELECT FROM teams WHERE id=s.team_id AND archived_at IS NULL FOR SHARE)",
         )
         .bind(device_id)
         .bind(&names)
@@ -2137,7 +2224,7 @@ impl SkillStore for PgStore {
         let rows = sqlx::query(
             "SELECT ds.version, COUNT(*) AS devices FROM device_skills ds \
              JOIN devices d ON d.id = ds.device_id \
-             WHERE ds.skill_name = $1 AND d.revoked_at IS NULL \
+             WHERE ds.skill_name = $1 AND EXISTS(SELECT FROM skills WHERE name=$1 AND (visibility='public' OR EXISTS(SELECT FROM teams WHERE id=skills.team_id AND archived_at IS NULL))) AND d.revoked_at IS NULL \
              GROUP BY ds.version ORDER BY ds.version",
         )
         .bind(name)
@@ -2563,6 +2650,8 @@ impl LlmStore for PgStore {
     }
 
     async fn llm_put_upstream(&self, upstream: &NewLlmUpstream<'_>) -> StoreResult<Uuid> {
+        let mut tx = self.pool.begin().await?;
+        lock_active(&mut tx, upstream.team_id).await?;
         let row = sqlx::query(
             "INSERT INTO team_llm_upstreams
              (id, team_id, vendor, protocol, base_url, key_version, key_nonce,
@@ -2587,8 +2676,9 @@ impl LlmStore for PgStore {
         .bind(upstream.key_nonce)
         .bind(upstream.encrypted_api_key)
         .bind(upstream.key_hint)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(row.try_get("id")?)
     }
 
@@ -2630,6 +2720,7 @@ impl LlmStore for PgStore {
 
     async fn llm_put_model(&self, model: &NewLlmModel<'_>) -> StoreResult<()> {
         let mut tx = self.pool.begin().await?;
+        lock_active(&mut tx, model.team_id).await?;
         let upstream_belongs: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM team_llm_upstreams WHERE id = $1 AND team_id = $2)",
         )
@@ -2739,6 +2830,8 @@ impl LlmStore for PgStore {
         policy: &LlmPolicy,
         now: DateTime<Utc>,
     ) -> StoreResult<()> {
+        let mut tx = self.pool.begin().await?;
+        lock_active(&mut tx, team_id).await?;
         policy.validate()?;
         sqlx::query(
             "INSERT INTO team_llm_policies
@@ -2765,8 +2858,9 @@ impl LlmStore for PgStore {
         .bind(policy.member_rpm_limit)
         .bind(policy.require_device_pop)
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -3061,7 +3155,7 @@ impl TeamBundleStore for PgStore {
     ) -> StoreResult<(Vec<TeamBundleSummary>, i64)> {
         let total: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM org_team_bundles
-             WHERE team_id = $1 AND status <> 'deleted'",
+             WHERE team_id = $1 AND EXISTS(SELECT FROM teams WHERE id=$1 AND archived_at IS NULL) AND status <> 'deleted'",
         )
         .bind(team_id)
         .fetch_one(&self.pool)
@@ -3073,7 +3167,7 @@ impl TeamBundleStore for PgStore {
                     b.status, b.current_version, b.revision, b.updated_at
              FROM org_team_bundles b
              LEFT JOIN users u ON u.id = b.owner_user_id
-             WHERE b.team_id = $1 AND b.status <> 'deleted'
+             WHERE b.team_id = $1 AND EXISTS(SELECT FROM teams WHERE id=$1 AND archived_at IS NULL) AND b.status <> 'deleted'
              ORDER BY b.updated_at DESC, b.id ASC
              LIMIT $2 OFFSET $3",
         )
@@ -3121,7 +3215,7 @@ impl TeamBundleStore for PgStore {
              JOIN org_team_bundle_versions v
                ON v.bundle_id = b.id AND v.version = b.current_version
              LEFT JOIN users u ON u.id = b.owner_user_id
-             WHERE b.team_id = $1 AND b.id = $2 AND b.status <> 'deleted'",
+             WHERE b.team_id = $1 AND EXISTS(SELECT FROM teams WHERE id=$1 AND archived_at IS NULL) AND b.id = $2 AND b.status <> 'deleted'",
         )
         .bind(team_id)
         .bind(bundle_id)
@@ -3175,7 +3269,7 @@ impl TeamBundleStore for PgStore {
                ON v.bundle_id = b.id AND v.version = $3
              JOIN org_team_bundle_payloads p
                ON p.version_id = v.id
-             WHERE b.team_id = $1 AND b.id = $2",
+             WHERE b.team_id = $1 AND EXISTS(SELECT FROM teams WHERE id=$1 AND archived_at IS NULL) AND b.id = $2",
         )
         .bind(team_id)
         .bind(bundle_id)
@@ -3201,6 +3295,7 @@ impl TeamBundleStore for PgStore {
 
     async fn create_team_bundle(&self, input: NewTeamBundle) -> StoreResult<CreateBundleOutcome> {
         let mut tx = self.pool.begin().await?;
+        lock_active(&mut tx, input.team_id).await?;
         let existing_idem = sqlx::query(
             "SELECT request_sha256, status_code, response_json, expires_at
              FROM team_bundle_idempotency
@@ -3351,6 +3446,7 @@ impl TeamBundleStore for PgStore {
         input: NewTeamBundleVersion,
     ) -> StoreResult<PublishVersionOutcome> {
         let mut tx = self.pool.begin().await?;
+        lock_active(&mut tx, input.team_id).await?;
         let op = format!("publish_version:{}", input.bundle_id);
         let existing_idem = sqlx::query(
             "SELECT request_sha256, status_code, response_json, expires_at
@@ -3538,6 +3634,7 @@ impl TeamBundleStore for PgStore {
         now: DateTime<Utc>,
     ) -> StoreResult<YankVersionOutcome> {
         let mut tx = self.pool.begin().await?;
+        lock_active(&mut tx, team_id).await?;
         let row = sqlx::query(
             "SELECT owner_user_id, owner_grant_id, status, revision
              FROM org_team_bundles
@@ -3652,6 +3749,7 @@ impl TeamBundleStore for PgStore {
         now: DateTime<Utc>,
     ) -> StoreResult<DeleteBundleOutcome> {
         let mut tx = self.pool.begin().await?;
+        lock_active(&mut tx, team_id).await?;
         let row = sqlx::query(
             "SELECT owner_user_id, owner_grant_id, status, current_version, revision
              FROM org_team_bundles
@@ -3729,6 +3827,7 @@ impl TeamBundleStore for PgStore {
         now: DateTime<Utc>,
     ) -> StoreResult<ClaimBundleOutcome> {
         let mut tx = self.pool.begin().await?;
+        lock_active(&mut tx, team_id).await?;
         let row = sqlx::query(
             "SELECT status, current_version, revision
              FROM org_team_bundles
@@ -3804,6 +3903,8 @@ impl TeamBundleStore for PgStore {
         actor_grant_id: Uuid,
         now: DateTime<Utc>,
     ) -> StoreResult<()> {
+        let mut tx = self.pool.begin().await?;
+        lock_active(&mut tx, team_id).await?;
         sqlx::query(
             "INSERT INTO org_team_bundle_events
              (team_id, bundle_id, actor_user_id, actor_grant_id, action, version, reason, created_at)
@@ -3815,8 +3916,9 @@ impl TeamBundleStore for PgStore {
         .bind(actor_grant_id)
         .bind(version)
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -3829,7 +3931,7 @@ impl TeamBundleStore for PgStore {
             "SELECT team_id, bundle_id, actor_user_id, actor_grant_id,
                     action, version, reason, created_at
              FROM org_team_bundle_events
-             WHERE team_id = $1 AND bundle_id = $2
+             WHERE team_id = $1 AND EXISTS(SELECT FROM teams WHERE id=$1 AND archived_at IS NULL) AND bundle_id = $2
              ORDER BY id ASC",
         )
         .bind(team_id)
@@ -4248,6 +4350,14 @@ pub(crate) async fn record_in(
         .bind(record.latency_ms)
         .bind(record.stream).bind(record.intent_id).bind(record.usage_day)
         .execute(&mut *tx)
+        .await?;
+    Ok(())
+}
+
+async fn lock_active(tx: &mut sqlx::PgConnection, t: Uuid) -> StoreResult<()> {
+    sqlx::query("SELECT id FROM teams WHERE id=$1 AND archived_at IS NULL FOR SHARE")
+        .bind(t)
+        .fetch_one(tx)
         .await?;
     Ok(())
 }

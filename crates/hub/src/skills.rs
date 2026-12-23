@@ -157,6 +157,7 @@ impl VersionRecord {
 
 #[derive(Clone, Debug)]
 pub struct NewVersion {
+    pub publisher: Option<(Uuid, Option<Uuid>)>,
     pub name: String,
     pub display_name: Option<String>,
     pub description: String,
@@ -786,6 +787,7 @@ impl SkillsService {
             .store
             .publish_version(
                 NewVersion {
+                    publisher: Some((token.id, token.allowed_team_id)),
                     name: req.name.clone(),
                     display_name,
                     description: description.to_string(),

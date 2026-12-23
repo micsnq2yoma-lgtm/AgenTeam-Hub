@@ -74,6 +74,9 @@ pub(super) async fn register(
         w.rp.finish_passkey_registration(&serde_json::from_value(v).map_err(bad)?, &flow)
             .map_err(bad)?;
     let mut tx = c.pool.begin().await.map_err(db)?;
+    if let Some(t) = a.team {
+        management::active(&mut tx, t).await?;
+    }
     sqlx::query("INSERT INTO console_passkeys(id,account_id,credential) VALUES($1,$2,$3)")
         .bind(key.cred_id().to_vec())
         .bind(id)
@@ -96,7 +99,7 @@ pub(super) async fn start(
         return Err(S::FORBIDDEN);
     }
     let w = c.web.as_ref().ok_or(S::NOT_FOUND)?;
-    let keys:Vec<(Uuid,sqlx::types::Json<Passkey>)>=sqlx::query_as("SELECT a.id,p.credential FROM console_accounts a JOIN console_passkeys p ON a.id=p.account_id WHERE a.username=$1 AND a.status='active' AND (a.locked_until IS NULL OR a.locked_until<now())").bind(v["username"].as_str()).fetch_all(&c.pool).await.map_err(db)?;
+    let keys:Vec<(Uuid,sqlx::types::Json<Passkey>)>=sqlx::query_as("SELECT a.id,p.credential FROM console_accounts a JOIN console_passkeys p ON a.id=p.account_id WHERE a.username=$1 AND a.status='active' AND (a.team_id IS NULL OR EXISTS(SELECT FROM teams WHERE id=a.team_id AND archived_at IS NULL)) AND (a.locked_until IS NULL OR a.locked_until<now())").bind(v["username"].as_str()).fetch_all(&c.pool).await.map_err(db)?;
     let id = keys.first().ok_or(S::UNAUTHORIZED)?.0;
     let keys: Vec<_> = keys.into_iter().map(|(_, k)| k.0).collect();
     let (start, flow) = w.rp.start_passkey_authentication(&keys).map_err(bad)?;

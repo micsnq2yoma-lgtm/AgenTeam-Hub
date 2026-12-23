@@ -195,6 +195,7 @@ async fn skill_policy_and_yank_commands() {
     store
         .publish_version(
             NewVersion {
+                publisher: None,
                 name: "invoice".into(),
                 display_name: None,
                 description: "d".into(),
