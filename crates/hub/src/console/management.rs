@@ -4,8 +4,18 @@ use crate::{identity::Identifier, teams::*};
 use axum::routing::{delete, patch};
 use serde::Deserialize;
 
+#[path = "deletion.rs"]
+mod deletion;
 pub(super) fn routes() -> Router<C> {
     Router::new()
+        .route(
+            "/api/admin/teams/{team}/deletion-preview",
+            get(deletion::preview),
+        )
+        .route(
+            "/api/admin/teams/{team}/delete",
+            axum::routing::post(deletion::remove),
+        )
         .route("/api/admin/teams", get(teams).post(add_team))
         .route("/api/admin/teams/{team}", patch(edit_team))
         .route("/api/admin/teams/{team}/codes", get(codes).post(issue))
@@ -47,7 +57,7 @@ fn one(n: sqlx::postgres::PgQueryResult) -> Result<()> {
     }
 }
 
-async fn active(tx: &mut Tx, t: Uuid) -> Result<()> {
+pub(super) async fn active(tx: &mut Tx, t: Uuid) -> Result<()> {
     sqlx::query("SELECT id FROM teams WHERE id=$1 AND archived_at IS NULL FOR UPDATE")
         .bind(t)
         .fetch_optional(&mut **tx)
@@ -69,14 +79,15 @@ fn write_error(e: sqlx::Error) -> S {
 #[derive(Deserialize)]
 struct Filters {
     include_archived: Option<bool>,
+    include_deleted: Option<bool>,
     limit: Option<i64>,
 }
 
 async fn teams(State(c): State<C>, Query(q): Query<Filters>) -> List {
     Ok(Json(sqlx::query_scalar("SELECT to_jsonb(x) FROM (
- SELECT t.id,t.name,t.slug,t.icon_mode,t.icon_preset,t.speech_daily_minutes,t.speech_monthly_minutes,t.archived_at,t.created_at,
+ SELECT t.id,t.name,t.slug,t.icon_mode,t.icon_preset,t.speech_daily_minutes,t.speech_monthly_minutes,t.archived_at,t.deleted_at,t.deleted_by,t.created_at,
  (SELECT count(*) FROM team_memberships m JOIN users u ON u.id=m.user_id WHERE m.team_id=t.id AND u.disabled_at IS NULL) member_count
- FROM teams t WHERE $1 OR t.archived_at IS NULL ORDER BY t.created_at,t.id) x").bind(q.include_archived.unwrap_or(false)).fetch_all(&c.pool).await.map_err(db)?))
+ FROM teams t WHERE CASE WHEN $2 THEN t.deleted_at IS NOT NULL ELSE t.deleted_at IS NULL AND ($1 OR t.archived_at IS NULL) END ORDER BY t.created_at,t.id) x").bind(q.include_archived.unwrap_or(false)).bind(q.include_deleted.unwrap_or(false)).fetch_all(&c.pool).await.map_err(db)?))
 }
 
 #[derive(Deserialize)]
@@ -123,7 +134,7 @@ async fn edit_team(
     }
     let mut tx = c.pool.begin().await.map_err(db)?;
     one(sqlx::query("UPDATE teams SET name=coalesce($2,name),speech_daily_minutes=coalesce($3,speech_daily_minutes),speech_monthly_minutes=coalesce($4,speech_monthly_minutes),
- archived_at=CASE $5::boolean WHEN true THEN coalesce(archived_at,now()) WHEN false THEN NULL ELSE archived_at END WHERE id=$1")
+ archived_at=CASE $5::boolean WHEN true THEN coalesce(archived_at,now()) WHEN false THEN NULL ELSE archived_at END WHERE id=$1 AND deleted_at IS NULL")
  .bind(t).bind(v.name.as_deref().map(str::trim)).bind(v.speech_daily_minutes).bind(v.speech_monthly_minutes).bind(v.archived).execute(&mut *tx).await.map_err(write_error)?)?;
     if v.archived == Some(true) {
         sqlx::query(
@@ -140,7 +151,7 @@ async fn edit_team(
 }
 
 async fn codes(State(c): State<C>, Path(t): Path<Uuid>) -> List {
-    Ok(Json(sqlx::query_scalar("SELECT to_jsonb(x) FROM (SELECT id,team_id,code_prefix,max_uses,uses_count,note,expires_at,created_at,revoked_at FROM team_join_codes WHERE team_id=$1 ORDER BY created_at DESC)x").bind(t).fetch_all(&c.pool).await.map_err(db)?))
+    Ok(Json(sqlx::query_scalar("SELECT to_jsonb(x) FROM (SELECT id,team_id,code_prefix,max_uses,uses_count,note,expires_at,created_at,revoked_at FROM team_join_codes WHERE team_id=$1 AND EXISTS(SELECT FROM teams WHERE id=$1 AND deleted_at IS NULL) ORDER BY created_at DESC)x").bind(t).fetch_all(&c.pool).await.map_err(db)?))
 }
 
 #[derive(Deserialize)]
@@ -378,7 +389,7 @@ async fn revoke_invite(
 async fn accounts(State(c): State<C>) -> List {
     Ok(Json(sqlx::query_scalar("SELECT to_jsonb(x) FROM (SELECT id,username,role,team_id,status,locked_until,
  (SELECT min(created_at) FROM console_audit_log l WHERE (l.action='cli.create' AND l.actor=a.id)
- OR (l.action='account.create' AND l.target->>'id'=a.id::text)) AS created_at FROM console_accounts a ORDER BY username)x").fetch_all(&c.pool).await.map_err(db)?))
+ OR (l.action='account.create' AND l.target->>'id'=a.id::text)) AS created_at FROM console_accounts a WHERE team_id IS NULL OR EXISTS(SELECT FROM teams WHERE id=a.team_id AND deleted_at IS NULL) ORDER BY username)x").fetch_all(&c.pool).await.map_err(db)?))
 }
 
 #[derive(Deserialize)]
@@ -443,6 +454,16 @@ async fn edit_account(
     Json(v): Json<AccountPatch>,
 ) -> Result<Response> {
     let mut tx = c.pool.begin().await.map_err(db)?;
+    if let Some(team) = sqlx::query_scalar::<_, Uuid>(
+        "SELECT team_id FROM console_accounts WHERE id=$1 AND team_id IS NOT NULL",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db)?
+    {
+        active(&mut tx, team).await?;
+    }
     let (name, role): (String, String) =
         sqlx::query_as("SELECT username,role FROM console_accounts WHERE id=$1 FOR UPDATE")
             .bind(id)
@@ -488,7 +509,7 @@ async fn skills(State(c): State<C>) -> List {
  (SELECT version FROM skill_versions WHERE skill_name=s.name AND yanked_at IS NULL ORDER BY seq DESC LIMIT 1) current_version,
  (SELECT coalesce(sum(devices),0) FROM installs WHERE skill_name=s.name) install_count,
  (SELECT coalesce(jsonb_agg(jsonb_build_object('version',v.version,'yanked',v.yanked_at IS NOT NULL,'reason',v.yank_reason,'published_at',v.published_at,'install_count',coalesce(i.devices,0)) ORDER BY v.seq DESC),'[]') FROM skill_versions v LEFT JOIN installs i USING(skill_name,version) WHERE v.skill_name=s.name) versions
- FROM skills s ORDER BY s.name)x").fetch_all(&c.pool).await.map_err(db)?))
+ FROM skills s WHERE visibility='public' OR EXISTS(SELECT FROM teams WHERE id=s.team_id AND archived_at IS NULL) ORDER BY s.name)x").fetch_all(&c.pool).await.map_err(db)?))
 }
 
 #[derive(Deserialize)]
@@ -507,6 +528,16 @@ async fn edit_skill(
     Json(v): Json<SkillPatch>,
 ) -> Reply {
     let mut tx = c.pool.begin().await.map_err(db)?;
+    if let Some(team) = sqlx::query_scalar::<_, Uuid>(
+        "SELECT team_id FROM skills WHERE name=$1 AND visibility='team'",
+    )
+    .bind(&name)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db)?
+    {
+        active(&mut tx, team).await?;
+    }
     if v.version.is_some() != v.yank.is_some() || (v.policy.is_none() && v.yank.is_none()) {
         return Err(S::BAD_REQUEST);
     }

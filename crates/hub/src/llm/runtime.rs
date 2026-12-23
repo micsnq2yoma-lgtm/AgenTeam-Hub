@@ -155,10 +155,29 @@ impl LlmRuntime {
     pub(crate) async fn listen_revocations(self: &Arc<Self>, url: &str) -> anyhow::Result<()> {
         let mut listener = sqlx::postgres::PgListener::connect(url).await?;
         listener.listen("hub_llm_revoke").await?;
+        // Tombstones are durable revocation records. Recheck only live teams,
+        // independently of LISTEN delivery, including after a reconnect.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_lazy(url)?;
         let runtime = self.clone();
         tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(15));
             loop {
-                match listener.try_recv().await {
+                let event = tokio::select! {
+                    result=listener.try_recv()=>result,
+                    _=tick.tick()=>{
+                        let members:Vec<_>=runtime.inner.lock().expect("llm runtime lock").streams.keys().copied().collect();
+                        if members.is_empty(){continue}
+                        let teams:Vec<_>=members.iter().map(|k|k.0).collect();
+                        match sqlx::query_scalar::<_,Uuid>("SELECT id FROM teams WHERE id=ANY($1) AND deleted_at IS NOT NULL").bind(teams).fetch_all(&pool).await{
+                          Ok(deleted)=>for (team,user) in members{if deleted.contains(&team){runtime.cancel_member(team,user)}},
+                          Err(_)=>runtime.cancel_matching(|_,_|true),
+                        }
+                        continue
+                    }
+                };
+                match event {
                     Ok(Some(event)) => {
                         let Some((kind, id)) = event.payload().split_once(':') else {
                             continue;
@@ -356,10 +375,11 @@ mod postgres_tests {
         .fetch_one(pool)
         .await?;
         assert_eq!(cost, 123);
-        sqlx::query("DELETE FROM teams WHERE id=$1")
+        assert!(sqlx::query("DELETE FROM teams WHERE id=$1")
             .bind(team)
             .execute(pool)
-            .await?;
+            .await
+            .is_err());
         Ok(())
     }
 }

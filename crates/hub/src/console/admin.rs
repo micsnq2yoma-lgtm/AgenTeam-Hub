@@ -19,9 +19,9 @@ fn resource(name: &str) -> Result<(&'static str, &'static str, &'static str)> {
 pub(super) async fn list(State(c): State<C>, Path(name): Path<String>) -> Result<Json<Vec<Value>>> {
     let sql=match name.as_str(){
 
- "members"=>"SELECT m.team_id,m.user_id,m.role,m.member_note,u.display_name,m.gateway_disabled,(SELECT value FROM identities WHERE user_id=m.user_id AND verified ORDER BY created_at,kind LIMIT 1) AS identifier,NOT m.gateway_disabled AS enabled FROM team_memberships m JOIN users u ON u.id=m.user_id".into(),
+ "members"=>"SELECT m.team_id,m.user_id,m.role,m.member_note,u.display_name,m.gateway_disabled,(SELECT value FROM identities WHERE user_id=m.user_id AND verified ORDER BY created_at,kind LIMIT 1) AS identifier,NOT m.gateway_disabled AS enabled FROM team_memberships m JOIN users u ON u.id=m.user_id JOIN teams t ON t.id=m.team_id AND t.deleted_at IS NULL".into(),
  "pending"=>"SELECT id,team_id,user_id,usage_day,model_id,reserved_micro FROM llm_intents WHERE status='pending_reconcile'".into(),
- _=>{let (table,pk,cols)=resource(&name)?;format!("SELECT {pk},{cols} FROM {table}")}
+ _=>{let (table,pk,cols)=resource(&name)?;let filter=if pk.starts_with("team_id,"){" WHERE EXISTS(SELECT FROM teams WHERE id=team_id AND deleted_at IS NULL)"}else{""};format!("SELECT {pk},{cols} FROM {table}{filter}")}
  };
     Ok(Json(
         sqlx::query_scalar(&format!("SELECT to_jsonb(x) FROM ({sql}) x"))
@@ -40,6 +40,9 @@ pub(super) async fn remove(
     Json(v): Json<Value>,
 ) -> Result<S> {
     let mut tx = c.pool.begin().await.map_err(db)?;
+    if matches!(name.as_str(), "members" | "bindings" | "grants" | "budgets") {
+        management::active(&mut tx, uuid(&v, "team_id")?).await?;
+    }
     let mut cancel = None;
     if name == "members" {
         let t = uuid(&v, "team_id")?;
@@ -109,6 +112,9 @@ pub(super) async fn write(
         return Err(S::BAD_REQUEST);
     }
     let mut tx = c.pool.begin().await.map_err(db)?;
+    if matches!(name.as_str(), "members" | "bindings" | "grants" | "budgets") {
+        management::active(&mut tx, uuid(&v, "team_id")?).await?;
+    }
     if name == "credentials" {
         let endpoint = uuid(&v, "endpoint_id")?;
         let enabled = v["enabled"].as_bool().ok_or(S::BAD_REQUEST)?;
@@ -296,6 +302,7 @@ pub(super) async fn icon(
     };
     let mut tx = c.pool.begin().await.map_err(db)?;
     let hash = asset.as_ref().map(|b| hex::encode(Sha256::digest(b)));
+    management::active(&mut tx, team).await?;
     sqlx::query("UPDATE teams SET icon_mode=$2,icon_preset=$3,icon_sha256=$4,icon_content_type=$5 WHERE id=$1 RETURNING id").bind(team).bind(mode).bind(preset).bind(&hash).bind(hash.as_ref().map(|_|"image/png")).fetch_one(&mut *tx).await.map_err(bad)?;
     sqlx::query("DELETE FROM team_icon_assets WHERE team_id=$1")
         .bind(team)

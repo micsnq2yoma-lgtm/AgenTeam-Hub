@@ -338,6 +338,7 @@ async fn conformance(store: Arc<dyn Store>) {
 
 fn new_version(name: &str, version: &str, bytes: &[u8], now: DateTime<Utc>) -> NewVersion {
     NewVersion {
+        publisher: None,
         name: name.into(),
         display_name: None,
         description: format!("{name} v{version}"),

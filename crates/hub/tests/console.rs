@@ -95,9 +95,7 @@ async fn login(app: &Router, name: &str) -> (String, String) {
 }
 #[tokio::test]
 async fn postgres_console_and_private_icon() -> anyhow::Result<()> {
-    let Ok(url) = std::env::var("HUB_TEST_DATABASE_URL") else {
-        return Ok(());
-    };
+    let url = std::env::var("HUB_TEST_DATABASE_URL")?;
     let root = PgStore::connect(&url, 2).await?;
     let schema = format!("console_{}", Uuid::new_v4().simple());
     sqlx::query(&format!("CREATE SCHEMA {schema}"))
@@ -349,6 +347,231 @@ async fn postgres_console_and_private_icon() -> anyhow::Result<()> {
         .await?
             >= 5
     );
+    let path = format!("/api/admin/teams/{t}");
+    let del = format!("{path}/delete");
+    let confirm = json!({"confirm_slug":"demo"});
+    for (cookie, token, slug, status) in [
+        ("", "", "demo", S::UNAUTHORIZED),
+        (viewer.as_str(), vc.as_str(), "demo", S::FORBIDDEN),
+        (&admin, "bad", "demo", S::FORBIDDEN),
+        (&admin, &csrf, "Demo", S::UNPROCESSABLE_ENTITY),
+    ] {
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &del,
+                cookie,
+                token,
+                json!({"confirm_slug":slug})
+            )
+            .await
+            .status(),
+            status
+        );
+    }
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            "/api/admin/teams/00000000-0000-4000-8000-000000000001/delete",
+            &admin,
+            &csrf,
+            json!({"confirm_slug":"founders"})
+        )
+        .await
+        .status(),
+        S::CONFLICT
+    );
+    use hub::{skills::SkillStore, store::team_bundles::TeamBundleStore};
+    let now = chrono::Utc::now();
+    let other = pg
+        .create_team("survivor", "Other", 0, 0, now)
+        .await?
+        .unwrap()
+        .id;
+    assert!(
+        pg.add_team_member(other, uid, TeamRole::Member, now)
+            .await?
+    );
+    let stream = gateway
+        .runtime()
+        .admit(t, uid, 5, 20, std::time::Instant::now())
+        .unwrap();
+    let unaffected = gateway
+        .runtime()
+        .admit(other, uid, 5, 20, std::time::Instant::now())
+        .unwrap();
+    pg.create_team_join_code(t, "abc", &[11; 32], None, None, None, now)
+        .await?;
+    pg.create_publisher_token_scoped(&[12; 32], "test", Some(t), true, now)
+        .await?;
+    sqlx::query("INSERT INTO invites(kind,value,created_at,team_id) VALUES('email','unused@example.org',now(),$1)").bind(t).execute(p).await?;
+    sqlx::query("INSERT INTO skills(name,description,created_at,team_id) VALUES('private','private',now(),$1)").bind(t).execute(p).await?;
+    sqlx::query("INSERT INTO org_team_bundles(team_id,slug,title,owner_user_id,owner_grant_id,status,current_version) SELECT team_id,'private','private',user_id,grant_id,'active',1 FROM team_memberships WHERE team_id=$1").bind(t).execute(p).await?;
+    let pending = Uuid::new_v4();
+    sqlx::query("INSERT INTO llm_intents(id,team_id,user_id,usage_day,model_id,group_key,route_id,cost_version,billing_version,currency,cost_rates,billing_rates,fx,reserved_micro,max_tokens,status) VALUES($1,$2,$3,current_date,'model','group',gen_random_uuid(),1,1,'CNY','{1,1,1,1}','{1,1,1,1}',1000000,123,10,'pending_reconcile')").bind(pending).bind(t).bind(uid).execute(p).await?;
+    assert_eq!(pg.list_team_bundles(t, 10, 0).await?.1, 1);
+    let preview = body(
+        call(
+            &app,
+            "GET",
+            &format!("{path}/deletion-preview"),
+            &admin,
+            "",
+            Value::Null,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(preview["slug"], "demo");
+    assert_eq!(preview["member_count"], 1);
+    assert_eq!(
+        call(
+            &app,
+            "PATCH",
+            &path,
+            &admin,
+            &csrf,
+            json!({"archived":true})
+        )
+        .await
+        .status(),
+        S::OK
+    );
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            &del,
+            &admin,
+            &csrf,
+            json!({"confirm_slug":"demo","expected_preview":preview})
+        )
+        .await
+        .status(),
+        S::CONFLICT
+    );
+    assert!(!stream.token().is_cancelled());
+    let first = call(&app, "POST", &del, &admin, &csrf, confirm.clone()).await;
+    assert_eq!(first.status(), S::OK);
+    assert!(stream.token().is_cancelled());
+    assert!(!unaffected.token().is_cancelled());
+    assert!(pg.is_team_member(uid, other).await?);
+    assert!(!pg.is_team_member(uid, t).await?);
+    assert!(matches!(
+        pg.join_team_by_code(uid, &[11; 32], now).await?,
+        hub::store::JoinTeamOutcome::InvalidCode
+    ));
+    assert!(!pg.publisher_token_active(&[12; 32]).await?);
+    assert!(pg.get_skill("private").await?.is_none());
+    assert_eq!(pg.list_team_bundles(t, 10, 0).await?.1, 0);
+    assert!(pg
+        .create_team_join_code(t, "abc", &[13; 32], None, None, None, now)
+        .await
+        .is_err());
+    for sql in ["SELECT gateway_disabled FROM team_memberships WHERE team_id=$1","SELECT status='disabled' FROM console_accounts WHERE team_id=$1","SELECT revoked_at IS NOT NULL FROM invites WHERE team_id=$1 AND value='unused@example.org'","SELECT icon_mode='none' AND NOT EXISTS(SELECT FROM team_icon_assets WHERE team_id=$1) FROM teams WHERE id=$1"]{assert!(sqlx::query_scalar::<_,bool>(sql).bind(t).fetch_one(p).await?);}
+    assert_eq!(
+        call(
+            &app,
+            "PUT",
+            "/api/admin/members",
+            &admin,
+            &csrf,
+            json!({"team_id":t,"user_id":uid,"restore":true})
+        )
+        .await
+        .status(),
+        S::NOT_FOUND
+    );
+    for query in ["", "?include_archived=true", "?include_deleted=true"] {
+        let teams = body(
+            call(
+                &app,
+                "GET",
+                &format!("/api/admin/teams{query}"),
+                &admin,
+                "",
+                Value::Null,
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            teams
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["id"] == t.to_string()),
+            query.contains("deleted")
+        );
+    }
+    for status in [S::OK, S::CONFLICT] {
+        assert_eq!(
+            call(
+                &app,
+                "PUT",
+                "/api/admin/pending",
+                &admin,
+                &csrf,
+                json!({"id":pending,"release":true})
+            )
+            .await
+            .status(),
+            status
+        );
+    }
+    for fmt in ["csv", "xlsx"] {
+        assert_eq!(
+            call(
+                &app,
+                "GET",
+                &format!("{}&format={fmt}", bills(t)),
+                &admin,
+                "",
+                Value::Null
+            )
+            .await
+            .status(),
+            S::OK
+        );
+    }
+
+    assert_eq!(
+        body(first).await,
+        body(call(&app, "POST", &del, &admin, &csrf, confirm).await).await
+    );
+    assert_eq!(
+        call(
+            &app,
+            "PATCH",
+            &path,
+            &admin,
+            &csrf,
+            json!({"archived":false})
+        )
+        .await
+        .status(),
+        S::NOT_FOUND
+    );
+    assert_eq!(
+        body(call(&app, "GET", &bills(t), &admin, "", Value::Null).await).await,
+        data
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM console_audit_log WHERE action='team.delete'"
+        )
+        .fetch_one(p)
+        .await?,
+        1
+    );
+    for sql in [
+        "UPDATE teams SET deleted_at=NULL,deleted_by=NULL WHERE id=$1",
+        "DELETE FROM teams WHERE id=$1",
+    ] {
+        assert!(sqlx::query(sql).bind(t).execute(p).await.is_err());
+    }
     for sql in [
         "UPDATE console_audit_log SET action='x'",
         "DELETE FROM console_audit_log",
@@ -589,5 +812,136 @@ async fn management(
             && !logs.contains(PW)
             && !logs.contains(token["token"].as_str().unwrap())
     );
+    Ok(())
+}
+
+// Use a private schema so fault injection cannot affect concurrent suites.
+async fn deletion_db() -> anyhow::Result<(PgStore, PgStore, String)> {
+    let url = std::env::var("HUB_TEST_DATABASE_URL")?;
+    let root = PgStore::connect(&url, 2).await?;
+    let schema = format!("deletion_{}", Uuid::new_v4().simple());
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(root.pool())
+        .await?;
+    let sep = if url.contains('?') { "&" } else { "?" };
+    let db = PgStore::connect(&format!("{url}{sep}options=-c%20search_path%3D{schema}"), 8).await?;
+    Ok((root, db, schema))
+}
+
+#[tokio::test]
+async fn upgrade_preserves_existing_finance_and_restricts_both_keys() -> anyhow::Result<()> {
+    let (root, db, schema) = deletion_db().await?;
+    let p = db.pool();
+    let mut old = sqlx::migrate!("./migrations");
+    old.migrations.to_mut().retain(|m| m.version <= 15);
+    old.run(p).await?;
+    let id = Uuid::new_v4();
+    sqlx::query("INSERT INTO teams(id,slug,name,speech_daily_minutes,speech_monthly_minutes) VALUES($1,'existing','Existing',0,0)").bind(id).execute(p).await?;
+    sqlx::query("INSERT INTO llm_usage_daily(team_id,user_id,usage_day,model_id,cost_micro_cny) VALUES($1,gen_random_uuid(),current_date,'test',777)").bind(id).execute(p).await?;
+    db.migrate().await?;
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM pg_constraint WHERE conrelid IN ('llm_intents'::regclass,'llm_usage_daily'::regclass) AND confrelid='teams'::regclass AND confdeltype='r' AND convalidated").fetch_one(p).await?,2);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT cost_micro_cny FROM llm_usage_daily WHERE team_id=$1")
+            .bind(id)
+            .fetch_one(p)
+            .await?,
+        777
+    );
+    assert!(sqlx::query("TRUNCATE teams CASCADE")
+        .execute(p)
+        .await
+        .is_err());
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(root.pool())
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn delete_rolls_back_on_audit_failure_and_serializes_login_and_issue() -> anyhow::Result<()> {
+    let (root, db, schema) = deletion_db().await?;
+    db.migrate().await?;
+    let p = db.pool();
+    let t = db
+        .create_team("unused", "Unused", 0, 0, chrono::Utc::now())
+        .await?
+        .unwrap()
+        .id;
+    console::create(p, "root", None, PW).await?;
+    console::create(p, "reader", Some(t), PW).await?;
+    let app = console::router_with_pepper(
+        p.clone(),
+        MasterKey::from_bytes([33; 32], None),
+        None,
+        Some(vec![44; 32]),
+    )?;
+    let (admin, csrf) = login(&app, "root").await;
+    let path = format!("/api/admin/teams/{t}/delete");
+    let delete = || {
+        call(
+            &app,
+            "POST",
+            &path,
+            &admin,
+            &csrf,
+            json!({"confirm_slug":"unused"}),
+        )
+    };
+    sqlx::query(
+        "ALTER TABLE console_audit_log ADD CONSTRAINT fail_delete CHECK(action<>'team.delete')",
+    )
+    .execute(p)
+    .await?;
+    assert!(delete().await.status().is_server_error());
+    assert!(db.get_team(t).await?.is_some());
+    sqlx::query("ALTER TABLE console_audit_log DROP CONSTRAINT fail_delete")
+        .execute(p)
+        .await?;
+    let (reader, _) = login(&app, "reader").await;
+    let codes = format!("/api/admin/teams/{t}/codes");
+    let (deleted, again, issued, logged) = tokio::join!(
+        delete(),
+        delete(),
+        call(&app, "POST", &codes, &admin, &csrf, json!({})),
+        call(
+            &app,
+            "POST",
+            "/api/login",
+            "",
+            "login",
+            json!({"username":"reader","password":PW})
+        )
+    );
+    assert_eq!(deleted.status(), S::OK);
+    assert_eq!(again.status(), S::OK);
+    assert!(matches!(issued.status(), S::OK | S::NOT_FOUND));
+    assert!(matches!(logged.status(), S::OK | S::UNAUTHORIZED));
+    assert_eq!(
+        call(&app, "GET", "/api/session", &reader, "", Value::Null)
+            .await
+            .status(),
+        S::UNAUTHORIZED
+    );
+    assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM console_sessions s JOIN console_accounts a ON a.id=s.account_id WHERE team_id=$1").bind(t).fetch_one(p).await?,0);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM team_join_codes WHERE team_id=$1 AND revoked_at IS NULL"
+        )
+        .bind(t)
+        .fetch_one(p)
+        .await?,
+        0
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM console_audit_log WHERE action='team.delete'"
+        )
+        .fetch_one(p)
+        .await?,
+        1
+    );
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(root.pool())
+        .await?;
     Ok(())
 }
