@@ -16,10 +16,53 @@ fn resource(name: &str) -> Result<(&'static str, &'static str, &'static str)> {
  _=>return Err(S::NOT_FOUND)
  })
 }
+const IDENTIFIER: &str = "(SELECT value FROM identities WHERE user_id=u.id AND verified ORDER BY created_at,kind,value LIMIT 1)";
+const RECENT: &str = "last_seen_at DESC NULLS LAST, created_at DESC, id DESC";
+
+// One snapshot and one vote per user, even for members of multiple organizations.
+pub(super) async fn users(State(c): State<C>) -> Result<Json<Value>> {
+    let sql = format!(
+        r#"
+        WITH accounts AS (
+          SELECT u.id AS user_id, u.display_name, {IDENTIFIER} AS identifier,
+            CASE WHEN u.disabled_at IS NULL THEN 'active' ELSE 'disabled' END AS status,
+            ARRAY(SELECT t.name FROM team_memberships m JOIN teams t ON t.id=m.team_id
+                  WHERE m.user_id=u.id AND t.deleted_at IS NULL ORDER BY t.name) AS organizations,
+            COALESCE(d.items,'[]'::jsonb) AS devices,
+            d.items->0->>'app_version' AS app_version,
+            d.items->0->>'last_seen_at' AS last_seen_at
+          FROM users u CROSS JOIN LATERAL (
+            SELECT jsonb_agg(jsonb_build_object('name',name,'platform',platform,
+              'app_version',app_version,'last_seen_at',last_seen_at) ORDER BY {RECENT}) AS items
+            FROM devices WHERE user_id=u.id AND revoked_at IS NULL
+          ) d
+        )
+        SELECT jsonb_build_object(
+          'users',COALESCE((SELECT jsonb_agg(a ORDER BY last_seen_at::timestamptz DESC NULLS LAST,user_id)
+                            FROM accounts a),'[]'::jsonb),
+          'version_summary',COALESCE((SELECT jsonb_agg(v ORDER BY app_version IS NULL,count DESC,app_version)
+            FROM (SELECT app_version,count(*) AS count FROM accounts GROUP BY app_version) v),'[]'::jsonb)
+        )"#
+    );
+    Ok(Json(
+        sqlx::query_scalar(&sql)
+            .fetch_one(&c.pool)
+            .await
+            .map_err(db)?,
+    ))
+}
+
 pub(super) async fn list(State(c): State<C>, Path(name): Path<String>) -> Result<Json<Vec<Value>>> {
     let sql=match name.as_str(){
 
- "members"=>"SELECT m.team_id,m.user_id,m.role,m.member_note,u.display_name,m.gateway_disabled,(SELECT value FROM identities WHERE user_id=m.user_id AND verified ORDER BY created_at,kind LIMIT 1) AS identifier,NOT m.gateway_disabled AS enabled FROM team_memberships m JOIN users u ON u.id=m.user_id JOIN teams t ON t.id=m.team_id AND t.deleted_at IS NULL".into(),
+ "members"=>format!("SELECT m.team_id,m.user_id,m.role,m.member_note,u.display_name,m.gateway_disabled,
+    {IDENTIFIER} AS identifier,NOT m.gateway_disabled AS enabled,
+    d.app_version,d.platform AS device_platform,d.name AS device_name,d.last_seen_at,
+    COALESCE(d.total,0) AS active_device_count
+    FROM team_memberships m JOIN users u ON u.id=m.user_id
+    JOIN teams t ON t.id=m.team_id AND t.deleted_at IS NULL
+    LEFT JOIN LATERAL (SELECT app_version,platform,name,last_seen_at,count(*) OVER () AS total
+      FROM devices WHERE user_id=u.id AND revoked_at IS NULL ORDER BY {RECENT} LIMIT 1) d ON true"),
  "pending"=>"SELECT id,team_id,user_id,usage_day,model_id,reserved_micro FROM llm_intents WHERE status='pending_reconcile'".into(),
  _=>{let (table,pk,cols)=resource(&name)?;let filter=if pk.starts_with("team_id,"){" WHERE EXISTS(SELECT FROM teams WHERE id=team_id AND deleted_at IS NULL)"}else{""};format!("SELECT {pk},{cols} FROM {table}{filter}")}
  };

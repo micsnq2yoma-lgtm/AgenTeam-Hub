@@ -218,6 +218,76 @@ async fn postgres_console_and_private_icon() -> anyhow::Result<()> {
     assert_eq!(fetch("").await?.status(), S::NOT_FOUND);
     pg.add_team_member(t, uid, TeamRole::Member, chrono::Utc::now())
         .await?;
+    sqlx::query(
+        "UPDATE devices SET app_version='0.8.30',last_seen_at='2026-12-01T00:00Z' WHERE user_id=$1",
+    )
+    .bind(uid)
+    .execute(p)
+    .await?;
+    sqlx::query("INSERT INTO devices(id,user_id,name,platform,created_at,last_seen_at,revoked_at,app_version) VALUES
+        (gen_random_uuid(),$1,'older','windows',now(),'2026-11-01',NULL,'0.8.27'),
+        (gen_random_uuid(),$1,'revoked','windows',now(),'2026-12-02',now(),'9.9.9')").bind(uid).execute(p).await?;
+    let personal = Uuid::new_v4();
+    sqlx::query("INSERT INTO users(id,created_at,disabled_at) VALUES($1,now(),now())")
+        .bind(personal)
+        .execute(p)
+        .await?;
+    sqlx::query("INSERT INTO devices(id,user_id,name,platform,created_at,last_seen_at,revoked_at,app_version)
+        VALUES(gen_random_uuid(),$1,'retired','windows',now(),now(),now(),'9.9.9')").bind(personal).execute(p).await?;
+    let members = body(
+        call(
+            &app,
+            "GET",
+            "/api/admin/members",
+            &admin,
+            &csrf,
+            Value::Null,
+        )
+        .await,
+    )
+    .await;
+    let m = members
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["team_id"] == json!(t))
+        .unwrap();
+    assert_eq!(m["app_version"], "0.8.30");
+    assert_eq!(m["active_device_count"], 2);
+    assert_eq!(
+        m["last_seen_at"]
+            .as_str()
+            .unwrap()
+            .parse::<chrono::DateTime<chrono::Utc>>()?
+            .timestamp(),
+        1796083200
+    );
+    let path = "/api/admin/users";
+    assert_eq!(
+        call(&app, "GET", path, &viewer, &vc, Value::Null)
+            .await
+            .status(),
+        S::FORBIDDEN
+    );
+    let result = body(call(&app, "GET", path, &admin, &csrf, Value::Null).await).await;
+    let users = result["users"].as_array().unwrap();
+    let find = |id| users.iter().find(|u| u["user_id"] == json!(id)).unwrap();
+    let orgs = find(uid)["organizations"].as_array().unwrap();
+    assert!(orgs.contains(&json!("Demo")) && orgs.contains(&json!("Hospital")));
+    assert_eq!(find(uid)["devices"].as_array().unwrap().len(), 2);
+    assert_eq!(find(uid)["app_version"], "0.8.30");
+    assert_eq!(find(personal)["organizations"], json!([]));
+    assert_eq!(find(personal)["devices"], json!([]));
+    assert_eq!(find(personal)["status"], "disabled");
+    assert_eq!(find(personal)["app_version"], Value::Null);
+    let summary = result["version_summary"].as_array().unwrap();
+    assert!(summary.contains(&json!({"app_version":"0.8.30","count":1})));
+    assert!(summary
+        .iter()
+        .any(|v| v["app_version"].is_null() && v["count"].as_u64().unwrap() > 0));
+    for key in ["device_pubkey", "client_id", "token", "hash", "9.9.9"] {
+        assert!(!result.to_string().contains(key) && !members.to_string().contains(key));
+    }
     let r = fetch("").await?;
     assert_eq!(r.status(), S::OK);
     let tag = r.headers()["etag"].to_str()?;

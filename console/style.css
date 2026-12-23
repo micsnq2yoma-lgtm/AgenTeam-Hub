@@ -1180,3 +1180,16 @@ input::placeholder {
   background: var(--bg-inset);
   border-color: var(--control-line);
 }
+
+.device-info {
+  display: grid;
+  gap: 4px;
+  justify-items: start;
+}
+.version-filter {
+  border-radius: 999px;
+}
+.version-filter[aria-pressed="true"] {
+  background: var(--ink);
+  color: var(--paper);
+}
