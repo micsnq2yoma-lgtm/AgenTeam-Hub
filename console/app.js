@@ -11,8 +11,7 @@ let session,
   page = 0,
   team = "",
   tab = 0,
-  archived = false,
-  timer;
+  archived = false;
 function n(tag, cls, ...children) {
   const e = document.createElement(tag);
   if (cls) e.className = cls;
@@ -41,18 +40,69 @@ function btn(t, fn, c = "btn btn-sm", i) {
   return b;
 }
 const add = (t, f) => btn(t, f, "btn btn-primary", "Plus");
-function message(t) {
-  const o = dialog.open ? editor.querySelector("output") : $("output.toast");
-  o.textContent = t;
-  if (!dialog.open) {
-    clearTimeout(timer);
-    o.classList.add("show");
-    timer = setTimeout(() => o.classList.remove("show"), 4500);
+const scheme = window.matchMedia("(prefers-color-scheme: dark)");
+const themeButton = btn(
+  "",
+  () => {
+    const current = document.documentElement.dataset.colorScheme;
+    // First click switches away from the system palette, then cycle back.
+    const modes = scheme.matches
+      ? ["system", "light", "dark"]
+      : ["system", "dark", "light"];
+    const next = modes[(modes.indexOf(current) + 1) % modes.length];
+    setTheme(next);
+    try {
+      localStorage.setItem("console-theme", next);
+    } catch {
+      /* storage disabled */
+    }
+  },
+  "btn btn-sm theme-toggle",
+);
+function setTheme(value) {
+  const labels = { system: "跟随系统", light: "浅色", dark: "深色" };
+  const mode = Object.hasOwn(labels, value) ? value : "system";
+  document.documentElement.dataset.colorScheme = mode;
+  themeButton.textContent = "主题 · " + labels[mode];
+  themeButton.title = "切换浅色、深色或跟随系统";
+}
+setTheme("system");
+try {
+  setTheme(localStorage.getItem("console-theme"));
+} catch {
+  /* system default */
+}
+login.append(themeButton);
+
+function message(t, kind = "success") {
+  if (dialog.open) {
+    editor.querySelector("output").textContent = t;
+    return;
   }
+  const glyph = {
+    success: "Check",
+    warning: "AlertTriangle",
+    error: "X",
+    info: "Eye",
+  };
+  const close = btn(icon("X"), dismiss, "toast-close");
+  close.setAttribute("aria-label", "关闭提示");
+  const item = box(
+    "toast toast-" + kind,
+    icon(glyph[kind]),
+    n("span", "", t),
+    close,
+  );
+  const timer = setTimeout(dismiss, kind === "error" ? 5000 : 3000);
+  function dismiss() {
+    clearTimeout(timer);
+    item.remove();
+  }
+  $(".toast-stack").append(item);
 }
 window.addEventListener("unhandledrejection", (e) => {
   e.preventDefault();
-  message(e.reason.message || "操作失败");
+  message(e.reason?.message || "操作失败", "error");
 });
 const strength = "密码须为 16–256 位，含字母、数字和符号，不能包含账号名";
 async function api(path, method = "GET", data) {
@@ -192,7 +242,7 @@ async function init() {
   $(".console-shell").hidden = false;
   if (session.team_id != null) {
     main.append(
-      box("viewer-topbar", brand(), row(bindKey(), exit)),
+      box("viewer-topbar", brand(), row(themeButton, bindKey(), exit)),
       head("机构账单"),
       bills(session.team_id),
     );
@@ -230,7 +280,9 @@ async function init() {
       ),
     );
   }
-  rail.append(box("rail-footer", row(box("actor-chip", "总控管理员"), exit)));
+  rail.append(
+    box("rail-footer", themeButton, row(box("actor-chip", "总控管理员"), exit)),
+  );
   $(".console-shell").prepend(rail);
   await render();
 }
@@ -243,20 +295,31 @@ const panel = (t, b, ...c) =>
   );
 const badge = (v, t = "已启用", f = "已停用") =>
   n("span", "badge " + (v ? "badge-ok" : "badge-neutral"), v ? t : f);
-function table(h, rows) {
-  if (!rows.length) return box("muted", "暂无记录");
+const emptyState = (title, action) => box("empty-state", muted(title), action);
+function table(h, rows, right = []) {
+  if (!rows.length) return emptyState("暂无记录");
+  const headings = h.split(" ");
   const tr = (cells, tag) =>
     n(
       "tr",
       "",
-      cells.map((x) => n(tag, "", x ?? "—")),
+      cells.map((x, i) =>
+        n(
+          tag,
+          right.includes(i) ||
+            (headings[i] === "操作" && i === headings.length - 1)
+            ? "right"
+            : "",
+          x ?? "—",
+        ),
+      ),
     );
   return box(
     "scroll",
     n(
       "table",
       "data-table",
-      n("thead", "", tr(h.split(" "), "th")),
+      n("thead", "", tr(headings, "th")),
       n(
         "tbody",
         "",
@@ -508,6 +571,7 @@ function organizations() {
               btn("管理", open),
             ];
           }),
+        [1, 2],
       ),
     );
   }
@@ -528,12 +592,21 @@ function overview(t) {
       "概览与图标",
       btn("编辑组织", () => editOrg(t)),
       row(emblem(t), t.name, muted(t.slug)),
-      row(
-        "语音额度",
-        t.speech_daily_minutes + " 分钟 / 日",
-        t.speech_monthly_minutes + " 分钟 / 月",
+      n(
+        "dl",
+        "org-facts",
+        [
+          [
+            "语音日额度",
+            t.speech_daily_minutes.toLocaleString("zh-CN") + " 分钟 / 日",
+          ],
+          [
+            "语音月额度",
+            t.speech_monthly_minutes.toLocaleString("zh-CN") + " 分钟 / 月",
+          ],
+          ["创建时间", date(t.created_at)],
+        ].map(([key, value]) => box("", n("dt", "", key), n("dd", "", value))),
       ),
-      muted("创建于 " + date(t.created_at)),
     ),
     panel(
       "组织状态",
@@ -759,7 +832,13 @@ function grants() {
       ),
     );
   }
-  if (!cache.routes.length) main.append(muted("请先创建上游渠道"));
+  if (!cache.routes.length)
+    main.append(
+      emptyState(
+        "暂无可授权路由",
+        btn("前往上游渠道与路由", () => go(1)),
+      ),
+    );
 }
 function members() {
   const base = "teams/" + team,
@@ -871,14 +950,15 @@ function members() {
       "邀请码",
       add("签发邀请码", issue),
       table(
-        "前缀 已用/上限 到期 备注 状态",
+        "前缀 已用/上限 到期 备注 状态 操作",
         cache.codes.map((c) => [
           c.code_prefix,
           c.uses_count + " / " + (c.max_uses ?? "不限"),
           date(c.expires_at),
           c.note,
+          badge(!c.revoked_at, "有效", "已吊销"),
           c.revoked_at
-            ? "已吊销"
+            ? null
             : action(
                 "吊销",
                 code + "/" + c.id,
@@ -887,6 +967,7 @@ function members() {
                 "确认吊销？",
               ),
         ]),
+        [1, 2],
       ),
     ),
   );
@@ -961,6 +1042,7 @@ function budgets() {
             remove("budgets", b),
           ),
         ]),
+        [3],
       ),
     ),
   );
@@ -1026,6 +1108,7 @@ function channels() {
     );
   }
   main.append(head(pages[1], add("新建渠道", create)));
+  if (!cache.endpoints.length) main.append(emptyState("暂无上游渠道"));
   for (const e of cache.endpoints) {
     const creds = cache.credentials.filter((c) => c.endpoint_id === e.id),
       routes = cache.routes.filter((r) => r.endpoint_id === e.id);
@@ -1183,6 +1266,7 @@ function models() {
             remove("models", m),
           ),
         ]),
+        [3, 4],
       ),
     ),
   );
@@ -1223,6 +1307,7 @@ function bills(id) {
           r.requests,
           money(r.billing_micro_cny),
         ]),
+        [0, 3, 4],
       ),
     );
   }
@@ -1235,6 +1320,7 @@ function bills(id) {
           );
       }),
     );
+  bar.classList.add("bill-tools");
   bar.onchange = load;
   load();
   return box("card card-pad stack", bar, result);
@@ -1283,6 +1369,7 @@ function finance() {
             ),
           ),
         ]),
+        [1, 3],
       ),
     ),
   );
@@ -1316,6 +1403,7 @@ function finance() {
           f.month_start.slice(0, 7),
           "1 " + f.currency + " = " + f.cny_micro_per_unit / 1e6 + " 元",
         ]),
+        [0, 1],
       ),
     ),
   );
@@ -1375,8 +1463,13 @@ function plugins() {
               s.name,
               teamName(s.team_id),
               editable
-                ? btn(policies[s.policy], () => policy(s, path))
-                : policies[s.policy],
+                ? btn(
+                    policies[s.policy],
+                    () => policy(s, path),
+                    "btn btn-sm",
+                    "Edit3",
+                  )
+                : n("span", "tag", policies[s.policy]),
               s.install_count,
               details(
                 s.current_version || "无可用版本",
@@ -1403,20 +1496,22 @@ function plugins() {
               ),
             ];
           }),
+        [3],
       ),
     ),
     panel(
       "CI 发布令牌",
       add("签发令牌", issue),
       table(
-        "备注 机构 公开发布 创建时间 状态",
+        "备注 机构 公开发布 创建时间 状态 操作",
         scoped("publisher-tokens").map((t) => [
           t.note,
           teamName(t.team_id),
           t.allow_public ? "允许" : "禁止",
           date(t.created_at),
+          badge(!t.revoked_at, "有效", "已吊销"),
           t.revoked_at
-            ? "已吊销"
+            ? null
             : action(
                 "吊销",
                 "publisher-tokens/" + t.id,
@@ -1425,6 +1520,7 @@ function plugins() {
                 "确认吊销发布令牌？",
               ),
         ]),
+        [3],
       ),
     ),
   );
@@ -1495,8 +1591,16 @@ function security() {
           date(a.created_at),
           a.username,
           a.action,
-          JSON.stringify(a.target),
+          Object.assign(
+            n(
+              "code",
+              "audit-target",
+              a.target?.route ?? JSON.stringify(a.target),
+            ),
+            { title: JSON.stringify(a.target) },
+          ),
         ]),
+        [0],
       ),
     ),
   );
