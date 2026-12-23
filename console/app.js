@@ -11,7 +11,7 @@ let session,
   page = 0,
   team = "",
   tab = 0,
-  archived = false;
+  orgFilter = "0";
 function n(tag, cls, ...children) {
   const e = document.createElement(tag);
   if (cls) e.className = cls;
@@ -127,23 +127,26 @@ async function api(path, method = "GET", data) {
     if (err.includes("strong_password_required")) throw Error(strength);
     if (err.includes("team_code_pepper_unavailable"))
       throw Error("服务尚未配置邀请码密钥");
-    throw Error(
-      {
-        400: file
-          ? "请检查图片格式和尺寸（最大 2048 × 2048）"
-          : "请检查输入格式与关联配置",
-        401: "账号或密码错误，请重新登录",
-        403: "没有操作权限，请检查登录状态",
-        404: "记录不存在或组织已归档",
-        409: path.includes("/members")
-          ? "不能移除或降级最后一名所有者，请检查成员状态"
-          : path === "admin/teams"
-            ? "组织标识已占用"
-            : "记录冲突或仍被引用",
-        413: "图片过大，请压缩后重试",
-        415: "仅支持 PNG、JPEG、WebP",
-        429: "尝试过多，请稍后再试",
-      }[r.status] || "请求失败，请稍后重试",
+    throw Object.assign(
+      Error(
+        {
+          400: file
+            ? "请检查图片格式和尺寸（最大 2048 × 2048）"
+            : "请检查输入格式与关联配置",
+          401: "账号或密码错误，请重新登录",
+          403: "没有操作权限，请检查登录状态",
+          404: "记录不存在或组织已归档",
+          409: path.includes("/members")
+            ? "不能移除或降级最后一名所有者，请检查成员状态"
+            : path === "admin/teams"
+              ? "组织标识已占用"
+              : "记录冲突或仍被引用",
+          413: "图片过大，请压缩后重试",
+          415: "仅支持 PNG、JPEG、WebP",
+          429: "尝试过多，请稍后再试",
+        }[r.status] || "请求失败，请稍后重试",
+      ),
+      { status: r.status },
     );
   }
   return r.status === 204 ? null : r.json();
@@ -379,7 +382,11 @@ const member = (m) =>
 const scoped = (k, id = team) =>
   cache[k].filter((x) => !id || x.team_id === id);
 const teamSelect = () =>
-  select(cache.teams.filter((t) => !t.archived_at).map((t) => [t.id, t.name]));
+  select(
+    cache.teams
+      .filter((t) => !t.archived_at && !t.deleted_at)
+      .map((t) => [t.id, t.name]),
+  );
 const details = (title, ...c) =>
   n("details", "", n("summary", "", title), stack(...c));
 function drawer(title, body, save, label = "保存") {
@@ -469,12 +476,16 @@ async function render() {
         ["skills", "publisher-tokens"],
         ["console-accounts", "audit-logs"],
       ][page];
+  const history =
+    !team && page === 0 && orgFilter === "2" && session.team_id === null;
   const entries = await Promise.all(
     ["teams", ...list].map(async (k) => [
       k,
       await admin(
         k === "teams"
-          ? "teams?include_archived=true"
+          ? history
+            ? "teams?include_deleted=true"
+            : "teams?include_archived=true"
           : k === "codes"
             ? path + "/codes"
             : k,
@@ -483,6 +494,7 @@ async function render() {
   );
   if (ticket !== seq) return;
   cache = Object.fromEntries(entries);
+  cache.teams = cache.teams.filter((t) => Boolean(t.deleted_at) === history);
   main.replaceChildren();
   if (team) {
     const t = cache.teams.find((x) => x.id === team);
@@ -540,19 +552,43 @@ function organizations() {
     [
       ["0", "活跃组织"],
       ["1", "含已归档"],
+      ...(session.team_id === null ? [["2", "已删除"]] : []),
     ],
-    Number(archived),
+    orgFilter,
   );
   const list = box("card");
   function update() {
-    archived = filter.value === "1";
+    if (orgFilter === "2") {
+      list.replaceChildren(
+        table(
+          "组织 标识 状态 删除时间 操作",
+          cache.teams
+            .filter(
+              (t) =>
+                t.deleted_at &&
+                (t.name + " " + t.slug)
+                  .toLowerCase()
+                  .includes(search.value.trim().toLowerCase()),
+            )
+            .map((t) => [
+              t.name,
+              t.slug,
+              badge(false, "", "已删除"),
+              date(t.deleted_at),
+              btn("查看历史", () => deletedHistory(t)),
+            ]),
+          [3],
+        ),
+      );
+      return;
+    }
     list.replaceChildren(
       table(
         "组织 成员 语音分钟（日/月） 状态 操作",
         cache.teams
           .filter(
             (t) =>
-              (archived || !t.archived_at) &&
+              (orgFilter === "1" || !t.archived_at) &&
               (t.name + " " + t.slug)
                 .toLowerCase()
                 .includes(search.value.trim().toLowerCase()),
@@ -575,13 +611,16 @@ function organizations() {
       ),
     );
   }
-  filter.onchange = search.oninput = update;
+  filter.onchange = () => {
+    const reload = orgFilter === "2" || filter.value === "2";
+    orgFilter = filter.value;
+    if (reload) return render();
+    update();
+  };
+  search.oninput = update;
   update();
   main.append(
-    head(
-      pages[0],
-      add("新建组织", () => editOrg()),
-    ),
+    head(pages[0], orgFilter === "2" ? null : add("新建组织", () => editOrg())),
     row(search, filter),
     list,
   );
@@ -620,7 +659,212 @@ function overview(t) {
       badge(!t.archived_at, "活跃", "已归档"),
     ),
   );
+  dangerZone(t, seq);
 }
+const impactFields = [
+  ["成员", "member_count"],
+  ["只读账号", "viewer_count"],
+  ["预邀请", "invite_count"],
+  ["邀请码", "join_code_count"],
+  ["发布令牌", "publisher_count"],
+  ["私有插件", "skill_count"],
+  ["团队包", "bundle_count"],
+  ["待核销", "pending_reconcile"],
+];
+async function deletionPreview(t) {
+  const data = await admin("teams/" + t.id + "/deletion-preview");
+  if (
+    data.id !== t.id ||
+    data.slug !== t.slug ||
+    data.deleted_at ||
+    typeof data.protected !== "boolean" ||
+    !impactFields.every(
+      ([, key]) => Number.isSafeInteger(data[key]) && data[key] >= 0,
+    )
+  )
+    throw Error("组织状态异常，请刷新页面");
+  return data;
+}
+
+async function dangerZone(t, ticket) {
+  if (session.team_id !== null || t.deleted_at) return;
+  const zone = box("stack");
+  main.append(zone);
+  async function check(open) {
+    try {
+      const data = await deletionPreview(t);
+      if (ticket !== seq || !zone.isConnected) return;
+      if (data.protected) {
+        zone.replaceChildren(
+          panel("危险操作", null, muted("受保护的组织，不能删除。")),
+        );
+      } else if (open && !dialog.open) {
+        confirmDeletion(t, data);
+      } else {
+        zone.replaceChildren(
+          panel(
+            "危险操作",
+            btn("删除组织", () => check(true), "btn btn-danger-ghost"),
+            muted("删除后无法恢复。如需暂时停用，请使用归档。"),
+          ),
+        );
+      }
+    } catch (e) {
+      if (ticket !== seq) return;
+      if (e.status === 404 || e.status === 403) zone.replaceChildren();
+      else
+        zone.replaceChildren(
+          panel(
+            "危险操作",
+            btn("重试", () => check(false)),
+            muted("无法获取删除预览"),
+          ),
+        );
+    }
+  }
+  await check(false);
+}
+
+function confirmDeletion(t, preview) {
+  const modal = n("dialog", "delete-dialog");
+  modal.setAttribute("aria-label", "删除组织");
+  const identity = n("strong", ""),
+    slug = input(),
+    error = n("output", "output"),
+    summary = n("dl", "org-facts");
+  slug.autocomplete = "off";
+  slug.spellcheck = false;
+  slug.autocapitalize = "none";
+  const cancel = btn("取消", () => modal.close());
+  const submit = n("button", "btn delete-confirm", "确认删除");
+  submit.type = "button";
+  let busy = false;
+  function sync() {
+    submit.disabled =
+      busy || !preview || preview.protected || slug.value !== preview.slug;
+    cancel.disabled = slug.disabled = busy;
+  }
+  function show() {
+    identity.textContent = preview.name + " · " + preview.slug;
+    summary.replaceChildren(
+      ...impactFields.map(([label, key]) =>
+        box("", n("dt", "", label), n("dd", "", preview[key])),
+      ),
+    );
+    sync();
+  }
+  slug.oninput = sync;
+  modal.oncancel = (e) => {
+    if (busy) e.preventDefault();
+  };
+  modal.onclose = () => modal.remove();
+  modal.append(
+    n("h2", "drawer-title", "删除组织"),
+    identity,
+    n(
+      "p",
+      "",
+      "删除后不可恢复，组织标识永久保留。成员访问将停止，账号、邀请和令牌将失效，私有插件与团队包将冻结。历史财务账单与审计日志仍完整留存。",
+    ),
+    summary,
+    field("输入组织标识 " + preview.slug + " 确认", slug),
+    error,
+    row(cancel, submit),
+  );
+  document.body.append(modal);
+  show();
+  modal.showModal();
+  submit.onclick = async () => {
+    if (busy || !preview || preview.protected || slug.value !== preview.slug)
+      return;
+    busy = true;
+    sync();
+    error.textContent = "";
+    try {
+      await admin("teams/" + t.id + "/delete", "POST", {
+        confirm_slug: slug.value,
+        expected_preview: preview,
+      });
+    } catch (e) {
+      if (e.status === 409) {
+        preview = null;
+        slug.value = "";
+        try {
+          preview = await deletionPreview(t);
+          show();
+          error.textContent = preview.protected
+            ? "受保护的组织，不能删除。"
+            : "组织状态刚有变动，已刷新最新影响范围，请重新确认";
+        } catch {
+          error.textContent = "刷新影响范围失败，请关闭后重试";
+        }
+      } else {
+        error.textContent =
+          e.status === 422
+            ? "组织标识不匹配，请核对后重试"
+            : e.status
+              ? e.message
+              : "网络异常，未确认删除结果，请重试";
+      }
+      busy = false;
+      sync();
+      slug.focus();
+      return;
+    }
+    modal.close();
+    cache = {};
+    orgFilter = "0";
+    message("组织已删除");
+    await go(0);
+  };
+}
+
+async function deletedHistory(t) {
+  const ticket = ++seq;
+  main.replaceChildren(muted("正在加载…"));
+  const back = btn("‹ 已删除组织", () => go(0), "bc-back");
+  try {
+    const [pending, logs] = await Promise.all([
+      admin("pending"),
+      admin("audit-logs?limit=500"),
+    ]);
+    if (ticket !== seq) return;
+    const related = logs.filter(
+      ({ target }) =>
+        target?.team_id === t.id ||
+        target?.id === t.id ||
+        target?.before?.id === t.id,
+    );
+    main.replaceChildren(
+      back,
+      head(t.name, badge(false, "", "已删除")),
+      muted(t.slug + " · 删除于 " + date(t.deleted_at)),
+      n("h2", "card-title", "账单与对账"),
+      bills(t.id),
+      panel(
+        "待核销",
+        null,
+        table(
+          "日期 模型 预占",
+          pending
+            .filter((r) => r.team_id === t.id)
+            .map((r) => [r.usage_day, r.model_id, money(r.reserved_micro)]),
+          [0, 2],
+        ),
+      ),
+      panel(
+        "审计流水",
+        null,
+        muted("仅显示平台最近 500 条记录中明确关联此组织的操作"),
+        auditTable(related),
+      ),
+    );
+  } catch (e) {
+    if (ticket === seq)
+      main.replaceChildren(back, muted("历史记录加载失败，请返回重试"));
+  }
+}
+
 const groups = { domestic_default: "国内默认", overseas_premium: "海外高级" };
 const group = (g) => (Object.hasOwn(groups, g) ? groups[g] : g);
 function routeName(r) {
@@ -1274,7 +1518,7 @@ function models() {
 const monthNow = () =>
   new Date(Date.now() + 28800000).toISOString().slice(0, 7);
 function bills(id) {
-  const org = id ? null : select(cache.teams.map((t) => [t.id, t.name])),
+  const org = id ? null : teamSelect(),
     month = input("month", monthNow()),
     period = select([
       ["month", "月汇总"],
@@ -1353,22 +1597,24 @@ function finance() {
       null,
       table(
         "机构 日期 模型 预占 操作",
-        scoped("pending").map((r) => [
-          teamName(r.team_id),
-          r.usage_day,
-          r.model_id,
-          money(r.reserved_micro),
-          row(
-            btn("核销", () => settle(r)),
-            action(
-              "释放",
-              "pending",
-              { id: r.id, release: true },
-              "PUT",
-              "确认释放预占？",
+        scoped("pending")
+          .filter((r) => cache.teams.some((t) => t.id === r.team_id))
+          .map((r) => [
+            teamName(r.team_id),
+            r.usage_day,
+            r.model_id,
+            money(r.reserved_micro),
+            row(
+              btn("核销", () => settle(r)),
+              action(
+                "释放",
+                "pending",
+                { id: r.id, release: true },
+                "PUT",
+                "确认释放预占？",
+              ),
             ),
-          ),
-        ]),
+          ]),
         [1, 3],
       ),
     ),
@@ -1581,28 +1827,21 @@ function security() {
     ),
   );
   if (team) return plugins();
-  main.append(
-    panel(
-      "审计流水",
-      null,
-      table(
-        "时间 操作者 操作 目标",
-        cache["audit-logs"].map((a) => [
-          date(a.created_at),
-          a.username,
-          a.action,
-          Object.assign(
-            n(
-              "code",
-              "audit-target",
-              a.target?.route ?? JSON.stringify(a.target),
-            ),
-            { title: JSON.stringify(a.target) },
-          ),
-        ]),
-        [0],
+  main.append(panel("审计流水", null, auditTable(cache["audit-logs"])));
+}
+function auditTable(logs) {
+  return table(
+    "时间 操作者 操作 目标",
+    logs.map((a) => [
+      date(a.created_at),
+      a.username,
+      a.action,
+      Object.assign(
+        n("code", "audit-target", a.target?.route ?? JSON.stringify(a.target)),
+        { title: JSON.stringify(a.target) },
       ),
-    ),
+    ]),
+    [0],
   );
 }
 init();
