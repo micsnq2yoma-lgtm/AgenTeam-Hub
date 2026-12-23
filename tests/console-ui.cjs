@@ -5,6 +5,30 @@ const fs = require("node:fs"),
   assert = require("node:assert/strict");
 const created_at = "2026-01-01T00:00:00Z";
 const fixtures = {
+  members: [
+    {
+      team_id: "one",
+      user_id: "1",
+      display_name: "林晓",
+      identifier: "lin@example.org",
+      role: "member",
+      enabled: true,
+      app_version: "0.8.30",
+      device_platform: "windows",
+      active_device_count: 2,
+      last_seen_at: created_at,
+    },
+    {
+      team_id: "one",
+      user_id: "2",
+      display_name: "周宁",
+      identifier: "zhou@example.org",
+      role: "member",
+      enabled: true,
+      app_version: null,
+      active_device_count: 0,
+    },
+  ],
   features: { passkeys: false },
   session: { csrf: "mock", team_id: null },
   login: {},
@@ -43,6 +67,42 @@ const fixtures = {
       model: "示例",
       billing_micro_cny: 1230000,
     },
+  ],
+};
+fixtures.users = {
+  users: [
+    {
+      ...fixtures.members[0],
+      organizations: ["示例组织"],
+      devices: [
+        {
+          name: "Studio",
+          platform: "windows",
+          app_version: "0.8.30",
+          last_seen_at: created_at,
+        },
+        {
+          name: "Air",
+          platform: "macos",
+          app_version: "0.8.27",
+          last_seen_at: created_at,
+        },
+      ],
+    },
+    { ...fixtures.members[1], organizations: ["示例组织"], devices: [] },
+    {
+      user_id: "3",
+      display_name: "孙悦",
+      identifier: "sun@example.org",
+      organizations: [],
+      devices: [],
+      app_version: null,
+      status: "disabled",
+    },
+  ],
+  version_summary: [
+    { app_version: "0.8.30", count: 1 },
+    { app_version: null, count: 2 },
   ],
 };
 function inspect() {
@@ -339,8 +399,9 @@ function inspect() {
       await p.fill("[name=password]", "mock");
       await p.click("#login button[type=submit],#login .btn-primary");
       await p.locator(".org-link").waitFor();
+      const nav = (i) => p.locator('.rail-nav-btn[data-page="' + i + '"]');
       for (let i = 0; i < 6; i++) {
-        await p.locator(".rail-nav-btn").nth(i).click();
+        await nav(i).click();
         await snap("nav" + i);
         if ([1, 2].includes(i))
           check(
@@ -376,11 +437,42 @@ function inspect() {
           );
         if (i === 5) check((await p.locator("td code").count()) > 0, "audit");
       }
+      await p.getByText("用户与版本", { exact: true }).click();
+      await snap("users");
+      assert.ok(await nav(6).evaluate((b) => b.classList.contains("active")));
+      const list = p.locator("tbody");
+      for (const label of ["个人", "示例组织", "孙悦", "林晓", "禁用"])
+        assert.ok((await list.innerText()).includes(label));
+      assert.ok(
+        await p
+          .locator(".scroll")
+          .evaluateAll((nodes) =>
+            nodes.every((x) => x.scrollWidth <= x.clientWidth),
+          ),
+      );
+      await p.getByRole("button", { name: /v0.8.30/ }).click();
+      assert.equal(await list.locator("tr").count(), 1);
+      assert.ok((await list.innerText()).includes("林晓"));
+      await p.getByRole("button", { name: /全部/ }).click();
+      await p.locator("input[type=search]").fill("air");
+      assert.equal(await list.locator("tr").count(), 1);
       await p.locator(".rail-nav-btn").first().click();
       await p.click(".org-link");
       for (let i = 0; i < 6; i++) {
         await p.locator(".subtab-btn").nth(i).click();
         await snap("org" + i);
+        if (i === 1) {
+          const text = await p.locator("table").first().innerText();
+          for (const value of ["客户端版本", "v0.8.30", "+1", "—"])
+            assert.ok(text.includes(value), value);
+          assert.ok(
+            await p
+              .locator(".scroll")
+              .evaluateAll((nodes) =>
+                nodes.every((x) => x.scrollWidth <= x.clientWidth),
+              ),
+          );
+        }
         if (!i) check((await p.locator("dd").count()) >= 3, "quota");
         if (i === 2)
           check(
@@ -520,7 +612,7 @@ function inspect() {
         assert.equal(await download.failure(), null);
       }
       pending = holds("global");
-      await p.locator(".rail-nav-btn").nth(3).click();
+      await nav(3).click();
       await button("导出 CSV").waitFor();
       assert.equal(
         await p.locator(".bill-tools select").first().locator("option").count(),
@@ -539,7 +631,7 @@ function inspect() {
       await button("设置汇率").waitFor();
       assert.equal(await button("核销").count(), 0);
       pending = [{ ...holds("unknown")[0], team_id: "12345678-abcd-9876" }];
-      await p.locator(".rail-nav-btn").nth(3).click();
+      await nav(3).click();
       const unknown = p
         .locator("tbody tr")
         .filter({ hasText: "unknown-settle" });
@@ -548,7 +640,7 @@ function inspect() {
         [4, "签发令牌"],
         [5, "创建只读账号"],
       ]) {
-        await p.locator(".rail-nav-btn").nth(index).click();
+        await nav(index).click();
         await button(name).click();
         const options = await p
           .locator("dialog[open] select option")
@@ -580,6 +672,7 @@ function inspect() {
       mode = "viewer";
       await p.reload();
       await p.getByText("机构账单", { exact: true }).waitFor();
+      assert.equal(await p.getByText("用户与版本").count(), 0);
       assert.equal(await openDelete.count(), 0);
       assert.equal(await p.locator(".rail-nav-btn").count(), 0);
       await p.close();

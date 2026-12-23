@@ -196,6 +196,7 @@ const pages = [
   "全平台账单与对账",
   "平台插件与令牌",
   "控制台账号与安全",
+  "用户与版本",
 ];
 const tabs = [
   "概览与图标",
@@ -253,7 +254,7 @@ async function init() {
   }
   const rail = n("nav", "left-rail", brand());
   for (const [title, ids] of [
-    ["组织工作台", [0]],
+    ["组织工作台", [0, 6]],
     ["模型网关", [1, 2]],
     ["财务与平台", [3, 4, 5]],
   ]) {
@@ -261,8 +262,8 @@ async function init() {
       box(
         "rail-group",
         box("rail-group-label", title),
-        ids.map((i) =>
-          btn(
+        ids.map((i) => {
+          const button = btn(
             row(
               icon(
                 [
@@ -272,14 +273,17 @@ async function init() {
                   "Wallet",
                   "Package",
                   "ShieldCheck",
+                  "Users",
                 ][i],
               ),
               pages[i],
             ),
             () => go(i),
             "rail-nav-btn",
-          ),
-        ),
+          );
+          button.dataset.page = String(i);
+          return button;
+        }),
       ),
     );
   }
@@ -457,7 +461,9 @@ async function render() {
   main.replaceChildren(muted("正在加载…"));
   document
     .querySelectorAll(".rail-nav-btn")
-    .forEach((b, i) => b.classList.toggle("active", i === page));
+    .forEach((b) =>
+      b.classList.toggle("active", b.dataset.page === String(page)),
+    );
   const path = "teams/" + team;
   const list = team
     ? [
@@ -475,6 +481,7 @@ async function render() {
         ["pending", "fx"],
         ["skills", "publisher-tokens"],
         ["console-accounts", "audit-logs"],
+        ["users"],
       ][page];
   const history =
     !team && page === 0 && orgFilter === "2" && session.team_id === null;
@@ -533,7 +540,10 @@ async function render() {
       ),
     );
     [overview, members, grants, budgets, finance, security][tab](t);
-  } else [organizations, channels, models, finance, plugins, security][page]();
+  } else
+    [organizations, channels, models, finance, plugins, security, users][
+      page
+    ]();
 }
 
 const presets = {
@@ -1095,6 +1105,121 @@ function grants() {
       ),
     );
 }
+const versionLabel = (v) => (v ? "v" + v.replace(/^v/i, "") : "未上报");
+function versionCell(m) {
+  const label = m.app_version
+    ? n("span", "tag", versionLabel(m.app_version))
+    : "—";
+  const detail = [
+    m.device_platform,
+    m.last_seen_at && date(m.last_seen_at),
+  ].filter(Boolean);
+  const cell = box(
+    "device-info",
+    row(
+      label,
+      m.active_device_count > 1
+        ? muted("+" + (m.active_device_count - 1))
+        : null,
+    ),
+    detail.length ? muted(detail.join(" · ")) : null,
+  );
+  if (m.device_name) cell.title = m.device_name;
+  return cell;
+}
+
+function users() {
+  const { users, version_summary } = cache.users;
+  const search = input("search", "", false);
+  search.placeholder = "搜索姓名、标识、设备或组织";
+  search.setAttribute("aria-label", search.placeholder);
+  const filters = row(),
+    results = box("");
+  let selected;
+  function draw() {
+    const q = search.value.trim().toLowerCase();
+    const matches = users.filter(
+      (u) =>
+        (selected === undefined || u.app_version === selected) &&
+        [
+          u.display_name,
+          u.identifier,
+          u.user_id,
+          ...u.organizations,
+          ...u.devices.map((d) => d.name),
+        ].some((x) => x?.toLowerCase().includes(q)),
+    );
+    results.replaceChildren(
+      table(
+        "用户/标识 所属组织 设备与平台 客户端版本 最后活跃",
+        matches.map((u) => {
+          const d = u.devices[0];
+          const device = d
+            ? box(
+                "device-info",
+                row(
+                  d.name,
+                  u.devices.length > 1
+                    ? muted("+" + (u.devices.length - 1))
+                    : null,
+                ),
+                muted(d.platform),
+              )
+            : "—";
+          if (d)
+            device.title = u.devices
+              .map((x) =>
+                [
+                  x.name,
+                  x.platform,
+                  versionLabel(x.app_version),
+                  date(x.last_seen_at),
+                ].join(" · "),
+              )
+              .join("\n");
+          return [
+            box(
+              "device-info",
+              row(
+                u.display_name || "—",
+                u.status === "disabled" ? n("span", "tag", "禁用") : null,
+              ),
+              muted(u.identifier || u.user_id),
+            ),
+            u.organizations.join("、") || "个人",
+            device,
+            n("span", "tag", versionLabel(u.app_version)),
+            date(u.last_seen_at),
+          ];
+        }),
+      ),
+    );
+  }
+  function filter(label, value) {
+    const b = btn(
+      label,
+      () => {
+        selected = value;
+        for (const item of filters.children)
+          item.setAttribute("aria-pressed", String(item === b));
+        draw();
+      },
+      "btn btn-sm version-filter",
+    );
+    b.setAttribute("aria-pressed", String(value === undefined));
+    filters.append(b);
+  }
+  filter("全部 " + users.length);
+  for (const v of version_summary)
+    filter(versionLabel(v.app_version) + " (" + v.count + ")", v.app_version);
+  search.addEventListener("input", draw);
+  main.append(
+    head(pages[6], box("search-wrap", icon("Search"), search)),
+    box("card card-pad stack", filters, results),
+  );
+  draw();
+}
+
 function members() {
   const base = "teams/" + team,
     code = base + "/codes",
@@ -1162,12 +1287,13 @@ function members() {
       "成员",
       add("添加成员", () => edit()),
       table(
-        "成员 账号 角色 网关 操作",
+        "成员 账号 客户端版本 角色 网关 操作",
         scoped("members").map((m) => {
           const k = path + "/" + m.user_id;
           return [
             member(m),
             m.identifier,
+            versionCell(m),
             roles[m.role],
             badge(m.enabled),
             row(

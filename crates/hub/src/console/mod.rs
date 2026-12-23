@@ -164,6 +164,7 @@ pub fn router_with_pepper(
     });
     let routes = management::routes()
         .route("/api/session", get(session).delete(logout))
+        .route("/api/admin/users", get(admin::users))
         .route("/api/bills/{team}", get(billing::report))
         .route(
             "/api/admin/{resource}",
@@ -219,7 +220,8 @@ async fn guard(State(c): State<C>, mut req: Request, next: Next) -> Result<Respo
     let actor = Actor { id, team, digest };
     if req.uri().path().starts_with("/api/admin/") {
         if actor.team.is_some()
-            && (req.uri().path().ends_with("/delete")
+            && (req.uri().path() == "/api/admin/users"
+                || req.uri().path().ends_with("/delete")
                 || req.uri().path().ends_with("/deletion-preview"))
         {
             return Err(S::FORBIDDEN);
