@@ -1135,3 +1135,48 @@ input::placeholder {
   color: var(--ink-muted);
   opacity: 1;
 }
+
+.delete-dialog {
+  margin: auto;
+  width: min(480px, 94vw);
+  height: fit-content;
+  max-height: 90vh;
+  overflow: auto;
+  padding: 24px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--bg-card);
+  overflow-wrap: anywhere;
+}
+.delete-dialog[open] {
+  display: grid;
+  gap: 16px;
+}
+.delete-dialog p {
+  line-height: 1.65;
+  color: var(--ink-secondary);
+}
+.delete-dialog .row {
+  justify-content: flex-end;
+}
+.delete-dialog .output:empty {
+  display: none;
+}
+.delete-confirm {
+  transition: none;
+  background: light-dark(#ac3434, #ff9696);
+  color: var(--paper);
+  border-color: light-dark(#ac3434, #ff9696);
+}
+.delete-confirm:hover:enabled {
+  background: light-dark(#952929, #ffaaaa);
+  border-color: light-dark(#ac3434, #ff9696);
+}
+.delete-confirm:disabled,
+.delete-confirm:disabled:hover {
+  opacity: 1;
+  cursor: not-allowed;
+  color: var(--ink-muted);
+  background: var(--bg-inset);
+  border-color: var(--control-line);
+}

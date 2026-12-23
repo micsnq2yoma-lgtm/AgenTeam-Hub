@@ -6,7 +6,7 @@ const fs = require("node:fs"),
 const created_at = "2026-01-01T00:00:00Z";
 const fixtures = {
   features: { passkeys: false },
-  session: { csrf: "mock" },
+  session: { csrf: "mock", team_id: null },
   login: {},
   teams: [
     {
@@ -133,14 +133,129 @@ function inspect() {
         viewport: { width: 1440, height: 900 },
       });
       p.setDefaultTimeout(4000);
+      let deleted = false,
+        mode = "normal",
+        posts = 0,
+        previews = 0;
+      const org = fixtures.teams[0];
+      const holds = (prefix) =>
+        ["settle", "release"].map((op) => ({
+          id: prefix + "-" + op,
+          team_id: org.id,
+          model_id: prefix + "-" + op,
+          usage_day: "2026-01-01",
+          reserved_micro: 80000,
+        }));
+      let pending = holds("history");
+      const writes = [];
+      p.on("dialog", (d) => d.accept());
+      const preview = () => ({
+        id: org.id,
+        name: org.name,
+        slug: org.slug,
+        archived_at: null,
+        deleted_at: null,
+        deleted_by: null,
+        protected: mode === "protected",
+        status: "active",
+        member_count: posts >= 2 ? 4 : 3,
+        viewer_count: 2,
+        invite_count: 3,
+        join_code_count: 1,
+        publisher_count: 2,
+        skill_count: 5,
+        bundle_count: 6,
+        pending_reconcile: 2,
+      });
       p.on("pageerror", (e) => issues.add(e.message));
       p.on("console", (e) => {
-        if (e.type() === "error") issues.add(e.text());
+        // Chromium reports deliberate HTTP error responses separately from application errors.
+        if (
+          e.type() === "error" &&
+          !(
+            e.text().startsWith("Failed to load resource") &&
+            /teams\/one\/(delete|deletion-preview)$/.test(e.location().url) &&
+            /404|409|422/.test(e.text())
+          )
+        )
+          issues.add(e.text());
       });
       await p.route("**/*", (r) => {
         const u = new URL(r.request().url());
         if (u.origin !== "https://mock.invalid")
           throw Error("external request");
+        if (mode === "viewer" && u.pathname === "/api/session")
+          return r.fulfill({ json: { csrf: "viewer", team_id: "one" } });
+        if (mode === "viewer") assert.ok(!u.pathname.startsWith("/api/admin/"));
+        if (
+          u.pathname.startsWith("/api/bills/") &&
+          u.searchParams.has("format")
+        ) {
+          assert.equal(u.pathname, "/api/bills/one");
+          const fmt = u.searchParams.get("format");
+          return r.fulfill({
+            headers: {
+              "Content-Disposition": "attachment; filename=history." + fmt,
+              "Content-Type": "application/octet-stream",
+            },
+            body: "mock export",
+          });
+        }
+        if (u.pathname === "/api/admin/teams/one/deletion-preview") {
+          previews++;
+          return r.fulfill(
+            mode === "old" ? { status: 404, body: "" } : { json: preview() },
+          );
+        }
+        if (u.pathname === "/api/admin/teams/one/delete") {
+          assert.equal(r.request().method(), "POST");
+          assert.equal(r.request().headers()["x-console-csrf"], "mock");
+          assert.deepEqual(r.request().postDataJSON(), {
+            confirm_slug: "example",
+            expected_preview: preview(),
+          });
+          posts++;
+          if (posts < 3)
+            return r.fulfill({ status: posts === 1 ? 422 : 409, body: "" });
+          deleted = true;
+          return r.fulfill({
+            json: { id: org.id, slug: org.slug, deleted_at: created_at },
+          });
+        }
+        if (u.pathname === "/api/admin/teams") {
+          const history = u.searchParams.get("include_deleted") === "true";
+          const archived = {
+            ...org,
+            id: "two",
+            slug: "older",
+            name: "已归档样例",
+            archived_at: created_at,
+          };
+          return r.fulfill({
+            json: history
+              ? deleted
+                ? [{ ...org, archived_at: created_at, deleted_at: created_at }]
+                : []
+              : [...(deleted ? [] : [org]), archived],
+          });
+        }
+        if (u.pathname === "/api/admin/pending" && deleted) {
+          const req = r.request();
+          if (req.method() === "GET") return r.fulfill({ json: pending });
+          assert.equal(req.method(), "PUT");
+          assert.equal(req.headers()["x-console-csrf"], "mock");
+          const data = req.postDataJSON();
+          writes.push(data);
+          pending = pending.filter((x) => x.id !== data.id);
+          return r.fulfill({ json: {} });
+        }
+        if (u.pathname === "/api/admin/audit-logs" && deleted)
+          return r.fulfill({
+            json: [
+              { created_at, action: "team.delete", target: { id: "one" } },
+              { created_at, action: "other.org", target: { id: "two" } },
+            ],
+          });
         if (u.pathname.startsWith("/api/")) {
           if (u.pathname.endsWith("/codes"))
             return r.fulfill({
@@ -177,6 +292,16 @@ function inspect() {
           .getByText("正在加载…", { exact: true })
           .waitFor({ state: "hidden" });
         await p.waitForLoadState("networkidle");
+        // Measure resting colors, independent of the last click's hover transition.
+        await p.mouse.move(0, 0);
+        await p.evaluate(() =>
+          Promise.allSettled(
+            document
+              .getAnimations()
+              .filter((a) => a instanceof CSSTransition)
+              .map((a) => a.finished),
+          ),
+        );
         for (const width of [1100, 1440]) {
           await p.setViewportSize({
             width,
@@ -287,6 +412,158 @@ function inspect() {
       assert.equal(await p.locator("dialog output").innerText(), "检查输入");
       await snap("editor");
       await p.keyboard.press("Escape");
+      const button = (name) => p.getByRole("button", { name, exact: true });
+      const openDelete = button("删除组织");
+      await openDelete.click();
+      assert.ok(previews >= 2);
+      const confirm = button("确认删除"),
+        slug = p.locator("dialog[open] input");
+      assert.equal(await slug.inputValue(), "");
+      await slug.fill("Example");
+      assert.ok(await confirm.isDisabled());
+      await slug.fill("example ");
+      assert.ok(await confirm.isDisabled());
+      await slug.fill("example");
+      assert.ok(await confirm.isEnabled());
+      await snap("delete");
+      await p.evaluate(() => {
+        const original = window.fetch;
+        window.fetch = async (...args) => {
+          if (String(args[0]).endsWith("/delete")) {
+            window.fetch = original;
+            throw new TypeError("network");
+          }
+          return original(...args);
+        };
+      });
+      await confirm.click();
+      await p.getByText(/网络异常/).waitFor();
+      assert.equal(await slug.inputValue(), "example");
+      await confirm.click();
+      await p
+        .locator("dialog[open] output")
+        .filter({ hasText: "不匹配" })
+        .waitFor();
+      assert.equal(await slug.inputValue(), "example");
+      await confirm.click();
+      await p.getByText(/组织状态刚有变动/).waitFor();
+      assert.equal(await slug.inputValue(), "");
+      assert.ok(await confirm.isDisabled());
+      await p
+        .locator("dialog[open] dd")
+        .getByText("4", { exact: true })
+        .waitFor();
+      await slug.fill("example");
+      await confirm.evaluate((b) => {
+        b.click();
+        b.click();
+      });
+      await p.locator(".toast-success").waitFor();
+      assert.equal(posts, 3);
+      const filter = p.locator("main select").first();
+      await filter.waitFor();
+      assert.equal(await p.locator(".org-link").count(), 0);
+      await filter.selectOption({ label: "含已归档" });
+      assert.equal(await p.getByText(org.name, { exact: true }).count(), 0);
+      await filter.selectOption({ label: "已删除" });
+      await button("查看历史").waitFor();
+      assert.equal(await button("新建组织").count(), 0);
+      assert.equal(await button("管理").count(), 0);
+      await snap("deleted");
+      await button("查看历史").click();
+      await p.getByText("team.delete").waitFor();
+      await button("导出 CSV").waitFor();
+      await button("导出 XLSX").waitFor();
+      assert.equal(await p.getByText("other.org").count(), 0);
+      assert.deepEqual(await p.locator("main button").allTextContents(), [
+        "‹ 已删除组织",
+        "导出 XLSX",
+        "导出 CSV",
+        "核销",
+        "释放",
+        "核销",
+        "释放",
+      ]);
+      await snap("history");
+      async function reconcile(prefix) {
+        const row = (op) =>
+          p.locator("tbody tr").filter({ hasText: prefix + "-" + op });
+        await row("settle").getByRole("button", { name: "核销" }).click();
+        await p.locator("dialog[open] input").first().fill("42");
+        await button("保存").evaluate((b) => {
+          b.click();
+          b.click();
+        });
+        await p.locator("dialog[open]").waitFor({ state: "hidden" });
+        await row("settle").waitFor({ state: "detached" });
+        await row("release")
+          .getByRole("button", { name: "释放" })
+          .evaluate((b) => {
+            b.click();
+            b.click();
+          });
+        await row("release").waitFor({ state: "detached" });
+        await button("导出 CSV").waitFor();
+        assert.deepEqual(writes.splice(0), [
+          { id: prefix + "-settle", input: 42, read: 0, write: 0, output: 0 },
+          { id: prefix + "-release", release: true },
+        ]);
+      }
+      await reconcile("history");
+      await button("‹ 已删除组织").waitFor();
+      for (const fmt of ["csv", "xlsx"]) {
+        const [download] = await Promise.all([
+          p.waitForEvent("download"),
+          button("导出 " + fmt.toUpperCase()).click(),
+        ]);
+        assert.equal(download.suggestedFilename(), "history." + fmt);
+        assert.equal(await download.failure(), null);
+      }
+      pending = holds("global");
+      await p.locator(".rail-nav-btn").nth(3).click();
+      await button("导出 CSV").waitFor();
+      assert.equal(
+        await p.locator(".bill-tools select").first().locator("option").count(),
+        0,
+      );
+      const hold = p.locator("tbody tr").filter({ hasText: "global-settle" });
+      assert.match(await hold.innerText(), /示例组织/);
+      assert.match(await hold.innerText(), /已删除/);
+      assert.doesNotMatch(await hold.innerText(), /平台/);
+      await p
+        .locator(".toast")
+        .first()
+        .waitFor({ state: "hidden", timeout: 6000 });
+      await snap("global-pending");
+      await reconcile("global");
+      await button("设置汇率").waitFor();
+      assert.equal(await button("核销").count(), 0);
+      pending = [{ ...holds("unknown")[0], team_id: "12345678-abcd-9876" }];
+      await p.locator(".rail-nav-btn").nth(3).click();
+      const unknown = p
+        .locator("tbody tr")
+        .filter({ hasText: "unknown-settle" });
+      assert.equal(await unknown.locator("td").first().innerText(), "12345678");
+      for (const [index, name] of [
+        [4, "签发令牌"],
+        [5, "创建只读账号"],
+      ]) {
+        await p.locator(".rail-nav-btn").nth(index).click();
+        await button(name).click();
+        const options = await p
+          .locator("dialog[open] select option")
+          .allTextContents();
+        assert.deepEqual(options, index === 4 ? ["仅公开发布"] : []);
+        await p.keyboard.press("Escape");
+      }
+      deleted = false;
+      for (mode of ["protected", "old"]) {
+        await p.reload();
+        await p.click(".org-link");
+        if (mode === "protected") await p.getByText(/受保护/).waitFor();
+        await p.waitForLoadState("networkidle");
+        assert.equal(await openDelete.count(), 0);
+      }
       const toggle = p.locator(".theme-toggle");
       if (await toggle.count()) {
         await toggle.click();
@@ -300,6 +577,11 @@ function inspect() {
       await p.locator(".subtab-btn").nth(2).click();
       await p.getByText("前往上游渠道与路由", { exact: true }).click();
       await p.getByText("新建渠道", { exact: true }).waitFor();
+      mode = "viewer";
+      await p.reload();
+      await p.getByText("机构账单", { exact: true }).waitFor();
+      assert.equal(await openDelete.count(), 0);
+      assert.equal(await p.locator(".rail-nav-btn").count(), 0);
       await p.close();
     }
     console.log("Console UI violations:", [...issues]);
