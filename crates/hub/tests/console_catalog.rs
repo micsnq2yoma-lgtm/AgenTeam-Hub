@@ -1,5 +1,6 @@
 //! Integration tests for `GET /api/admin/catalog/zenmux` against PostgreSQL.
-//! Upstream models.dev is replaced by a local loopback mock (no external network).
+//! Official ZenMux and models.dev upstreams are replaced by local loopback
+//! mocks (no external network).
 
 use axum::{
     body::{to_bytes, Body},
@@ -26,59 +27,110 @@ const PW: &str = "A-very-test-only-4747!";
 
 fn fixture(models: usize) -> Value {
     let all = json!({
-        "zenmux": {
-            "models": {
-                "anthropic/claude-sonnet-4.5": {
-                    "id": "anthropic/claude-sonnet-4.5",
-                    "name": "Claude Sonnet 4.5",
-                    "reasoning": true,
-                    "limit": {"context": 200000, "output": 64000},
-                    "cost": {"input": 3, "output": 15, "cache_read": 0.3, "cache_write": 3.75}
-                },
-                "openai/gpt-5": {
-                    "id": "openai/gpt-5",
-                    "name": "GPT-5",
-                    "limit": {"context": 400000, "output": 128000},
-                    "cost": {"input": 1.25, "output": 10}
-                },
-                "deepseek/deepseek-v3.2": {
-                    "name": "DeepSeek V3.2",
-                    "reasoning": true,
-                    "limit": {"context": 128000, "output": 8192},
-                    "cost": {"input": 0.28, "output": 0.42}
+        "object": "list",
+        "data": [
+            {
+                "id": "anthropic/claude-sonnet-4.5",
+                "display_name": "Claude Sonnet 4.5",
+                "owned_by": "anthropic",
+                "capabilities": {"reasoning": true},
+                "context_length": 200000,
+                "max_tokens": 64000,
+                "pricings": {
+                    "prompt": [{"value": 3, "unit": "perMTokens", "currency": "USD"}],
+                    "completion": [{"value": 15, "unit": "perMTokens", "currency": "USD"}],
+                    "input_cache_read": [{"value": 0.3, "unit": "perMTokens", "currency": "USD"}],
+                    "input_cache_write": [{"value": 3.75, "unit": "perMTokens", "currency": "USD"}]
+                }
+            },
+            {
+                "id": "openai/gpt-5",
+                "display_name": "GPT-5",
+                "owned_by": "openai",
+                "context_length": 400000,
+                "max_tokens": 128000,
+                "pricings": {
+                    "prompt": [{"value": 1.25, "unit": "perMTokens", "currency": "USD"}],
+                    "completion": [{"value": 10, "unit": "perMTokens", "currency": "USD"}]
+                }
+            },
+            {
+                "id": "deepseek/deepseek-v3.2",
+                "display_name": "DeepSeek V3.2",
+                "owned_by": "deepseek",
+                "capabilities": {"reasoning": true},
+                "context_length": 128000,
+                "max_tokens": 8192,
+                "pricings": {
+                    "prompt": [{"value": 0.28, "unit": "perMTokens", "currency": "USD"}],
+                    "completion": [{"value": 0.42, "unit": "perMTokens", "currency": "USD"}]
                 }
             }
-        },
-        "openai": {"models": {"gpt-5": {"id": "gpt-5"}}}
+        ]
     });
     if models >= 3 {
         return all;
     }
     let mut trimmed = all.clone();
-    trimmed["zenmux"]["models"]
-        .as_object_mut()
+    trimmed["data"]
+        .as_array_mut()
         .unwrap()
-        .remove("openai/gpt-5");
+        .retain(|m| m["id"] != "openai/gpt-5");
     trimmed
+}
+
+fn dev_fallback_fixture() -> Value {
+    json!({
+        "zenmux": {
+            "models": {
+                "z-ai/glm-4.6": {
+                    "id": "z-ai/glm-4.6",
+                    "name": "GLM 4.6",
+                    "reasoning": true,
+                    "limit": {"context": 204800, "output": 131072},
+                    "cost": {"input": 0.45, "output": 2.24}
+                }
+            }
+        }
+    })
 }
 
 #[derive(Clone)]
 struct Mock {
     hits: Arc<AtomicUsize>,
     payload: Arc<Mutex<Option<Value>>>,
+    fallback_hits: Arc<AtomicUsize>,
+    fallback_payload: Arc<Mutex<Option<Value>>>,
 }
 
-async fn mock(initial: Value) -> (String, Mock) {
+async fn mock(initial: Value) -> (String, String, Mock) {
     let state = Mock {
         hits: Arc::new(AtomicUsize::new(0)),
         payload: Arc::new(Mutex::new(Some(initial))),
+        fallback_hits: Arc::new(AtomicUsize::new(0)),
+        fallback_payload: Arc::new(Mutex::new(None)),
     };
     let app = Router::new()
         .route(
-            "/api.json",
+            "/api/v1/models",
             get(|State(s): State<Mock>| async move {
                 s.hits.fetch_add(1, Ordering::SeqCst);
                 match s.payload.lock().unwrap().clone() {
+                    Some(body) => (
+                        StatusCode::OK,
+                        [("content-type", "application/json")],
+                        body.to_string(),
+                    )
+                        .into_response(),
+                    None => StatusCode::BAD_GATEWAY.into_response(),
+                }
+            }),
+        )
+        .route(
+            "/api.json",
+            get(|State(s): State<Mock>| async move {
+                s.fallback_hits.fetch_add(1, Ordering::SeqCst);
+                match s.fallback_payload.lock().unwrap().clone() {
                     Some(body) => (
                         StatusCode::OK,
                         [("content-type", "application/json")],
@@ -95,7 +147,11 @@ async fn mock(initial: Value) -> (String, Mock) {
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    (format!("http://{addr}/api.json"), state)
+    (
+        format!("http://{addr}/api/v1/models"),
+        format!("http://{addr}/api.json"),
+        state,
+    )
 }
 
 async fn call(
@@ -164,8 +220,9 @@ async fn zenmux_catalog_auth_cache_and_degradation() -> anyhow::Result<()> {
         .id;
     console::create(&pool, "viewer", Some(team), PW).await?;
 
-    let (mock_url, mock) = mock(fixture(3)).await;
+    let (mock_url, fallback_url, mock) = mock(fixture(3)).await;
     std::env::set_var("HUB_ZENMUX_CATALOG_URL", &mock_url);
+    std::env::set_var("HUB_ZENMUX_CATALOG_FALLBACK_URL", &fallback_url);
     let key = || MasterKey::from_bytes([77; 32], None);
     let app = console::router_with_pepper(pool.clone(), key(), None, None)?;
     let (cookie, csrf) = login(&app, "root").await;
@@ -229,6 +286,7 @@ async fn zenmux_catalog_auth_cache_and_degradation() -> anyhow::Result<()> {
     assert_eq!(r.status(), StatusCode::OK);
     assert_eq!(body(r).await["models"].as_array().unwrap().len(), 3);
     assert_eq!(mock.hits.load(Ordering::SeqCst), 1);
+    assert_eq!(mock.fallback_hits.load(Ordering::SeqCst), 0);
 
     // `?refresh=1` bypasses the TTL cache and picks up upstream changes.
     *mock.payload.lock().unwrap() = Some(fixture(2));
@@ -291,6 +349,37 @@ async fn zenmux_catalog_auth_cache_and_degradation() -> anyhow::Result<()> {
     )
     .await;
     assert_eq!(body(r).await["fetched_at"], stale_at);
+
+    // Primary failure falls back to models.dev for a fresh catalog cache.
+    *mock.fallback_payload.lock().unwrap() = Some(dev_fallback_fixture());
+    let fallback_before = mock.fallback_hits.load(Ordering::SeqCst);
+    let fallback_app = console::router_with_pepper(pool.clone(), key(), None, None)?;
+    let (fb_cookie, fb_csrf) = login(&fallback_app, "root").await;
+    let r = call(
+        &fallback_app,
+        "GET",
+        "/api/admin/catalog/zenmux",
+        &fb_cookie,
+        &fb_csrf,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = body(r).await;
+    assert_eq!(v["stale"], json!(false));
+    let models = v["models"].as_array().unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0]["id"], json!("z-ai/glm-4.6"));
+    assert_eq!(models[0]["vendor"], json!("z-ai"));
+    assert_eq!(models[0]["supports_thinking"], json!(true));
+    assert_eq!(
+        models[0]["cost_usd_per_1m"],
+        json!([450_000, 0, 0, 2_240_000])
+    );
+    assert_eq!(
+        mock.fallback_hits.load(Ordering::SeqCst),
+        fallback_before + 1
+    );
 
     // Successful admin reads are audited by route template only.
     let reads: i64 = sqlx::query_scalar(
