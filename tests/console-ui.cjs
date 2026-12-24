@@ -229,6 +229,15 @@ function inspect() {
         },
       ];
       const pickerWrites = [];
+      const pickerPosts = [];
+      let pickerGrants = [
+        {
+          team_id: "one",
+          route_id: "route-z",
+          is_exclusive_override: false,
+          enabled: true,
+        },
+      ];
       const pickerRoutes = [
         {
           id: "route-z",
@@ -271,6 +280,10 @@ function inspect() {
         },
       ];
       const org = fixtures.teams[0];
+      const freshOrg = (id, name) => ({ ...org, id, slug: id, name });
+      const freshA = freshOrg("new-a", "新建组织 A"),
+        freshB = freshOrg("new-b", "新建组织 B"),
+        freshC = freshOrg("new-c", "新建组织 C");
       const holds = (prefix) =>
         ["settle", "release"].map((op) => ({
           id: prefix + "-" + op,
@@ -369,7 +382,9 @@ function inspect() {
               ? deleted
                 ? [{ ...org, archived_at: created_at, deleted_at: created_at }]
                 : []
-              : [...(deleted ? [] : [org]), archived],
+              : picker
+                ? [org, freshA, freshB, freshC, archived]
+                : [...(deleted ? [] : [org]), archived],
           });
         }
         if (u.pathname === "/api/admin/pending" && deleted) {
@@ -473,6 +488,68 @@ function inspect() {
             },
           });
         }
+        if (u.pathname.match(/^\/api\/admin\/teams\/[^/]+\/bind-route$/)) {
+          const req = r.request();
+          assert.equal(req.method(), "POST");
+          assert.equal(req.headers()["x-console-csrf"], "mock");
+          const teamId = u.pathname.split("/")[4];
+          const body = req.postDataJSON();
+          pickerPosts.push({ team: teamId, body });
+          const route = pickerRoutes.find((x) => x.id === body.route_id);
+          assert.ok(route, "unknown route " + body.route_id);
+          const prev = pickerGrants.find(
+            (g) => g.team_id === teamId && g.route_id === route.id,
+          );
+          pickerGrants = [
+            ...pickerGrants.filter(
+              (g) => !(g.team_id === teamId && g.route_id === route.id),
+            ),
+            {
+              team_id: teamId,
+              route_id: route.id,
+              is_exclusive_override:
+                body.is_exclusive_override ?? prev?.is_exclusive_override ?? false,
+              enabled: true,
+            },
+          ];
+          const selected =
+            Array.isArray(body.model_ids) &&
+            body.bind_all_enabled_models !== true
+              ? body.model_ids
+              : registry
+                  .filter(
+                    (m) =>
+                      m.enabled === true && m.group_key === route.group_key,
+                  )
+                  .map((m) => m.id);
+          for (const id of selected)
+            registryBindings = [
+              ...registryBindings.filter(
+                (x) =>
+                  !(
+                    x.team_id === teamId &&
+                    x.route_id === route.id &&
+                    x.model === id
+                  ),
+              ),
+              {
+                team_id: teamId,
+                route_id: route.id,
+                model: id,
+                group_key: route.group_key,
+                enabled: true,
+              },
+            ];
+          return r.fulfill({
+            json: {
+              team_id: teamId,
+              route_id: route.id,
+              group_key: route.group_key,
+              grant_enabled: true,
+              bound_models_count: selected.length,
+            },
+          });
+        }
         if (picker) {
           const resource = u.pathname.replace(/^\/api\/admin\//, "");
           if (resource === "models" || resource === "bindings") {
@@ -533,16 +610,7 @@ function inspect() {
               ],
             });
           if (resource === "grants")
-            return r.fulfill({
-              json: [
-                {
-                  team_id: "one",
-                  route_id: "route-z",
-                  is_exclusive_override: false,
-                  enabled: true,
-                },
-              ],
-            });
+            return r.fulfill({ json: pickerGrants });
         }
         if (u.pathname.startsWith("/api/")) {
           if (u.pathname.endsWith("/codes"))
@@ -897,7 +965,7 @@ function inspect() {
         ),
       );
       const routeSelect = p.locator(".zx-filters select").nth(1);
-      assert.equal(await routeSelect.locator("option").count(), 1);
+      assert.equal(await routeSelect.locator("option").count(), 2);
       assert.ok(
         (await routeSelect.locator("option").first().innerText()).includes(
           "zenmux",
@@ -993,6 +1061,101 @@ function inspect() {
       await button("刷新目录").click();
       await p.getByText("模型目录已刷新", { exact: true }).waitFor();
       assert.equal(catalogHits, 1);
+      await p
+        .locator(".toast")
+        .first()
+        .waitFor({ state: "hidden", timeout: 6000 });
+      // New org without a route grant: banner explains the state, and a
+      // single model check opens the grant + binding atomically.
+      const orgSel = p.locator(".zx-filters select").first();
+      await orgSel.selectOption({ label: "新建组织 A" });
+      await p.getByText("该组织尚未接入此线路", { exact: true }).waitFor();
+      await snap("neworg");
+      await gpt.locator("input[type=checkbox]").check();
+      await p.waitForFunction(
+        () => !document.querySelector(".zx-row input:disabled"),
+      );
+      assert.equal(pickerWrites.length, 4);
+      assert.equal(pickerPosts.length, 1);
+      assert.deepEqual(pickerPosts[0], {
+        team: "new-a",
+        body: {
+          route_id: "route-z",
+          model_ids: ["reg-existing"],
+          bind_all_enabled_models: false,
+        },
+      });
+      assert.ok(await gpt.locator("input[type=checkbox]").isChecked());
+      await p
+        .getByText("该组织尚未接入此线路", { exact: true })
+        .waitFor({ state: "hidden" });
+      // Banner button on another fresh org binds every enabled model at once.
+      await orgSel.selectOption({ label: "新建组织 B" });
+      await p.getByText("该组织尚未接入此线路", { exact: true }).waitFor();
+      await p
+        .getByRole("button", { name: "一键接入并绑定全部已启用模型" })
+        .click();
+      await p
+        .getByText("已接入线路并绑定 2 个模型", { exact: true })
+        .waitFor();
+      assert.equal(pickerPosts.length, 2);
+      assert.deepEqual(pickerPosts[1], {
+        team: "new-b",
+        body: { route_id: "route-z", bind_all_enabled_models: true },
+      });
+      assert.equal(
+        await p.getByText("该组织尚未接入此线路", { exact: true }).count(),
+        0,
+      );
+      assert.ok(await gpt.locator("input[type=checkbox]").isChecked());
+      assert.ok(await claude.locator("input[type=checkbox]").isChecked());
+      assert.equal(await p.locator(".zx-row input:checked").count(), 2);
+      await p
+        .locator(".toast")
+        .first()
+        .waitFor({ state: "hidden", timeout: 6000 });
+      // Teams table entry: one-click upstream dialog with subset selection.
+      await nav(0).click();
+      const orgFilterSel = p.locator("main select").first();
+      await orgFilterSel.selectOption("0");
+      const freshCRow = p.locator("tbody tr").filter({ hasText: "新建组织 C" });
+      await freshCRow.waitFor();
+      await freshCRow.getByRole("button", { name: "一键接入上游" }).click();
+      const bindDlg = p.locator("dialog[open]");
+      await bindDlg.waitFor();
+      assert.ok(
+        (await bindDlg.locator("select option").first().innerText()).includes(
+          "zenmux · overseas_premium · 2 个模型",
+        ),
+      );
+      const bindAllBox = bindDlg
+        .locator("label")
+        .filter({ hasText: "绑定该线路全部已启用模型" })
+        .locator("input");
+      assert.ok(await bindAllBox.isChecked());
+      assert.match(await bindDlg.innerText(), /将绑定 2 个已启用模型/);
+      await snap("bind-dialog");
+      await bindAllBox.uncheck();
+      const claudePick = bindDlg
+        .locator("label")
+        .filter({ hasText: "Claude Sonnet 4.5" });
+      await claudePick.locator("input").check();
+      await bindDlg.getByRole("button", { name: "确认绑定" }).click();
+      await bindDlg.waitFor({ state: "hidden" });
+      await p
+        .getByText("已接入 zenmux · overseas_premium，绑定 1 个模型", {
+          exact: true,
+        })
+        .waitFor();
+      assert.equal(pickerPosts.length, 3);
+      assert.deepEqual(pickerPosts[2], {
+        team: "new-c",
+        body: {
+          route_id: "route-z",
+          model_ids: ["reg-1"],
+          bind_all_enabled_models: false,
+        },
+      });
       await p
         .locator(".toast")
         .first()

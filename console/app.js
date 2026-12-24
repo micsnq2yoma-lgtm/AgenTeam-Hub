@@ -637,7 +637,15 @@ function organizations() {
               t.member_count,
               t.speech_daily_minutes + " / " + t.speech_monthly_minutes,
               badge(!t.archived_at, "活跃", "已归档"),
-              btn("管理", open),
+              row(
+                btn(
+                  "一键接入上游",
+                  () => bindRouteDialog(t),
+                  "btn btn-sm",
+                  "Route",
+                ),
+                btn("管理", open),
+              ),
             ];
           }),
         [1, 2],
@@ -658,6 +666,104 @@ function organizations() {
     list,
   );
 }
+async function bindRouteDialog(t) {
+  let routes, endpoints, models;
+  try {
+    [routes, endpoints, models] = await Promise.all([
+      admin("routes"),
+      admin("endpoints"),
+      admin("models"),
+    ]);
+  } catch (e) {
+    message(e.message || "加载上游线路失败", "error");
+    return;
+  }
+  const enabled = (Array.isArray(routes) ? routes : []).filter(
+    (r) => r && r.enabled,
+  );
+  if (!enabled.length) {
+    message("暂无已启用的上游线路", "warning");
+    return;
+  }
+  const vendorOf = (r) =>
+    (Array.isArray(endpoints) ? endpoints : []).find(
+      (e) => e.id === r.endpoint_id,
+    )?.vendor || "上游";
+  const enabledModels = (r) =>
+    (Array.isArray(models) ? models : []).filter(
+      (m) => m && m.enabled && m.group_key === r.group_key,
+    );
+  const routeSel = select(
+    enabled.map((r) => [
+      r.id,
+      vendorOf(r) +
+        " · " +
+        r.group_key +
+        " · " +
+        enabledModels(r).length +
+        " 个模型",
+    ]),
+    enabled[0].id,
+  );
+  const all = check("绑定该线路全部已启用模型", true);
+  const subset = box("stack");
+  let picks = new Map();
+  function drawModels() {
+    const r = enabled.find((x) => x.id === routeSel.value);
+    const list = r ? enabledModels(r) : [];
+    picks = new Map();
+    if (checked(all)) {
+      subset.replaceChildren(muted("将绑定 " + list.length + " 个已启用模型"));
+      return;
+    }
+    subset.replaceChildren(
+      ...(list.length
+        ? list.map((m) => {
+            const l = check(m.display_name + " · " + m.public_model_id);
+            picks.set(m.id, l);
+            return l;
+          })
+        : [muted("该线路暂无已启用模型")]),
+    );
+  }
+  routeSel.onchange = drawModels;
+  all.addEventListener("change", drawModels);
+  drawModels();
+  let notice = "";
+  drawer(
+    "一键接入上游",
+    stack(field("上游线路", routeSel), all, subset),
+    async () => {
+      const r = enabled.find((x) => x.id === routeSel.value);
+      if (!r) throw Error("请选择上游线路");
+      const body = { route_id: r.id };
+      if (checked(all)) body.bind_all_enabled_models = true;
+      else {
+        const ids = [...picks.entries()]
+          .filter(([, l]) => checked(l))
+          .map(([id]) => id);
+        if (!ids.length) throw Error("请至少勾选一个模型");
+        body.model_ids = ids;
+        body.bind_all_enabled_models = false;
+      }
+      const res = await admin("teams/" + t.id + "/bind-route", "POST", body);
+      notice =
+        "已接入 " +
+        vendorOf(r) +
+        " · " +
+        r.group_key +
+        "，绑定 " +
+        (res?.bound_models_count ?? 0) +
+        " 个模型";
+    },
+    "确认绑定",
+    async () => {
+      await render();
+      message(notice, "success");
+    },
+  );
+}
+
 function overview(t) {
   main.append(
     panel(
@@ -1918,11 +2024,12 @@ function zenmux() {
         ep?.vendor === "zenmux" ||
         r.group_key === "zenmux" ||
         r.group_key === "overseas_premium";
-      const granted = cache.grants.some(
-        (g) => g.team_id === view.orgId && g.route_id === r.id && g.enabled,
-      );
-      return kind && granted && r.enabled !== false;
+      return kind && r.enabled !== false;
     });
+  const grantedFor = (r) =>
+    (cache.grants || []).some(
+      (g) => g.team_id === view.orgId && g.route_id === r.id && g.enabled,
+    );
   const currentRoute = () => {
     const list = routes();
     if (!list.some((r) => r.id === view.routeId))
@@ -1942,6 +2049,46 @@ function zenmux() {
       (b) =>
         b.team_id === view.orgId && b.route_id === r.id && b.model === reg.id,
     );
+  const bindLocally = (route, target, enabled) => {
+    cache.bindings = [
+      ...cache.bindings.filter(
+        (b) =>
+          !(
+            b.team_id === view.orgId &&
+            b.route_id === route.id &&
+            b.model === target.id
+          ),
+      ),
+      {
+        team_id: view.orgId,
+        route_id: route.id,
+        model: target.id,
+        group_key: route.group_key,
+        enabled,
+      },
+    ];
+  };
+  async function reloadAccess() {
+    try {
+      const [grants, bindings] = await Promise.all([
+        admin("grants"),
+        admin("bindings"),
+      ]);
+      if (Array.isArray(grants)) cache.grants = grants;
+      if (Array.isArray(bindings)) cache.bindings = bindings;
+    } catch {
+      /* keep local state */
+    }
+  }
+  async function bindAll(route) {
+    const res = await admin("teams/" + view.orgId + "/bind-route", "POST", {
+      route_id: route.id,
+      bind_all_enabled_models: true,
+    });
+    await reloadAccess();
+    drawList();
+    message("已接入线路并绑定 " + (res?.bound_models_count ?? 0) + " 个模型");
+  }
   const isPicked = (m, r) => {
     const reg = registryFor(m, r);
     if (!reg || reg.enabled === false) return false;
@@ -2063,30 +2210,33 @@ function zenmux() {
             x.id === target.id ? target : x,
           );
         }
-        await put("bindings", {
-          team_id: view.orgId,
-          route_id: route.id,
-          model: target.id,
-          group_key: route.group_key,
-          enabled: true,
-        });
-        cache.bindings = [
-          ...cache.bindings.filter(
-            (b) =>
-              !(
-                b.team_id === view.orgId &&
-                b.route_id === route.id &&
-                b.model === target.id
-              ),
-          ),
-          {
+        if (!grantedFor(route)) {
+          await admin("teams/" + view.orgId + "/bind-route", "POST", {
+            route_id: route.id,
+            model_ids: [target.id],
+            bind_all_enabled_models: false,
+          });
+          cache.grants = [
+            ...(cache.grants || []).filter(
+              (g) => !(g.team_id === view.orgId && g.route_id === route.id),
+            ),
+            {
+              team_id: view.orgId,
+              route_id: route.id,
+              is_exclusive_override: false,
+              enabled: true,
+            },
+          ];
+        } else {
+          await put("bindings", {
             team_id: view.orgId,
             route_id: route.id,
             model: target.id,
             group_key: route.group_key,
             enabled: true,
-          },
-        ];
+          });
+        }
+        bindLocally(route, target, true);
       } else {
         if (!target) throw Error("模型尚未注册");
         await put("bindings", {
@@ -2096,23 +2246,7 @@ function zenmux() {
           group_key: route.group_key,
           enabled: false,
         });
-        cache.bindings = [
-          ...cache.bindings.filter(
-            (b) =>
-              !(
-                b.team_id === view.orgId &&
-                b.route_id === route.id &&
-                b.model === target.id
-              ),
-          ),
-          {
-            team_id: view.orgId,
-            route_id: route.id,
-            model: target.id,
-            group_key: route.group_key,
-            enabled: false,
-          },
-        ];
+        bindLocally(route, target, false);
       }
       drawList();
     } catch (e) {
@@ -2130,14 +2264,28 @@ function zenmux() {
     if (!route) {
       listBox.replaceChildren(
         emptyState(
-          "该组织暂无已授权的 ZenMux 路由",
+          "暂无可用 ZenMux 上游线路",
           btn("前往上游渠道与路由", () => go(1)),
         ),
       );
       return;
     }
+    const banner = grantedFor(route)
+      ? null
+      : box(
+          "card card-pad row zx-banner",
+          muted("该组织尚未接入此线路"),
+          btn(
+            "一键接入并绑定全部已启用模型",
+            () => bindAll(route),
+            "btn btn-sm",
+            "Route",
+          ),
+        );
     if (catalogLoading || fxLoading) {
-      listBox.replaceChildren(emptyState("正在加载模型目录…"));
+      listBox.replaceChildren(
+        ...[banner, emptyState("正在加载模型目录…")].filter(Boolean),
+      );
       return;
     }
     const q = view.query;
@@ -2150,10 +2298,13 @@ function zenmux() {
     });
     if (!models.length) {
       listBox.replaceChildren(
-        emptyState(
-          catalog.models.length ? "没有匹配的模型" : "目录暂无可选模型",
-          catalog.models.length ? null : btn("刷新目录", () => go(7)),
-        ),
+        ...[
+          banner,
+          emptyState(
+            catalog.models.length ? "没有匹配的模型" : "目录暂无可选模型",
+            catalog.models.length ? null : btn("刷新目录", () => go(7)),
+          ),
+        ].filter(Boolean),
       );
       return;
     }
@@ -2190,7 +2341,7 @@ function zenmux() {
         });
         return d;
       });
-    listBox.replaceChildren(box("card zx-card", sections));
+    listBox.replaceChildren(...[banner, box("card zx-card", sections)].filter(Boolean));
   }
   async function loadFx() {
     try {

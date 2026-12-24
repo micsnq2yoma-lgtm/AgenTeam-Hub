@@ -1,6 +1,7 @@
 //! Dedicated listener. No client bearer tokens or trust in forwarded identity.
 mod admin;
 mod billing;
+mod binding;
 mod catalog;
 mod management;
 #[cfg(target_os = "linux")]
@@ -170,6 +171,10 @@ pub fn router_with_pepper(
         .route("/api/session", get(session).delete(logout))
         .route("/api/admin/users", get(admin::users))
         .route("/api/admin/catalog/zenmux", get(catalog::zenmux))
+        .route(
+            "/api/admin/teams/{team}/bind-route",
+            post(binding::bind_route),
+        )
         .route("/api/admin/fx/live", get(rates::live))
         .route("/api/admin/fx/refresh", post(rates::refresh))
         .route("/api/admin/fx/sync-models", post(rates::sync_models))

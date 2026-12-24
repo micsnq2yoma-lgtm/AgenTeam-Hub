@@ -1220,6 +1220,10 @@ input::placeholder {
 .zx-card {
   overflow: hidden;
 }
+.zx-banner {
+  justify-content: space-between;
+  gap: 12px;
+}
 .zx-vendor + .zx-vendor {
   border-top: 1px solid var(--line);
 }
