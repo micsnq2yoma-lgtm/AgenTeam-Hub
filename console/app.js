@@ -144,6 +144,8 @@ async function api(path, method = "GET", data) {
           413: "图片过大，请压缩后重试",
           415: "仅支持 PNG、JPEG、WebP",
           429: "尝试过多，请稍后再试",
+          502: "上游服务暂不可用，请稍后重试",
+          503: "服务暂不可用，请稍后重试",
         }[r.status] || "请求失败，请稍后重试",
       ),
       { status: r.status },
@@ -197,6 +199,7 @@ const pages = [
   "平台插件与令牌",
   "控制台账号与安全",
   "用户与版本",
+  "ZenMux 模型选配",
 ];
 const tabs = [
   "概览与图标",
@@ -255,7 +258,7 @@ async function init() {
   const rail = n("nav", "left-rail", brand());
   for (const [title, ids] of [
     ["组织工作台", [0, 6]],
-    ["模型网关", [1, 2]],
+    ["模型网关", [1, 2, 7]],
     ["财务与平台", [3, 4, 5]],
   ]) {
     rail.append(
@@ -274,6 +277,7 @@ async function init() {
                   "Package",
                   "ShieldCheck",
                   "Users",
+                  "Sliders",
                 ][i],
               ),
               pages[i],
@@ -482,6 +486,7 @@ async function render() {
         ["skills", "publisher-tokens"],
         ["console-accounts", "audit-logs"],
         ["users"],
+        ["models", "routes", "endpoints", "credentials", "grants", "bindings"],
       ][page];
   const history =
     !team && page === 0 && orgFilter === "2" && session.team_id === null;
@@ -541,9 +546,16 @@ async function render() {
     );
     [overview, members, grants, budgets, finance, security][tab](t);
   } else
-    [organizations, channels, models, finance, plugins, security, users][
-      page
-    ]();
+    [
+      organizations,
+      channels,
+      models,
+      finance,
+      plugins,
+      security,
+      users,
+      zenmux,
+    ][page]();
 }
 
 const presets = {
@@ -1753,6 +1765,7 @@ function pendingCells(r, refresh) {
 }
 function finance() {
   if (!team) main.append(head(pages[3]));
+  if (!team) main.append(liveFxPanel());
   main.append(
     bills(team),
     panel(
@@ -1807,6 +1820,577 @@ function finance() {
         [0, 1],
       ),
     ),
+  );
+}
+const zenmuxVendors = [
+  ["anthropic", "Anthropic"],
+  ["openai", "OpenAI"],
+  ["google", "Google"],
+  ["deepseek", "DeepSeek"],
+  ["minimax", "MiniMax"],
+  ["z-ai", "Z-AI"],
+  ["moonshot", "Moonshot"],
+  ["x-ai", "xAI"],
+  ["other", "其他"],
+];
+const zenmuxAlias = {
+  anthropic: "anthropic",
+  openai: "openai",
+  google: "google",
+  deepseek: "deepseek",
+  minimax: "minimax",
+  "z-ai": "z-ai",
+  zai: "z-ai",
+  zhipu: "z-ai",
+  zhipuai: "z-ai",
+  moonshot: "moonshot",
+  moonshotai: "moonshot",
+  "x-ai": "x-ai",
+  xai: "x-ai",
+};
+const zenmuxVendorKey = (m) =>
+  zenmuxAlias[
+    String(m.vendor || String(m.id || "").split("/")[0]).toLowerCase()
+  ] || "other";
+const zenmuxVendorLabel = (k) =>
+  zenmuxVendors.find(([x]) => x === k)?.[1] || "其他";
+function zxTokens(v) {
+  const x = Number(v) || 0;
+  if (x >= 1e6)
+    return (
+      (x / 1e6).toLocaleString("en-US", { maximumFractionDigits: 1 }) + "M"
+    );
+  if (x >= 1000)
+    return (
+      (x / 1000).toLocaleString("en-US", { maximumFractionDigits: 1 }) + "K"
+    );
+  return String(Math.round(x));
+}
+const zxUsd = (micro) =>
+  "$" +
+  (Number(micro) / 1e6).toLocaleString("en-US", {
+    maximumFractionDigits: 4,
+  });
+const zxCny = (micro, rate) =>
+  "¥" +
+  ((Number(micro) / 1e6) * rate).toLocaleString("zh-CN", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+function zxConvert(rates, fxMicro) {
+  if (!Array.isArray(rates) || rates.length !== 4)
+    throw Error("目录价格格式异常");
+  const fx = BigInt(fxMicro);
+  return rates.map((r) => {
+    const usd = BigInt(Math.max(0, Math.round(Number(r) || 0)));
+    const v = (usd * fx + 999999n) / 1000000n;
+    if (v > 1000000000000n) throw Error("模型价格超出支持范围");
+    return Number(v);
+  });
+}
+const zxCatalog = (res) => ({
+  fetched_at: typeof res?.fetched_at === "string" ? res.fetched_at : null,
+  stale: !!res?.stale,
+  models: Array.isArray(res?.models)
+    ? res.models.filter((m) => m && typeof m.id === "string")
+    : [],
+});
+
+function zenmux() {
+  const orgs = cache.teams.filter((t) => !t.archived_at && !t.deleted_at);
+  const view = {
+    orgId: orgs[0]?.id || "",
+    routeId: "",
+    query: "",
+    onlyEnabled: false,
+    collapsed: new Set(),
+  };
+  let catalog = { fetched_at: null, stale: false, models: [] };
+  let liveFx = null;
+  let catalogLoading = true,
+    fxLoading = true;
+  const listBox = box("stack");
+  const statusBox = box("row zx-status");
+  const routes = () =>
+    cache.routes.filter((r) => {
+      const ep = cache.endpoints.find((e) => e.id === r.endpoint_id);
+      const kind =
+        ep?.vendor === "zenmux" ||
+        r.group_key === "zenmux" ||
+        r.group_key === "overseas_premium";
+      const granted = cache.grants.some(
+        (g) => g.team_id === view.orgId && g.route_id === r.id && g.enabled,
+      );
+      return kind && granted && r.enabled !== false;
+    });
+  const currentRoute = () => {
+    const list = routes();
+    if (!list.some((r) => r.id === view.routeId))
+      view.routeId = list[0]?.id || "";
+    return list.find((r) => r.id === view.routeId) || null;
+  };
+  const fxMicro = () => {
+    const v = Number(liveFx?.cny_micro_per_unit);
+    return Number.isFinite(v) && v > 0 ? v : null;
+  };
+  const registryFor = (m, r) =>
+    cache.models.find(
+      (x) => x.public_model_id === m.id && x.group_key === r.group_key,
+    );
+  const bindingFor = (reg, r) =>
+    cache.bindings.find(
+      (b) =>
+        b.team_id === view.orgId && b.route_id === r.id && b.model === reg.id,
+    );
+  const isPicked = (m, r) => {
+    const reg = registryFor(m, r);
+    if (!reg || reg.enabled === false) return false;
+    return !!bindingFor(reg, r)?.enabled;
+  };
+
+  const routeSel = select([]);
+  function drawRoute() {
+    const list = routes();
+    const route = currentRoute();
+    routeSel.replaceChildren(...list.map((r) => new Option(routeName(r), r.id)));
+    routeSel.value = route?.id || "";
+    routeSel.disabled = !list.length;
+  }
+  function drawStatus() {
+    const chips = [];
+    if (fxLoading) chips.push(n("span", "tag", "汇率加载中…"));
+    else if (fxMicro()) {
+      chips.push(
+        n(
+          "span",
+          "tag zx-rate-tag",
+          "1 USD = " + (fxMicro() / 1e6).toFixed(4) + " CNY",
+        ),
+      );
+      if (liveFx.stale) chips.push(n("span", "tag", "缓存汇率"));
+    } else chips.push(n("span", "tag", "暂无实时汇率"));
+    if (catalogLoading) chips.push(n("span", "tag", "目录加载中…"));
+    else if (catalog.stale && catalog.fetched_at)
+      chips.push(n("span", "tag", "缓存目录 · " + date(catalog.fetched_at)));
+    else if (catalog.fetched_at)
+      chips.push(muted("目录更新于 " + date(catalog.fetched_at)));
+    statusBox.replaceChildren(...chips);
+  }
+  function modelRow(m, route, rate) {
+    const cb = input("checkbox", "", false);
+    cb.className = "zx-check";
+    cb.checked = isPicked(m, route);
+    cb.setAttribute("aria-label", m.name || m.id);
+    const cost = Array.isArray(m.cost_usd_per_1m) ? m.cost_usd_per_1m : [];
+    const pick = (i) => Number(cost[i]) || 0;
+    const usd = zxUsd(pick(0)) + " / " + zxUsd(pick(3));
+    const cny =
+      rate == null
+        ? "—"
+        : zxCny(pick(0), rate) + " / " + zxCny(pick(3), rate);
+    const rowEl = n(
+      "label",
+      "zx-row",
+      cb,
+      box(
+        "zx-main",
+        n("strong", "zx-name", m.name || m.id),
+        n("code", "zx-id", m.id),
+      ),
+      box(
+        "zx-limits",
+        muted("上下文 " + zxTokens(m.context_window)),
+        muted("输出 " + zxTokens(m.max_output_tokens)),
+      ),
+      m.supports_thinking
+        ? n("span", "tag zx-tag", "推理")
+        : n("span", "zx-no-tag", ""),
+      box(
+        "zx-price",
+        n("strong", "zx-usd", usd),
+        muted(rate == null ? "暂无汇率" : "≈ " + cny),
+      ),
+    );
+    rowEl.title =
+      "每百万 Token 输入 / 输出：" +
+      usd +
+      (rate == null ? "" : "（折合 " + cny + "）");
+    cb.addEventListener("change", () => toggleModel(m, route, cb));
+    return rowEl;
+  }
+  async function toggleModel(m, route, cb) {
+    const want = cb.checked;
+    cb.disabled = true;
+    try {
+      const reg = registryFor(m, route);
+      let target = reg;
+      if (want) {
+        if (!target) {
+          const fx = fxMicro();
+          if (fx == null) throw Error("暂无可用实时汇率，请先在账单页刷新汇率");
+          const rates = [0, 1, 2, 3].map((i) =>
+            Math.max(0, Math.round(Number(m.cost_usd_per_1m?.[i]) || 0)),
+          );
+          const payload = {
+            public_model_id: m.id,
+            upstream_model_id: m.id,
+            display_name: m.name || m.id,
+            supports_thinking: !!m.supports_thinking,
+            group_key: route.group_key,
+            context_window:
+              Number(m.context_window) > 0
+                ? Math.round(Number(m.context_window))
+                : 128000,
+            max_output_tokens:
+              Number(m.max_output_tokens) > 0
+                ? Math.round(Number(m.max_output_tokens))
+                : 8192,
+            cost_version: 1,
+            billing_version: 1,
+            currency: "USD",
+            cost_rates: rates,
+            billing_rates: zxConvert(rates, fx),
+            enabled: true,
+          };
+          const saved = await put("models", payload);
+          if (!saved?.id) throw Error("保存模型失败");
+          target = { ...payload, id: saved.id };
+          cache.models = [...cache.models, target];
+        } else if (target.enabled === false) {
+          await put("models", { ...target, enabled: true });
+          target = { ...target, enabled: true };
+          cache.models = cache.models.map((x) =>
+            x.id === target.id ? target : x,
+          );
+        }
+        await put("bindings", {
+          team_id: view.orgId,
+          route_id: route.id,
+          model: target.id,
+          group_key: route.group_key,
+          enabled: true,
+        });
+        cache.bindings = [
+          ...cache.bindings.filter(
+            (b) =>
+              !(
+                b.team_id === view.orgId &&
+                b.route_id === route.id &&
+                b.model === target.id
+              ),
+          ),
+          {
+            team_id: view.orgId,
+            route_id: route.id,
+            model: target.id,
+            group_key: route.group_key,
+            enabled: true,
+          },
+        ];
+      } else {
+        if (!target) throw Error("模型尚未注册");
+        await put("bindings", {
+          team_id: view.orgId,
+          route_id: route.id,
+          model: target.id,
+          group_key: route.group_key,
+          enabled: false,
+        });
+        cache.bindings = [
+          ...cache.bindings.filter(
+            (b) =>
+              !(
+                b.team_id === view.orgId &&
+                b.route_id === route.id &&
+                b.model === target.id
+              ),
+          ),
+          {
+            team_id: view.orgId,
+            route_id: route.id,
+            model: target.id,
+            group_key: route.group_key,
+            enabled: false,
+          },
+        ];
+      }
+      drawList();
+    } catch (e) {
+      cb.checked = !want;
+      cb.disabled = false;
+      message(e.message || "操作失败", "error");
+    }
+  }
+  function drawList() {
+    const route = currentRoute();
+    if (!orgs.length) {
+      listBox.replaceChildren(emptyState("暂无可用组织"));
+      return;
+    }
+    if (!route) {
+      listBox.replaceChildren(
+        emptyState(
+          "该组织暂无已授权的 ZenMux 路由",
+          btn("前往上游渠道与路由", () => go(1)),
+        ),
+      );
+      return;
+    }
+    if (catalogLoading || fxLoading) {
+      listBox.replaceChildren(emptyState("正在加载模型目录…"));
+      return;
+    }
+    const q = view.query;
+    const models = catalog.models.filter((m) => {
+      if (view.onlyEnabled && !isPicked(m, route)) return false;
+      if (!q) return true;
+      return [m.name, m.id, m.vendor, zenmuxVendorLabel(zenmuxVendorKey(m))].some(
+        (x) => String(x || "").toLowerCase().includes(q),
+      );
+    });
+    if (!models.length) {
+      listBox.replaceChildren(
+        emptyState(
+          catalog.models.length ? "没有匹配的模型" : "目录暂无可选模型",
+          catalog.models.length ? null : btn("刷新目录", () => go(7)),
+        ),
+      );
+      return;
+    }
+    const grouped = new Map();
+    for (const m of models) {
+      const k = zenmuxVendorKey(m);
+      if (!grouped.has(k)) grouped.set(k, []);
+      grouped.get(k).push(m);
+    }
+    const rate = fxMicro() ? fxMicro() / 1e6 : null;
+    const sections = zenmuxVendors
+      .filter(([k]) => grouped.has(k))
+      .map(([k, label]) => {
+        const items = grouped.get(k);
+        const d = n("details", "zx-vendor");
+        d.open = !view.collapsed.has(k);
+        const sum = n(
+          "summary",
+          "zx-vendor-head",
+          icon("ChevronRight"),
+          n("strong", "", label),
+          muted(items.length + " 个模型"),
+        );
+        d.append(
+          sum,
+          box(
+            "zx-rows",
+            items.map((m) => modelRow(m, route, rate)),
+          ),
+        );
+        d.addEventListener("toggle", () => {
+          if (d.open) view.collapsed.delete(k);
+          else view.collapsed.add(k);
+        });
+        return d;
+      });
+    listBox.replaceChildren(box("card zx-card", sections));
+  }
+  async function loadFx() {
+    try {
+      const res = await admin("fx/live");
+      liveFx =
+        res && typeof res === "object" && !Array.isArray(res) ? res : null;
+    } catch {
+      liveFx = null;
+    }
+    fxLoading = false;
+    drawStatus();
+    drawList();
+  }
+  async function loadCatalog() {
+    catalogLoading = true;
+    drawStatus();
+    drawList();
+    try {
+      catalog = zxCatalog(await admin("catalog/zenmux"));
+      catalogLoading = false;
+      drawStatus();
+      drawList();
+    } catch (e) {
+      catalogLoading = false;
+      catalog = { fetched_at: null, stale: false, models: [] };
+      message(e.message || "模型目录加载失败", "error");
+      drawStatus();
+      listBox.replaceChildren(
+        emptyState(
+          "模型目录暂不可用",
+          btn("重试", loadCatalog, "btn btn-sm", "RotateCw"),
+        ),
+      );
+    }
+  }
+  const orgSel = select(
+    orgs.map((t) => [t.id, t.name]),
+    view.orgId,
+  );
+  orgSel.onchange = () => {
+    view.orgId = orgSel.value;
+    view.routeId = "";
+    drawRoute();
+    drawList();
+  };
+  routeSel.onchange = () => {
+    view.routeId = routeSel.value;
+    drawList();
+  };
+  const search = n("input", "input");
+  search.type = "search";
+  search.placeholder = "搜索名称、ID 或厂商";
+  search.setAttribute("aria-label", "搜索模型");
+  search.addEventListener("input", () => {
+    view.query = search.value.trim().toLowerCase();
+    drawList();
+  });
+  const only = input("checkbox", "", false);
+  only.className = "";
+  const onlyLabel = n("label", "row zx-only", only, "仅看已启用");
+  only.addEventListener("change", () => {
+    view.onlyEnabled = only.checked;
+    drawList();
+  });
+  const refreshBtn = btn(
+    "刷新目录",
+    async () => {
+      try {
+        catalog = zxCatalog(await admin("catalog/zenmux?refresh=1"));
+        catalogLoading = false;
+        drawStatus();
+        drawList();
+        message(
+          catalog.stale ? "上游暂不可用，已保留缓存目录" : "模型目录已刷新",
+          catalog.stale ? "warning" : "success",
+        );
+      } catch (e) {
+        message(e.message || "刷新目录失败", "error");
+      }
+    },
+    "btn btn-sm",
+    "RotateCw",
+  );
+  main.append(
+    head(pages[7], refreshBtn),
+    box(
+      "card card-pad stack",
+      box(
+        "zx-filters",
+        field("组织", orgSel),
+        field("路由", routeSel),
+        field("搜索", search),
+        onlyLabel,
+      ),
+      statusBox,
+      listBox,
+    ),
+  );
+  drawRoute();
+  drawStatus();
+  drawList();
+  loadFx();
+  loadCatalog();
+}
+
+function liveFxPanel() {
+  const state = { data: null };
+  const rateEl = box("fx-live-rate");
+  const tagEl = box("row");
+  const metaEl = box("fx-live-meta");
+  const syncBtn = btn(
+    "按实时汇率更新 USD 模型结算价",
+    async () => {
+      if (!confirm("按当前实时汇率重算所有 USD 模型的结算价？")) return;
+      try {
+        const res = await admin("fx/sync-models", "POST", {});
+        if (res?.cny_micro_per_unit != null)
+          state.data = {
+            ...(state.data || {}),
+            currency: res.currency || "USD",
+            cny_micro_per_unit: res.cny_micro_per_unit,
+            fx_date: res.fx_date,
+            source: res.source,
+            fetched_at: res.fetched_at,
+            origin: "daily",
+            stale: false,
+          };
+        paint();
+        message("已更新 " + (res?.updated ?? 0) + " 个 USD 模型");
+      } catch (e) {
+        message(e.message || "更新失败", "error");
+      }
+    },
+    "btn btn-sm",
+    "Check",
+  );
+  const refreshBtn = btn(
+    "立即刷新汇率",
+    async () => {
+      try {
+        const res = await admin("fx/refresh", "POST", {});
+        state.data = res && typeof res === "object" ? res : null;
+        paint();
+        message("汇率已更新");
+      } catch (e) {
+        message(e.message || "刷新汇率失败", "error");
+      }
+    },
+    "btn btn-sm",
+    "RotateCw",
+  );
+  function paint() {
+    const live = state.data;
+    const micro = Number(live?.cny_micro_per_unit);
+    const rate = Number.isFinite(micro) && micro > 0 ? micro / 1e6 : null;
+    rateEl.replaceChildren(
+      rate == null
+        ? muted("暂无实时汇率")
+        : n(
+            "strong",
+            "fx-live-number",
+            "1 " + (live.currency || "USD") + " = " + rate.toFixed(4) + " CNY",
+          ),
+    );
+    if (!live || rate == null) {
+      tagEl.replaceChildren();
+      metaEl.replaceChildren();
+      return;
+    }
+    if (live.origin === "daily") {
+      tagEl.replaceChildren(
+        live.stale ? n("span", "tag", "缓存汇率") : badge(true, "实时", ""),
+      );
+      metaEl.replaceChildren(
+        muted(
+          "来源 " + (live.source || "—") + " · 抓取于 " + date(live.fetched_at),
+        ),
+      );
+    } else if (live.origin === "monthly") {
+      tagEl.replaceChildren(n("span", "tag", "月固定汇率"));
+      metaEl.replaceChildren(
+        muted("生效月份 " + String(live.fx_date || "").slice(0, 7)),
+      );
+    } else {
+      tagEl.replaceChildren();
+      metaEl.replaceChildren();
+    }
+  }
+  paint();
+  admin("fx/live")
+    .then((res) => {
+      state.data =
+        res && typeof res === "object" && !Array.isArray(res) ? res : null;
+      paint();
+    })
+    .catch(() => paint());
+  return panel(
+    "实时汇率",
+    row(refreshBtn, syncBtn),
+    box("fx-live", row(rateEl, tagEl), metaEl),
   );
 }
 function plugins() {

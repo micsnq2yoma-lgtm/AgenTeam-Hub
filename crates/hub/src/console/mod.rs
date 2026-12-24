@@ -1,9 +1,11 @@
 //! Dedicated listener. No client bearer tokens or trust in forwarded identity.
 mod admin;
 mod billing;
+mod catalog;
 mod management;
 #[cfg(target_os = "linux")]
 mod passkey;
+mod rates;
 use crate::{
     crypto::{ct_eq, random_token, token_digest},
     llm::{LlmGateway, MasterKey},
@@ -37,6 +39,7 @@ struct Console {
     pepper: Option<Vec<u8>>,
     pool: PgPool,
     gateway: Option<Arc<LlmGateway>>,
+    catalog: Arc<catalog::CatalogCache>,
     #[cfg(target_os = "linux")]
     web: Option<passkey::Web>,
 }
@@ -159,12 +162,17 @@ pub fn router_with_pepper(
         pepper,
         pool,
         gateway,
+        catalog: Arc::new(catalog::CatalogCache::new()),
         #[cfg(target_os = "linux")]
         web: passkey::Web::from_env()?,
     });
     let routes = management::routes()
         .route("/api/session", get(session).delete(logout))
         .route("/api/admin/users", get(admin::users))
+        .route("/api/admin/catalog/zenmux", get(catalog::zenmux))
+        .route("/api/admin/fx/live", get(rates::live))
+        .route("/api/admin/fx/refresh", post(rates::refresh))
+        .route("/api/admin/fx/sync-models", post(rates::sync_models))
         .route("/api/bills/{team}", get(billing::report))
         .route(
             "/api/admin/{resource}",

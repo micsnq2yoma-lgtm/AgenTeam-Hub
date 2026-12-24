@@ -15,6 +15,7 @@ pub mod crypto;
 pub mod desktop_updates;
 mod device_version;
 pub mod error;
+pub mod fx;
 pub mod http;
 pub mod icons;
 pub mod identity;

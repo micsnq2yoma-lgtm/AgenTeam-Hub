@@ -1,0 +1,308 @@
+//! Integration tests for `GET /api/admin/catalog/zenmux` against PostgreSQL.
+//! Upstream models.dev is replaced by a local loopback mock (no external network).
+
+use axum::{
+    body::{to_bytes, Body},
+    extract::State,
+    http::{Request, StatusCode},
+    response::IntoResponse,
+    routing::get,
+    Router,
+};
+use hub::{
+    console,
+    llm::MasterKey,
+    store::{PgStore, Store},
+};
+use serde_json::{json, Value};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
+};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const PW: &str = "A-very-test-only-4747!";
+
+fn fixture(models: usize) -> Value {
+    let all = json!({
+        "zenmux": {
+            "models": {
+                "anthropic/claude-sonnet-4.5": {
+                    "id": "anthropic/claude-sonnet-4.5",
+                    "name": "Claude Sonnet 4.5",
+                    "reasoning": true,
+                    "limit": {"context": 200000, "output": 64000},
+                    "cost": {"input": 3, "output": 15, "cache_read": 0.3, "cache_write": 3.75}
+                },
+                "openai/gpt-5": {
+                    "id": "openai/gpt-5",
+                    "name": "GPT-5",
+                    "limit": {"context": 400000, "output": 128000},
+                    "cost": {"input": 1.25, "output": 10}
+                },
+                "deepseek/deepseek-v3.2": {
+                    "name": "DeepSeek V3.2",
+                    "reasoning": true,
+                    "limit": {"context": 128000, "output": 8192},
+                    "cost": {"input": 0.28, "output": 0.42}
+                }
+            }
+        },
+        "openai": {"models": {"gpt-5": {"id": "gpt-5"}}}
+    });
+    if models >= 3 {
+        return all;
+    }
+    let mut trimmed = all.clone();
+    trimmed["zenmux"]["models"]
+        .as_object_mut()
+        .unwrap()
+        .remove("openai/gpt-5");
+    trimmed
+}
+
+#[derive(Clone)]
+struct Mock {
+    hits: Arc<AtomicUsize>,
+    payload: Arc<Mutex<Option<Value>>>,
+}
+
+async fn mock(initial: Value) -> (String, Mock) {
+    let state = Mock {
+        hits: Arc::new(AtomicUsize::new(0)),
+        payload: Arc::new(Mutex::new(Some(initial))),
+    };
+    let app = Router::new()
+        .route(
+            "/api.json",
+            get(|State(s): State<Mock>| async move {
+                s.hits.fetch_add(1, Ordering::SeqCst);
+                match s.payload.lock().unwrap().clone() {
+                    Some(body) => (
+                        StatusCode::OK,
+                        [("content-type", "application/json")],
+                        body.to_string(),
+                    )
+                        .into_response(),
+                    None => StatusCode::BAD_GATEWAY.into_response(),
+                }
+            }),
+        )
+        .with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}/api.json"), state)
+}
+
+async fn call(
+    app: &Router,
+    m: &str,
+    p: &str,
+    cookie: &str,
+    csrf: &str,
+    v: Value,
+) -> axum::response::Response {
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .method(m)
+                .uri(p)
+                .header("content-type", "application/json")
+                .header("cookie", cookie)
+                .header("x-console-csrf", csrf)
+                .body(Body::from(v.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+async fn body(r: axum::response::Response) -> Value {
+    serde_json::from_slice(&to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap()
+}
+
+async fn login(app: &Router, name: &str) -> (String, String) {
+    let r = call(
+        app,
+        "POST",
+        "/api/login",
+        "",
+        "login",
+        json!({"username": name, "password": PW}),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let h = r.headers()["set-cookie"].to_str().unwrap();
+    let cookie = h.split(';').next().unwrap().to_owned();
+    let r = call(app, "GET", "/api/session", &cookie, "", Value::Null).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let session = body(r).await;
+    (cookie, session["csrf"].as_str().unwrap().into())
+}
+
+#[tokio::test]
+async fn zenmux_catalog_auth_cache_and_degradation() -> anyhow::Result<()> {
+    let url = std::env::var("HUB_TEST_DATABASE_URL")?;
+    let root = PgStore::connect(&url, 2).await?;
+    let schema = format!("catalog_{}", Uuid::new_v4().simple());
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(root.pool())
+        .await?;
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let db = PgStore::connect(&format!("{url}{sep}options=-c%20search_path%3D{schema}"), 8).await?;
+    db.migrate().await?;
+    let pool = db.pool().clone();
+    console::create(&pool, "root", None, PW).await?;
+    let team = db
+        .create_team("org", "Org", 0, 0, chrono::Utc::now())
+        .await?
+        .unwrap()
+        .id;
+    console::create(&pool, "viewer", Some(team), PW).await?;
+
+    let (mock_url, mock) = mock(fixture(3)).await;
+    std::env::set_var("HUB_ZENMUX_CATALOG_URL", &mock_url);
+    let key = || MasterKey::from_bytes([77; 32], None);
+    let app = console::router_with_pepper(pool.clone(), key(), None, None)?;
+    let (cookie, csrf) = login(&app, "root").await;
+    let (viewer_cookie, viewer_csrf) = login(&app, "viewer").await;
+
+    // Non-super-admin viewers are rejected by the admin guard (404, hidden route).
+    let r = call(
+        &app,
+        "GET",
+        "/api/admin/catalog/zenmux",
+        &viewer_cookie,
+        &viewer_csrf,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    assert_eq!(mock.hits.load(Ordering::SeqCst), 0);
+
+    // First super-admin read fetches upstream and normalizes micro-USD rates.
+    let r = call(
+        &app,
+        "GET",
+        "/api/admin/catalog/zenmux",
+        &cookie,
+        &csrf,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = body(r).await;
+    assert_eq!(v["stale"], json!(false));
+    assert!(v["fetched_at"].as_str().is_some());
+    let models = v["models"].as_array().unwrap();
+    assert_eq!(models.len(), 3);
+    assert_eq!(models[0]["id"], json!("anthropic/claude-sonnet-4.5"));
+    assert_eq!(models[0]["vendor"], json!("anthropic"));
+    assert_eq!(models[0]["name"], json!("Claude Sonnet 4.5"));
+    assert_eq!(models[0]["supports_thinking"], json!(true));
+    assert_eq!(models[0]["context_window"], json!(200000));
+    assert_eq!(models[0]["max_output_tokens"], json!(64000));
+    assert_eq!(
+        models[0]["cost_usd_per_1m"],
+        json!([3_000_000, 300_000, 3_750_000, 15_000_000])
+    );
+    assert_eq!(models[1]["vendor"], json!("deepseek"));
+    assert_eq!(models[1]["id"], json!("deepseek/deepseek-v3.2"));
+    assert_eq!(models[1]["supports_thinking"], json!(true));
+    assert_eq!(models[2]["vendor"], json!("openai"));
+    assert_eq!(mock.hits.load(Ordering::SeqCst), 1);
+
+    // Cached read does not hit upstream.
+    let r = call(
+        &app,
+        "GET",
+        "/api/admin/catalog/zenmux",
+        &cookie,
+        &csrf,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(body(r).await["models"].as_array().unwrap().len(), 3);
+    assert_eq!(mock.hits.load(Ordering::SeqCst), 1);
+
+    // `?refresh=1` bypasses the TTL cache and picks up upstream changes.
+    *mock.payload.lock().unwrap() = Some(fixture(2));
+    let r = call(
+        &app,
+        "GET",
+        "/api/admin/catalog/zenmux?refresh=1",
+        &cookie,
+        &csrf,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = body(r).await;
+    assert_eq!(v["stale"], json!(false));
+    assert_eq!(v["models"].as_array().unwrap().len(), 2);
+    assert_eq!(mock.hits.load(Ordering::SeqCst), 2);
+
+    // Upstream failure with a warm cache degrades to stale data.
+    *mock.payload.lock().unwrap() = None;
+    let r = call(
+        &app,
+        "GET",
+        "/api/admin/catalog/zenmux?refresh=1",
+        &cookie,
+        &csrf,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = body(r).await;
+    assert_eq!(v["stale"], json!(true));
+    assert_eq!(v["models"].as_array().unwrap().len(), 2);
+    assert_eq!(mock.hits.load(Ordering::SeqCst), 3);
+    let stale_at = v["fetched_at"].clone();
+
+    // A cold cache with a failing upstream returns a clear 502.
+    let cold = console::router_with_pepper(pool.clone(), key(), None, None)?;
+    let (cold_cookie, cold_csrf) = login(&cold, "root").await;
+    let r = call(
+        &cold,
+        "GET",
+        "/api/admin/catalog/zenmux",
+        &cold_cookie,
+        &cold_csrf,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(mock.hits.load(Ordering::SeqCst), 4);
+
+    // Stale response keeps the timestamp of the cached snapshot.
+    let r = call(
+        &app,
+        "GET",
+        "/api/admin/catalog/zenmux",
+        &cookie,
+        &csrf,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(body(r).await["fetched_at"], stale_at);
+
+    // Successful admin reads are audited by route template only.
+    let reads: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM console_audit_log
+ WHERE action='admin.read' AND target->>'route'='/api/admin/catalog/zenmux'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert!(reads > 0, "catalog read was not audited");
+
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(root.pool())
+        .await?;
+    Ok(())
+}

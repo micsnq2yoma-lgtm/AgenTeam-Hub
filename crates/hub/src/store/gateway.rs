@@ -129,19 +129,11 @@ pub async fn reserve(
     let route = r.route;
     let m = &route.model;
     let team = m.team_id;
+    // Resolve before taking the per-team stripe lock: a rare online refresh
+    // must never stall other admissions for the same team.
+    let fx: i64 = crate::fx::resolve_admission_fx(pool, r.day, &route.currency).await?;
     let guard = LOCKS[team.as_bytes()[0] as usize % 64].lock().await;
     let month = month_start(r.day);
-    let fx: i64 = if route.currency == "CNY" {
-        1000000
-    } else {
-        sqlx::query_scalar(
-            "SELECT cny_micro_per_unit FROM llm_pricing_fx WHERE month_start=$1 AND currency=$2",
-        )
-        .bind(month)
-        .bind(&route.currency)
-        .fetch_one(pool)
-        .await?
-    };
     let mut limits = r.limits();
     let rules = sqlx::query(
         "SELECT scope,period,cap_micro FROM llm_budget_rules WHERE team_id=$1

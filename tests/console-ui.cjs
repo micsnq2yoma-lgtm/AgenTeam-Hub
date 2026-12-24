@@ -197,6 +197,79 @@ function inspect() {
         mode = "normal",
         posts = 0,
         previews = 0;
+      let picker = false,
+        catalogHits = 0,
+        fxRefreshes = 0,
+        fxSyncs = 0;
+      let registry = [
+        {
+          id: "reg-existing",
+          public_model_id: "openai/gpt-5",
+          upstream_model_id: "openai/gpt-5",
+          display_name: "GPT-5",
+          supports_thinking: false,
+          group_key: "overseas_premium",
+          context_window: 400000,
+          max_output_tokens: 128000,
+          cost_version: 1,
+          billing_version: 1,
+          currency: "USD",
+          cost_rates: [1250000, 0, 0, 10000000],
+          billing_rates: [8904320, 0, 0, 71234560],
+          enabled: true,
+        },
+      ];
+      let registryBindings = [
+        {
+          team_id: "one",
+          route_id: "route-z",
+          model: "reg-existing",
+          group_key: "overseas_premium",
+          enabled: true,
+        },
+      ];
+      const pickerWrites = [];
+      const pickerRoutes = [
+        {
+          id: "route-z",
+          endpoint_id: "ep-z",
+          credential_id: "cred-z",
+          group_key: "overseas_premium",
+          enabled: true,
+        },
+        {
+          id: "route-dom",
+          endpoint_id: "ep-other",
+          credential_id: "cred-o",
+          group_key: "domestic_default",
+          enabled: true,
+        },
+        {
+          id: "route-other",
+          endpoint_id: "ep-z",
+          credential_id: "cred-z",
+          group_key: "overseas_premium",
+          enabled: true,
+        },
+      ];
+      const pickerEndpoints = [
+        {
+          id: "ep-z",
+          vendor: "zenmux",
+          base_url: "https://zenmux.ai/api/anthropic",
+          region: "global",
+          compliance: "approved",
+          enabled: true,
+        },
+        {
+          id: "ep-other",
+          vendor: "anthropic",
+          base_url: "https://api.anthropic.com",
+          region: "global",
+          compliance: "approved",
+          enabled: true,
+        },
+      ];
       const org = fixtures.teams[0];
       const holds = (prefix) =>
         ["settle", "release"].map((op) => ({
@@ -316,6 +389,161 @@ function inspect() {
               { created_at, action: "other.org", target: { id: "two" } },
             ],
           });
+        if (u.pathname === "/api/admin/catalog/zenmux") {
+          if (u.searchParams.get("refresh") === "1") catalogHits++;
+          return r.fulfill({
+            json: {
+              fetched_at: created_at,
+              stale: false,
+              models: [
+                {
+                  id: "anthropic/claude-sonnet-4.5",
+                  name: "Claude Sonnet 4.5",
+                  vendor: "anthropic",
+                  supports_thinking: true,
+                  context_window: 200000,
+                  max_output_tokens: 64000,
+                  cost_usd_per_1m: [3000000, 300000, 3750000, 15000000],
+                },
+                {
+                  id: "openai/gpt-5",
+                  name: "GPT-5",
+                  vendor: "openai",
+                  supports_thinking: false,
+                  context_window: 400000,
+                  max_output_tokens: 128000,
+                  cost_usd_per_1m: [1250000, 0, 0, 10000000],
+                },
+                {
+                  id: "acme/rocket-1",
+                  name: "Rocket 1",
+                  vendor: "acme",
+                  supports_thinking: false,
+                  context_window: 32000,
+                  max_output_tokens: 4096,
+                  cost_usd_per_1m: [500000, 0, 0, 1000000],
+                },
+              ],
+            },
+          });
+        }
+        if (u.pathname === "/api/admin/fx/live")
+          return r.fulfill({
+            json: {
+              currency: "USD",
+              cny_micro_per_unit: 7123456,
+              rate: 7.123456,
+              fx_date: "2026-01-01",
+              source: "127.0.0.1",
+              fetched_at: created_at,
+              stale: false,
+              origin: "daily",
+            },
+          });
+        if (u.pathname === "/api/admin/fx/refresh") {
+          assert.equal(r.request().method(), "POST");
+          assert.equal(r.request().headers()["x-console-csrf"], "mock");
+          fxRefreshes++;
+          return r.fulfill({
+            json: {
+              currency: "USD",
+              cny_micro_per_unit: 7000000,
+              rate: 7,
+              fx_date: "2026-01-01",
+              source: "127.0.0.1",
+              fetched_at: created_at,
+              stale: false,
+              origin: "daily",
+            },
+          });
+        }
+        if (u.pathname === "/api/admin/fx/sync-models") {
+          assert.equal(r.request().method(), "POST");
+          assert.equal(r.request().headers()["x-console-csrf"], "mock");
+          fxSyncs++;
+          return r.fulfill({
+            json: {
+              currency: "USD",
+              cny_micro_per_unit: 7000000,
+              rate: 7,
+              updated: 2,
+              fx_date: "2026-01-01",
+              source: "127.0.0.1",
+              fetched_at: created_at,
+            },
+          });
+        }
+        if (picker) {
+          const resource = u.pathname.replace(/^\/api\/admin\//, "");
+          if (resource === "models" || resource === "bindings") {
+            if (r.request().method() === "PUT") {
+              assert.equal(r.request().headers()["x-console-csrf"], "mock");
+              const body = r.request().postDataJSON();
+              pickerWrites.push({ resource, body });
+              if (resource === "models") {
+                const id = body.id || "reg-" + registry.length;
+                registry = [
+                  ...registry.filter((x) => x.id !== id),
+                  { ...body, id },
+                ];
+                return r.fulfill({ json: { id, enabled: body.enabled } });
+              }
+              registryBindings = [
+                ...registryBindings.filter(
+                  (x) =>
+                    !(
+                      x.team_id === body.team_id &&
+                      x.route_id === body.route_id &&
+                      x.model === body.model
+                    ),
+                ),
+                body,
+              ];
+              return r.fulfill({
+                json: {
+                  team_id: body.team_id,
+                  route_id: body.route_id,
+                  model: body.model,
+                  enabled: body.enabled,
+                },
+              });
+            }
+            return r.fulfill({
+              json: resource === "models" ? registry : registryBindings,
+            });
+          }
+          if (resource === "routes") return r.fulfill({ json: pickerRoutes });
+          if (resource === "endpoints")
+            return r.fulfill({ json: pickerEndpoints });
+          if (resource === "credentials")
+            return r.fulfill({
+              json: [
+                {
+                  id: "cred-z",
+                  endpoint_id: "ep-z",
+                  key_hint: "sk-…abcd",
+                  enabled: true,
+                },
+                {
+                  id: "cred-o",
+                  endpoint_id: "ep-other",
+                  key_hint: "sk-…wxyz",
+                  enabled: true,
+                },
+              ],
+            });
+          if (resource === "grants")
+            return r.fulfill({
+              json: [
+                {
+                  team_id: "one",
+                  route_id: "route-z",
+                  is_exclusive_override: false,
+                  enabled: true,
+                },
+              ],
+            });
+        }
         if (u.pathname.startsWith("/api/")) {
           if (u.pathname.endsWith("/codes"))
             return r.fulfill({
@@ -648,6 +876,147 @@ function inspect() {
         assert.deepEqual(options, index === 4 ? ["仅公开发布"] : []);
         await p.keyboard.press("Escape");
       }
+      deleted = false;
+      picker = true;
+      catalogHits = 0;
+      pickerWrites.length = 0;
+      await nav(7).click();
+      await snap("nav7");
+      assert.equal(await p.locator(".zx-vendor").count(), 3);
+      const summaries = await p.locator(".zx-vendor-head").allInnerTexts();
+      for (const vendor of ["Anthropic", "OpenAI", "其他"]) {
+        assert.ok(
+          summaries.some((x) => x.includes(vendor)),
+          "vendor " + vendor,
+        );
+      }
+      assert.equal(await p.locator(".zx-row").count(), 3);
+      assert.ok(
+        (await p.locator(".zx-status").innerText()).includes(
+          "1 USD = 7.1235 CNY",
+        ),
+      );
+      const routeSelect = p.locator(".zx-filters select").nth(1);
+      assert.equal(await routeSelect.locator("option").count(), 1);
+      assert.ok(
+        (await routeSelect.locator("option").first().innerText()).includes(
+          "zenmux",
+        ),
+      );
+      const claude = p
+        .locator(".zx-row")
+        .filter({ hasText: "Claude Sonnet 4.5" });
+      const claudeText = await claude.innerText();
+      for (const part of ["$3 / $15", "≈ ¥21.37 / ¥106.85", "推理"])
+        assert.ok(claudeText.includes(part), part);
+      const search = p.locator(".zx-filters input[type=search]");
+      await search.fill("rocket");
+      assert.equal(await p.locator(".zx-row").count(), 1);
+      assert.ok((await p.locator(".zx-vendor").first().innerText()).includes("Rocket 1"));
+      await search.fill("deepseek");
+      assert.equal(await p.locator(".zx-row").count(), 0);
+      await search.fill("");
+      assert.equal(await p.locator(".zx-row").count(), 3);
+      await p.locator(".zx-only input").check();
+      assert.equal(await p.locator(".zx-row").count(), 1);
+      assert.ok((await p.locator(".zx-row").first().innerText()).includes("GPT-5"));
+      await p.locator(".zx-only input").uncheck();
+      assert.equal(await p.locator(".zx-row").count(), 3);
+      const anthropicGroup = p
+        .locator(".zx-vendor")
+        .filter({ hasText: "Anthropic" });
+      await anthropicGroup.locator("summary").click();
+      assert.equal(await anthropicGroup.evaluate((d) => d.open), false);
+      await anthropicGroup.locator("summary").click();
+      assert.equal(await anthropicGroup.evaluate((d) => d.open), true);
+      await claude.locator("input[type=checkbox]").check();
+      await p.waitForFunction(
+        () => !document.querySelector(".zx-row input:disabled"),
+      );
+      assert.equal(pickerWrites.length, 2);
+      assert.deepEqual(pickerWrites[0], {
+        resource: "models",
+        body: {
+          public_model_id: "anthropic/claude-sonnet-4.5",
+          upstream_model_id: "anthropic/claude-sonnet-4.5",
+          display_name: "Claude Sonnet 4.5",
+          supports_thinking: true,
+          group_key: "overseas_premium",
+          context_window: 200000,
+          max_output_tokens: 64000,
+          cost_version: 1,
+          billing_version: 1,
+          currency: "USD",
+          cost_rates: [3000000, 300000, 3750000, 15000000],
+          billing_rates: [21370368, 2137037, 26712960, 106851840],
+          enabled: true,
+        },
+      });
+      assert.deepEqual(pickerWrites[1], {
+        resource: "bindings",
+        body: {
+          team_id: "one",
+          route_id: "route-z",
+          model: "reg-1",
+          group_key: "overseas_premium",
+          enabled: true,
+        },
+      });
+      assert.ok(await claude.locator("input[type=checkbox]").isChecked());
+      const gpt = p.locator(".zx-row").filter({ hasText: "GPT-5" });
+      await gpt.locator("input[type=checkbox]").uncheck();
+      await p.waitForFunction(
+        () => !document.querySelector(".zx-row input:disabled"),
+      );
+      assert.deepEqual(pickerWrites[2], {
+        resource: "bindings",
+        body: {
+          team_id: "one",
+          route_id: "route-z",
+          model: "reg-existing",
+          group_key: "overseas_premium",
+          enabled: false,
+        },
+      });
+      assert.ok(
+        registry.some((m) => m.id === "reg-existing" && m.enabled === true),
+      );
+      assert.ok(!(await gpt.locator("input[type=checkbox]").isChecked()));
+      await gpt.locator("input[type=checkbox]").check();
+      await p.waitForFunction(
+        () => !document.querySelector(".zx-row input:disabled"),
+      );
+      assert.equal(pickerWrites.length, 4);
+      assert.equal(pickerWrites[3].resource, "bindings");
+      assert.equal(pickerWrites[3].body.enabled, true);
+      assert.equal(pickerWrites[3].body.model, "reg-existing");
+      await button("刷新目录").click();
+      await p.getByText("模型目录已刷新", { exact: true }).waitFor();
+      assert.equal(catalogHits, 1);
+      await p
+        .locator(".toast")
+        .first()
+        .waitFor({ state: "hidden", timeout: 6000 });
+      picker = false;
+      await nav(3).click();
+      await p
+        .getByText("1 USD = 7.1235 CNY", { exact: true })
+        .waitFor();
+      await snap("livefx");
+      await button("立即刷新汇率").click();
+      await p.getByText("1 USD = 7.0000 CNY", { exact: true }).waitFor();
+      assert.equal(fxRefreshes, 1);
+      await p
+        .locator(".toast")
+        .first()
+        .waitFor({ state: "hidden", timeout: 6000 });
+      await button("按实时汇率更新 USD 模型结算价").click();
+      await p.getByText("已更新 2 个 USD 模型", { exact: true }).waitFor();
+      assert.equal(fxSyncs, 1);
+      await p
+        .locator(".toast")
+        .first()
+        .waitFor({ state: "hidden", timeout: 6000 });
       deleted = false;
       for (mode of ["protected", "old"]) {
         await p.reload();
