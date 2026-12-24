@@ -73,7 +73,7 @@ pub(super) async fn list(State(c): State<C>, Path(name): Path<String>) -> Result
             .map_err(db)?,
     ))
 }
-fn uuid(v: &Value, k: &str) -> Result<Uuid> {
+pub(super) fn uuid(v: &Value, k: &str) -> Result<Uuid> {
     v[k].as_str().ok_or(S::BAD_REQUEST)?.parse().map_err(bad)
 }
 pub(super) async fn remove(

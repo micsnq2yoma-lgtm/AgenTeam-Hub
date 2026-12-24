@@ -1193,3 +1193,141 @@ input::placeholder {
   background: var(--ink);
   color: var(--paper);
 }
+
+/* ZenMux model picker */
+.zx-filters {
+  display: grid;
+  grid-template-columns: minmax(140px, 1fr) minmax(180px, 1.4fr) minmax(160px, 1.2fr) auto;
+  gap: 12px;
+  align-items: end;
+}
+.zx-filters .form-field {
+  min-width: 0;
+}
+.zx-only {
+  height: 36px;
+  white-space: nowrap;
+}
+.zx-status {
+  min-height: 24px;
+}
+.zx-status .tag {
+  align-self: center;
+}
+.zx-rate-tag {
+  font-weight: 600;
+}
+.zx-card {
+  overflow: hidden;
+}
+.zx-banner {
+  justify-content: space-between;
+  gap: 12px;
+}
+.zx-vendor + .zx-vendor {
+  border-top: 1px solid var(--line);
+}
+.zx-vendor-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 16px;
+  font-weight: 700;
+  list-style: none;
+}
+.zx-vendor-head::-webkit-details-marker {
+  display: none;
+}
+.zx-vendor-head svg {
+  flex: none;
+  color: var(--ink-muted);
+  transition: transform 140ms var(--ease);
+}
+.zx-vendor[open] > .zx-vendor-head svg {
+  transform: rotate(90deg);
+}
+.zx-vendor-head:hover {
+  background: var(--hover-bg);
+}
+.zx-rows {
+  border-top: 1px solid var(--line);
+}
+.zx-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1.6fr) minmax(96px, auto) auto minmax(140px, 1fr);
+  gap: 12px;
+  align-items: center;
+  padding: 10px 16px;
+  cursor: pointer;
+  border-top: 1px solid var(--line);
+}
+.zx-row:first-child {
+  border-top: none;
+}
+.zx-row:hover {
+  background: var(--hover-bg);
+}
+.zx-check {
+  width: 16px;
+  height: 16px;
+  min-width: 0;
+  cursor: pointer;
+}
+.zx-main {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.zx-name {
+  overflow-wrap: anywhere;
+}
+.zx-id {
+  font-size: 12px;
+  color: var(--ink-muted);
+  font-family: ui-monospace, "SF Mono", "Cascadia Code", Consolas, monospace;
+  overflow-wrap: anywhere;
+}
+.zx-tag {
+  align-self: center;
+  white-space: nowrap;
+}
+.zx-limits,
+.zx-price {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.zx-price {
+  justify-items: end;
+  text-align: right;
+  font-size: 12px;
+}
+.zx-usd {
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.fx-live {
+  display: grid;
+  gap: 6px;
+}
+.fx-live-number {
+  font-size: 20px;
+  font-weight: 700;
+}
+.fx-live-meta {
+  min-height: 16px;
+}
+@media (max-width: 900px) {
+  .zx-filters {
+    grid-template-columns: 1fr 1fr;
+  }
+  .zx-row {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+  }
+  .zx-limits,
+  .zx-price {
+    grid-column: 2 / -1;
+    justify-items: start;
+    text-align: left;
+  }
+}
