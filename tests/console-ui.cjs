@@ -41,7 +41,8 @@ const fixtures = {
       member_count: 3,
       speech_daily_minutes: 120,
       speech_monthly_minutes: 1800,
-      icon_mode: "none",
+      icon_mode: "preset",
+      icon_preset: "agenteam",
     },
   ],
   skills: [null, "one"].map((team_id, i) => ({
@@ -856,6 +857,39 @@ function inspect() {
       await p.fill("[name=password]", "mock");
       await p.click("#login button[type=submit],#login .btn-primary");
       await p.locator(".org-link").waitFor();
+      const brandEmblem = p.locator(".org-link .org-emblem.agenteam");
+      assert.equal(await brandEmblem.count(), 1);
+      assert.equal(
+        await brandEmblem.locator('svg[data-icon="AgenTeam"] rect').first().getAttribute("fill"),
+        "#E3876A",
+      );
+      const brandStyle = await brandEmblem.evaluate((e) => {
+        const s = getComputedStyle(e);
+        return {
+          bg: s.backgroundColor,
+          border: s.borderTopColor,
+          shadow: s.boxShadow,
+        };
+      });
+      assert.equal(brandStyle.bg, "rgba(0, 0, 0, 0)");
+      assert.equal(brandStyle.border, "rgba(0, 0, 0, 0)");
+      assert.equal(brandStyle.shadow, "none");
+      await p.getByRole("button", { name: "新建组织", exact: true }).click();
+      await p.locator("dialog[open]").waitFor();
+      const presetTiles = p.locator("dialog[open] .preset-tile");
+      assert.equal(await presetTiles.count(), 11);
+      assert.equal(await presetTiles.first().getAttribute("title"), "AgenTeam");
+      assert.equal(
+        await presetTiles.first().locator("input").getAttribute("aria-label"),
+        "AgenTeam",
+      );
+      assert.equal(await presetTiles.first().locator("input").isChecked(), true);
+      assert.equal(
+        await presetTiles.first().locator('svg[data-icon="AgenTeam"]').count(),
+        1,
+      );
+      await p.keyboard.press("Escape");
+      await p.locator("dialog[open]").waitFor({ state: "detached" });
       const nav = (i) => p.locator('.rail-nav-btn[data-page="' + i + '"]');
       for (let i = 0; i < 6; i++) {
         await nav(i).click();

@@ -559,6 +559,7 @@ async function render() {
 }
 
 const presets = {
+  agenteam: "AgenTeam",
   building: "Building2",
   hospital: "Hospital",
   flask: "FlaskConical",
@@ -570,11 +571,25 @@ const presets = {
   stethoscope: "Stethoscope",
   sparkles: "Sparkles",
 };
+const presetTitles = {
+  agenteam: "AgenTeam",
+  building: "楼宇",
+  hospital: "医院",
+  flask: "实验室",
+  graduation: "学校",
+  briefcase: "公文包",
+  shield: "盾牌",
+  globe: "地球",
+  cpu: "芯片",
+  stethoscope: "听诊器",
+  sparkles: "星光",
+};
 function emblem(t) {
   const img = n("img");
   if (t.icon_mode === "uploaded") img.src = "/api/admin/icons/" + t.id;
+  const brand = t.icon_mode === "preset" && t.icon_preset === "agenteam";
   return box(
-    "org-emblem",
+    "org-emblem" + (brand ? " agenteam" : ""),
     img.src ? img : icon(presets[t.icon_preset] || "Building2"),
   );
 }
@@ -1182,7 +1197,7 @@ function editOrg(t) {
   };
   const file = input("file", "", false);
   file.accept = "image/png,image/jpeg,image/webp";
-  let preset = t?.icon_preset || (!t ? "building" : null);
+  let preset = t?.icon_preset || (!t ? "agenteam" : null);
   const tiles = Object.entries(presets).map(([k, i]) => {
     const radio = input("radio", k, false);
     radio.name = "preset";
@@ -1191,19 +1206,13 @@ function editOrg(t) {
       preset = k;
       file.value = "";
     };
-    const l = n("label", "preset-tile", radio, icon(i));
-    l.title = [
-      "楼宇",
-      "医院",
-      "实验室",
-      "学校",
-      "公文包",
-      "盾牌",
-      "地球",
-      "芯片",
-      "听诊器",
-      "星光",
-    ][Object.keys(presets).indexOf(k)];
+    const l = n(
+      "label",
+      "preset-tile" + (k === "agenteam" ? " agenteam" : ""),
+      radio,
+      icon(i),
+    );
+    l.title = presetTitles[k] || k;
     radio.setAttribute("aria-label", l.title);
     return l;
   });

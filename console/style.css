@@ -431,6 +431,19 @@ textarea {
   height: 100%;
   object-fit: cover;
 }
+.org-emblem.agenteam {
+  background: transparent;
+  border-color: transparent;
+  border-radius: 0;
+  box-shadow: none;
+  overflow: visible;
+  color: var(--ink);
+}
+.org-emblem.agenteam svg,
+.preset-tile.agenteam svg {
+  display: block;
+  flex: none;
+}
 
 .card {
   background: var(--bg-card);
@@ -674,7 +687,7 @@ td.right > .row {
 }
 .preset-grid-10 {
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(auto-fit, minmax(64px, 1fr));
   gap: 8px;
 }
 .preset-tile {
