@@ -2002,7 +2002,15 @@ function resolveModelUpstreamSections(allModels, allRoutes, allEndpoints) {
   const ensureSection = (map, key, title, vendor) => {
     let sec = map.get(key);
     if (!sec) {
-      sec = { key, title, vendor, baseUrls: [], groupKeys: [], models: [] };
+      sec = {
+        key,
+        title,
+        vendor,
+        baseUrls: [],
+        groupKeys: [],
+        models: [],
+        routeCount: 0,
+      };
       map.set(key, sec);
     }
     return sec;
@@ -2074,6 +2082,34 @@ function resolveModelUpstreamSections(allModels, allRoutes, allEndpoints) {
       }
       pushUnique(unboundSection.groupKeys, gKey);
       unboundSection.models.push(m);
+    }
+  }
+  const coveredVendors = new Set();
+  for (const sec of [...vendorSections.values(), ...unroutedSections.values()])
+    coveredVendors.add(sec.vendor);
+  for (const ep of endpointById.values()) {
+    if (ep.enabled !== true) continue;
+    const vendor = String(ep.vendor || "").trim();
+    if (!vendor || coveredVendors.has(vendor)) continue;
+    const sec = ensureSection(
+      vendorSections,
+      "vendor:" + vendor,
+      vendor,
+      vendor,
+    );
+    coveredVendors.add(vendor);
+    for (const other of endpointById.values()) {
+      if (
+        other.enabled !== true ||
+        String(other.vendor || "").trim() !== vendor
+      )
+        continue;
+      pushUnique(sec.baseUrls, other.base_url);
+      for (const r of routes) {
+        if (r.endpoint_id !== other.id) continue;
+        sec.routeCount++;
+        pushUnique(sec.groupKeys, r.group_key);
+      }
     }
   }
   const sections = [
@@ -2164,7 +2200,12 @@ function models() {
   }
   const price = (a) => a.map((x) => x / 1e6).join(" / ");
   const allModels = Array.isArray(cache.models) ? cache.models : [];
-  if (!allModels.length) {
+  const { sections, modelVendors } = resolveModelUpstreamSections(
+    allModels,
+    cache.routes,
+    cache.endpoints,
+  );
+  if (!allModels.length && !sections.length) {
     modelUpstreamFilter = "all";
     main.append(
       head(
@@ -2176,11 +2217,6 @@ function models() {
     );
     return;
   }
-  const { sections, modelVendors } = resolveModelUpstreamSections(
-    allModels,
-    cache.routes,
-    cache.endpoints,
-  );
   if (
     modelUpstreamFilter !== "all" &&
     !sections.some((s) => s.key === modelUpstreamFilter)
@@ -2192,6 +2228,21 @@ function models() {
   filterBar.setAttribute("aria-label", "按上游渠道筛选");
   const filterButtons = [];
   const sectionsBox = stack();
+  function emptySectionBody(sec) {
+    const noRoutes = !sec.routeCount;
+    const hint = noRoutes
+      ? "当前上游尚未配置路由，请先在「上游渠道与路由」点击「+ 追加路由」，或在「模型选配与路由」一键启用模型"
+      : "当前上游已有 " +
+        sec.routeCount +
+        " 条路由但暂无模型，点击「+ 在此上游新增模型」，或前往「模型选配与路由」勾选并启用模型";
+    const actions = noRoutes
+      ? [
+          btn("前往上游渠道与路由", () => go(1)),
+          btn("前往模型选配与路由", () => go(7)),
+        ]
+      : [btn("前往模型选配与路由", () => go(7))];
+    return box("empty-state upstream-empty", muted(hint), row(...actions));
+  }
   function renderSectionCard(sec) {
     const groupSummary = sec.groupKeys.length
       ? "路由分组 · " + sec.groupKeys.map(group).join("、")
@@ -2218,31 +2269,33 @@ function models() {
           "Plus",
         ),
       ),
-      table(
-        "模型 分组 原币 采购 结算 操作",
-        sec.models.map((m) => {
-          const shared = modelVendors.get(m);
-          return [
-            stack(
-              n("strong", "", m.display_name),
-              muted(m.public_model_id),
-              shared && shared.length > 1
-                ? muted("共享上游 · " + shared.join(" / "))
-                : null,
-            ),
-            group(m.group_key),
-            m.currency,
-            price(m.cost_rates),
-            price(m.billing_rates),
-            row(
-              btn("编辑", () => edit(m)),
-              toggle("models", m),
-              remove("models", m),
-            ),
-          ];
-        }),
-        [3, 4],
-      ),
+      sec.models.length
+        ? table(
+            "模型 分组 原币 采购 结算 操作",
+            sec.models.map((m) => {
+              const shared = modelVendors.get(m);
+              return [
+                stack(
+                  n("strong", "", m.display_name),
+                  muted(m.public_model_id),
+                  shared && shared.length > 1
+                    ? muted("共享上游 · " + shared.join(" / "))
+                    : null,
+                ),
+                group(m.group_key),
+                m.currency,
+                price(m.cost_rates),
+                price(m.billing_rates),
+                row(
+                  btn("编辑", () => edit(m)),
+                  toggle("models", m),
+                  remove("models", m),
+                ),
+              ];
+            }),
+            [3, 4],
+          )
+        : emptySectionBody(sec),
     );
     card.dataset.upstream = sec.key;
     return card;

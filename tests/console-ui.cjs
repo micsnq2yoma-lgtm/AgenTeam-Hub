@@ -2076,6 +2076,168 @@ function inspect() {
         "true",
       );
       assert.equal(await p.locator(".upstream-card").count(), 4);
+      // Enabled upstreams with zero models stay visible; disabled empty ones stay hidden.
+      pickerEndpoints.push(
+        {
+          id: "ep-empty-noroute",
+          vendor: "bailian",
+          base_url: "https://dashscope.aliyuncs.com/api/v1",
+          region: "domestic",
+          compliance: "approved",
+          enabled: true,
+        },
+        {
+          id: "ep-empty-routed",
+          vendor: "deepseek",
+          base_url: "https://api.deepseek.com/anthropic",
+          region: "domestic",
+          compliance: "approved",
+          enabled: true,
+        },
+        {
+          id: "ep-disabled-empty",
+          vendor: "moonshot",
+          base_url: "https://api.moonshot.cn/anthropic",
+          region: "domestic",
+          compliance: "approved",
+          enabled: false,
+        },
+      );
+      pickerRoutes.push({
+        id: "route-deepseek-empty",
+        endpoint_id: "ep-empty-routed",
+        credential_id: "cred-sf",
+        group_key: "domestic_default",
+        enabled: true,
+      });
+      await nav(2).click();
+      await p.locator(".upstream-filter-bar").waitFor();
+      assert.deepEqual(await filterBtns.allTextContents(), [
+        "全部上游 (6)",
+        "anthropic (2)",
+        "bailian (0)",
+        "deepseek (0)",
+        "openrouter (2)",
+        "siliconflow (2)",
+        "zenmux (2)",
+      ]);
+      assert.deepEqual(
+        await p.locator(".upstream-card h2.card-title").allTextContents(),
+        ["anthropic", "bailian", "deepseek", "openrouter", "siliconflow", "zenmux"],
+      );
+      assert.ok(
+        !(await p.locator(".upstream-card").allTextContents())
+          .join("\n")
+          .includes("moonshot"),
+      );
+      await snap("models-empty-upstreams");
+      // Enabled upstream with no routes and no models: guidance plus jump shortcuts.
+      await p
+        .locator(".upstream-filter-bar")
+        .getByRole("button", { name: "bailian (0)", exact: true })
+        .click();
+      assert.equal(await p.locator(".upstream-card").count(), 1);
+      const bailianCard = p.locator(".upstream-card");
+      const bailianText = await bailianCard.innerText();
+      assert.ok(bailianText.includes("bailian"));
+      assert.ok(bailianText.includes("0 个模型"));
+      assert.ok(bailianText.includes("https://dashscope.aliyuncs.com/api/v1"));
+      assert.ok(bailianText.includes("当前上游尚未配置路由"));
+      assert.equal(
+        await bailianCard
+          .getByRole("button", { name: "前往上游渠道与路由", exact: true })
+          .count(),
+        1,
+      );
+      assert.equal(
+        await bailianCard
+          .getByRole("button", { name: "前往模型选配与路由", exact: true })
+          .count(),
+        1,
+      );
+      await bailianCard
+        .getByRole("button", { name: "在此上游新增模型", exact: true })
+        .click();
+      await p.locator("dialog[open]").waitFor();
+      assert.equal(
+        await p.locator("dialog[open] select").first().inputValue(),
+        "domestic_default",
+      );
+      await p.keyboard.press("Escape");
+      await p.locator("dialog[open]").waitFor({ state: "hidden" });
+      await bailianCard
+        .getByRole("button", { name: "前往上游渠道与路由", exact: true })
+        .click();
+      await p
+        .getByRole("button", { name: "新建渠道", exact: true })
+        .waitFor();
+      assert.ok(await nav(1).evaluate((b) => b.classList.contains("active")));
+      await nav(2).click();
+      await p.locator(".upstream-filter-bar").waitFor();
+      // Enabled upstream with a route but no models: hint and model picker shortcut.
+      await p
+        .locator(".upstream-filter-bar")
+        .getByRole("button", { name: "deepseek (0)", exact: true })
+        .click();
+      assert.equal(await p.locator(".upstream-card").count(), 1);
+      const deepseekCard = p.locator(".upstream-card");
+      const deepseekText = await deepseekCard.innerText();
+      assert.ok(deepseekText.includes("deepseek"));
+      assert.ok(deepseekText.includes("0 个模型"));
+      assert.ok(deepseekText.includes("https://api.deepseek.com/anthropic"));
+      assert.ok(deepseekText.includes("当前上游已有 1 条路由但暂无模型"));
+      await snap("models-empty-routed-upstream");
+      await deepseekCard
+        .getByRole("button", { name: "在此上游新增模型", exact: true })
+        .click();
+      await p.locator("dialog[open]").waitFor();
+      assert.equal(
+        await p.locator("dialog[open] select").first().inputValue(),
+        "domestic_default",
+      );
+      await p.keyboard.press("Escape");
+      await p.locator("dialog[open]").waitFor({ state: "hidden" });
+      await deepseekCard
+        .getByRole("button", { name: "前往模型选配与路由", exact: true })
+        .click();
+      await nav(7).waitFor();
+      assert.ok(await nav(7).evaluate((b) => b.classList.contains("active")));
+      await nav(2).click();
+      await p.locator(".upstream-filter-bar").waitFor();
+      // Enabled upstream with zero models overall must not fall back to "暂无记录".
+      const keptRegistry = registry.slice(),
+        keptEndpoints = pickerEndpoints.slice(),
+        keptRoutes = pickerRoutes.slice();
+      registry.length = 0;
+      pickerRoutes.length = 0;
+      pickerEndpoints.splice(0, pickerEndpoints.length, {
+        id: "ep-solo-sf",
+        vendor: "siliconflow",
+        base_url: "https://api.siliconflow.cn",
+        region: "domestic",
+        compliance: "approved",
+        enabled: true,
+      });
+      await nav(2).click();
+      await p.locator(".upstream-filter-bar").waitFor();
+      assert.deepEqual(await filterBtns.allTextContents(), [
+        "全部上游 (0)",
+        "siliconflow (0)",
+      ]);
+      assert.equal(
+        await p.locator(".upstream-card h2.card-title").innerText(),
+        "siliconflow",
+      );
+      const soloCard = p.locator(".upstream-card");
+      const soloText = await soloCard.innerText();
+      assert.ok(soloText.includes("0 个模型"));
+      assert.ok(soloText.includes("https://api.siliconflow.cn"));
+      assert.ok(soloText.includes("当前上游尚未配置路由"));
+      assert.equal(await soloCard.getByText("暂无记录", { exact: true }).count(), 0);
+      await snap("models-empty-solo-upstream");
+      registry.splice(0, registry.length, ...keptRegistry);
+      pickerEndpoints.splice(0, pickerEndpoints.length, ...keptEndpoints);
+      pickerRoutes.splice(0, pickerRoutes.length, ...keptRoutes);
       pickerRoutes.splice(
         pickerRoutes.findIndex((r) => r.id === "route-shared-anth"),
         1,
