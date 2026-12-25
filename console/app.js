@@ -11,7 +11,8 @@ let session,
   page = 0,
   team = "",
   tab = 0,
-  orgFilter = "0";
+  orgFilter = "0",
+  modelUpstreamFilter = "all";
 function n(tag, cls, ...children) {
   const e = document.createElement(tag);
   if (cls) e.className = cls;
@@ -481,7 +482,7 @@ async function render() {
     : [
         ["routes", "endpoints", "credentials", "models"],
         ["endpoints", "credentials", "routes"],
-        ["models"],
+        ["models", "routes", "endpoints"],
         ["pending", "fx"],
         ["skills", "publisher-tokens"],
         ["console-accounts", "audit-logs"],
@@ -1903,15 +1904,131 @@ function channels() {
   }
 }
 const units = ["输入", "缓存读", "缓存写", "输出"];
+const dedicatedUpstreamGroups = new Set([
+  "zenmux",
+  "openrouter",
+  "siliconflow",
+]);
+function resolveModelUpstreamSections(allModels, allRoutes, allEndpoints) {
+  const endpointById = new Map(
+    (Array.isArray(allEndpoints) ? allEndpoints : [])
+      .filter((e) => e && e.id)
+      .map((e) => [e.id, e]),
+  );
+  const routes = (Array.isArray(allRoutes) ? allRoutes : []).filter(
+    (r) => r && typeof r.group_key === "string",
+  );
+  const vendorSections = new Map();
+  const unroutedSections = new Map();
+  let unboundSection = null;
+  const modelVendors = new Map();
+  const ensureSection = (map, key, title, vendor) => {
+    let sec = map.get(key);
+    if (!sec) {
+      sec = { key, title, vendor, baseUrls: [], groupKeys: [], models: [] };
+      map.set(key, sec);
+    }
+    return sec;
+  };
+  const pushUnique = (arr, val) => {
+    if (val && !arr.includes(val)) arr.push(val);
+  };
+  for (const m of Array.isArray(allModels) ? allModels : []) {
+    if (!m) continue;
+    const gKey = String(m.group_key || "");
+    const matchedEndpoints = [];
+    const seenEndpointIds = new Set();
+    for (const r of routes) {
+      if (r.group_key !== gKey) continue;
+      const ep = endpointById.get(r.endpoint_id);
+      if (!ep || !ep.vendor || seenEndpointIds.has(ep.id)) continue;
+      seenEndpointIds.add(ep.id);
+      matchedEndpoints.push(ep);
+    }
+    matchedEndpoints.sort((a, b) =>
+      String(a.vendor).localeCompare(String(b.vendor), "en"),
+    );
+    const vendors = [
+      ...new Set(
+        matchedEndpoints
+          .map((ep) => String(ep.vendor).trim())
+          .filter(Boolean),
+      ),
+    ];
+    if (vendors.length > 0) {
+      modelVendors.set(m, vendors);
+      for (const vendor of vendors) {
+        const sec = ensureSection(
+          vendorSections,
+          "vendor:" + vendor,
+          vendor,
+          vendor,
+        );
+        for (const ep of matchedEndpoints) {
+          if (String(ep.vendor).trim() === vendor)
+            pushUnique(sec.baseUrls, ep.base_url);
+        }
+        pushUnique(sec.groupKeys, gKey);
+        sec.models.push(m);
+      }
+    } else if (dedicatedUpstreamGroups.has(gKey)) {
+      const sec = ensureSection(
+        unroutedSections,
+        "unrouted:" + gKey,
+        gKey + "（未配置路由）",
+        gKey,
+      );
+      for (const ep of endpointById.values()) {
+        if (String(ep.vendor || "").trim() === gKey)
+          pushUnique(sec.baseUrls, ep.base_url);
+      }
+      pushUnique(sec.groupKeys, gKey);
+      sec.models.push(m);
+    } else {
+      if (!unboundSection) {
+        unboundSection = {
+          key: "unbound",
+          title: "未绑定上游",
+          vendor: "",
+          baseUrls: [],
+          groupKeys: [],
+          models: [],
+        };
+      }
+      pushUnique(unboundSection.groupKeys, gKey);
+      unboundSection.models.push(m);
+    }
+  }
+  const sections = [
+    ...[...vendorSections.values()].sort((a, b) =>
+      a.vendor.localeCompare(b.vendor, "en"),
+    ),
+    ...[...unroutedSections.values()].sort((a, b) =>
+      a.vendor.localeCompare(b.vendor, "en"),
+    ),
+    ...(unboundSection ? [unboundSection] : []),
+  ];
+  for (const sec of sections) {
+    sec.defaultGroupKey =
+      (sec.vendor && sec.groupKeys.includes(sec.vendor)
+        ? sec.vendor
+        : sec.groupKeys[0]) || "domestic_default";
+  }
+  return { sections, modelVendors };
+}
 function models() {
-  function edit(m) {
+  function edit(m, presetGroupKey) {
     const body = stack(),
       fields = {};
+    const groupOpts = [...Object.entries(groups)];
+    const initialGroup = m?.group_key ?? presetGroupKey;
+    if (initialGroup && !Object.hasOwn(groups, initialGroup))
+      groupOpts.push([initialGroup, initialGroup]);
     for (const [k, t, d] of [
       ["display_name", "显示名称"],
       ["public_model_id", "公开模型 ID"],
       ["upstream_model_id", "上游模型 ID"],
-      ["group_key", "分组", Object.entries(groups)],
+      ["group_key", "分组", groupOpts],
       ["context_window", "上下文", 128000],
       ["max_output_tokens", "输出上限", 8192],
       ["currency", "原币代码", "CNY"],
@@ -1919,7 +2036,7 @@ function models() {
       ["billing_version", "结算版本", 1],
     ]) {
       const x = (fields[k] = Array.isArray(d)
-        ? select(d, m?.[k])
+        ? select(d, k === "group_key" ? initialGroup : m?.[k])
         : typeof d === "number"
           ? num(m?.[k] ?? d)
           : input("text", m?.[k] ?? d));
@@ -1969,31 +2086,130 @@ function models() {
     });
   }
   const price = (a) => a.map((x) => x / 1e6).join(" / ");
+  const allModels = Array.isArray(cache.models) ? cache.models : [];
+  if (!allModels.length) {
+    modelUpstreamFilter = "all";
+    main.append(
+      head(
+        pages[2],
+        add("新增模型", () => edit()),
+      ),
+      muted("原币 / 百万 Token · 输入 / 缓存读 / 缓存写 / 输出"),
+      box("card", emptyState("暂无记录")),
+    );
+    return;
+  }
+  const { sections, modelVendors } = resolveModelUpstreamSections(
+    allModels,
+    cache.routes,
+    cache.endpoints,
+  );
+  if (
+    modelUpstreamFilter !== "all" &&
+    !sections.some((s) => s.key === modelUpstreamFilter)
+  ) {
+    modelUpstreamFilter = "all";
+  }
+  const filterBar = box("row upstream-filter-bar");
+  filterBar.setAttribute("role", "group");
+  filterBar.setAttribute("aria-label", "按上游渠道筛选");
+  const filterButtons = [];
+  const sectionsBox = stack();
+  function renderSectionCard(sec) {
+    const groupSummary = sec.groupKeys.length
+      ? "路由分组 · " + sec.groupKeys.map(group).join("、")
+      : null;
+    const card = box(
+      "card card-pad stack upstream-card",
+      box(
+        "card-head upstream-card-head",
+        box(
+          "upstream-card-meta",
+          row(
+            n("h2", "card-title", sec.title),
+            n("span", "tag", sec.models.length + " 个模型"),
+            groupSummary ? n("span", "muted", groupSummary) : null,
+          ),
+          sec.baseUrls.length
+            ? n("small", "muted mono upstream-url", sec.baseUrls.join(" · "))
+            : null,
+        ),
+        btn(
+          "在此上游新增模型",
+          () => edit(null, sec.defaultGroupKey),
+          "btn btn-sm",
+          "Plus",
+        ),
+      ),
+      table(
+        "模型 分组 原币 采购 结算 操作",
+        sec.models.map((m) => {
+          const shared = modelVendors.get(m);
+          return [
+            stack(
+              n("strong", "", m.display_name),
+              muted(m.public_model_id),
+              shared && shared.length > 1
+                ? muted("共享上游 · " + shared.join(" / "))
+                : null,
+            ),
+            group(m.group_key),
+            m.currency,
+            price(m.cost_rates),
+            price(m.billing_rates),
+            row(
+              btn("编辑", () => edit(m)),
+              toggle("models", m),
+              remove("models", m),
+            ),
+          ];
+        }),
+        [3, 4],
+      ),
+    );
+    card.dataset.upstream = sec.key;
+    return card;
+  }
+  function drawSections() {
+    const visible =
+      modelUpstreamFilter === "all"
+        ? sections
+        : sections.filter((s) => s.key === modelUpstreamFilter);
+    sectionsBox.replaceChildren(...visible.map(renderSectionCard));
+  }
+  function addFilter(label, key) {
+    const b = btn(
+      label,
+      () => {
+        modelUpstreamFilter = key;
+        for (const [k, item] of filterButtons)
+          item.setAttribute("aria-pressed", String(k === key));
+        drawSections();
+      },
+      "btn btn-sm version-filter upstream-filter",
+    );
+    b.dataset.upstream = key;
+    b.setAttribute("aria-pressed", String(modelUpstreamFilter === key));
+    filterButtons.push([key, b]);
+    filterBar.append(b);
+  }
+  addFilter("全部上游 (" + allModels.length + ")", "all");
+  for (const sec of sections)
+    addFilter(sec.title + " (" + sec.models.length + ")", sec.key);
+  drawSections();
   main.append(
     head(
       pages[2],
-      add("新增模型", () => edit()),
-    ),
-    muted("原币 / 百万 Token · 输入 / 缓存读 / 缓存写 / 输出"),
-    box(
-      "card",
-      table(
-        "模型 分组 原币 采购 结算 操作",
-        cache.models.map((m) => [
-          stack(n("strong", "", m.display_name), muted(m.public_model_id)),
-          group(m.group_key),
-          m.currency,
-          price(m.cost_rates),
-          price(m.billing_rates),
-          row(
-            btn("编辑", () => edit(m)),
-            toggle("models", m),
-            remove("models", m),
-          ),
-        ]),
-        [3, 4],
+      add("新增模型", () =>
+        edit(
+          null,
+          sections.find((s) => s.key === modelUpstreamFilter)?.defaultGroupKey,
+        ),
       ),
     ),
+    filterBar,
+    muted("原币 / 百万 Token · 输入 / 缓存读 / 缓存写 / 输出"),
+    sectionsBox,
   );
 }
 const monthNow = () =>
