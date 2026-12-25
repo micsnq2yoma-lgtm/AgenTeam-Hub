@@ -1,5 +1,6 @@
 //! Organization reasoning-effort policy, the global hybrid routing template
-//! (overseas ZenMux + domestic SiliconFlow) and atomic one-click application.
+//! (overseas ZenMux/OpenRouter + domestic SiliconFlow, with optional overseas
+//! primary/backup cross-failover) and atomic one-click application.
 
 use super::*;
 use crate::llm::effort;
@@ -7,6 +8,14 @@ use crate::store::llm::HybridFailoverMode;
 
 const MAX_MODELS: usize = 500;
 const MAX_TOKEN_LEN: usize = 200;
+
+const UPSERT_BACKUP_SQL: &str = "INSERT INTO llm_model_bindings
+   (team_id,route_id,model,group_key,enabled,priority_rank)
+ VALUES($1,$2,$3,$4,true,2)
+ ON CONFLICT(team_id,route_id,model) DO UPDATE SET
+   enabled=true,
+   group_key=EXCLUDED.group_key,
+   priority_rank=2";
 
 #[derive(Clone)]
 struct TeamPolicy {
@@ -231,6 +240,7 @@ pub(super) async fn put_policy(
 
 struct TemplateRow {
     overseas_route_id: Option<Uuid>,
+    overseas_backup_route_id: Option<Uuid>,
     domestic_route_id: Option<Uuid>,
     failover_mode: String,
     overseas_model_ids: Vec<String>,
@@ -238,13 +248,15 @@ struct TemplateRow {
     updated_at: Option<String>,
 }
 
-const TEMPLATE_SQL: &str = "SELECT overseas_route_id, domestic_route_id, failover_mode, \
-    overseas_model_ids, domestic_model_ids, updated_at::text AS updated_at \
+const TEMPLATE_SQL: &str =
+    "SELECT overseas_route_id, overseas_backup_route_id, domestic_route_id, \
+    failover_mode, overseas_model_ids, domestic_model_ids, updated_at::text AS updated_at \
     FROM llm_hybrid_routing_template WHERE id='default'";
 
 fn template_from_row(row: &sqlx::postgres::PgRow) -> Result<TemplateRow> {
     Ok(TemplateRow {
         overseas_route_id: row.try_get("overseas_route_id").map_err(db)?,
+        overseas_backup_route_id: row.try_get("overseas_backup_route_id").map_err(db)?,
         domestic_route_id: row.try_get("domestic_route_id").map_err(db)?,
         failover_mode: row.try_get("failover_mode").map_err(db)?,
         overseas_model_ids: row.try_get("overseas_model_ids").map_err(db)?,
@@ -256,6 +268,7 @@ fn template_from_row(row: &sqlx::postgres::PgRow) -> Result<TemplateRow> {
 fn template_json(t: &TemplateRow) -> Value {
     json!({
         "overseas_route_id": t.overseas_route_id,
+        "overseas_backup_route_id": t.overseas_backup_route_id,
         "domestic_route_id": t.domestic_route_id,
         "failover_mode": t.failover_mode,
         "overseas_model_ids": t.overseas_model_ids,
@@ -267,6 +280,7 @@ fn template_json(t: &TemplateRow) -> Value {
 fn default_template() -> TemplateRow {
     TemplateRow {
         overseas_route_id: None,
+        overseas_backup_route_id: None,
         domestic_route_id: None,
         failover_mode: HybridFailoverMode::StrictSingle.as_str().into(),
         overseas_model_ids: Vec::new(),
@@ -361,6 +375,20 @@ pub(super) async fn put_template(
         }
         template.overseas_route_id = route;
     }
+    if let Some(route) = opt_uuid(&v, "overseas_backup_route_id")? {
+        if let Some(id) = route {
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM llm_routes WHERE id=$1)")
+                    .bind(id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(db)?;
+            if !exists {
+                return Err(S::BAD_REQUEST);
+            }
+        }
+        template.overseas_backup_route_id = route;
+    }
     if let Some(route) = opt_uuid(&v, "domestic_route_id")? {
         if let Some(id) = route {
             let exists: bool =
@@ -390,13 +418,20 @@ pub(super) async fn put_template(
     {
         return Err(S::BAD_REQUEST);
     }
+    if let Some(backup) = template.overseas_backup_route_id {
+        if Some(backup) == template.overseas_route_id || Some(backup) == template.domestic_route_id
+        {
+            return Err(S::BAD_REQUEST);
+        }
+    }
     sqlx::query(
         "INSERT INTO llm_hybrid_routing_template
-         (id, overseas_route_id, domestic_route_id, failover_mode, overseas_model_ids,
-          domestic_model_ids, updated_at)
-         VALUES ('default',$1,$2,$3,$4,$5,now())
+         (id, overseas_route_id, overseas_backup_route_id, domestic_route_id, failover_mode,
+          overseas_model_ids, domestic_model_ids, updated_at)
+         VALUES ('default',$1,$2,$3,$4,$5,$6,now())
          ON CONFLICT(id) DO UPDATE SET
            overseas_route_id=EXCLUDED.overseas_route_id,
+           overseas_backup_route_id=EXCLUDED.overseas_backup_route_id,
            domestic_route_id=EXCLUDED.domestic_route_id,
            failover_mode=EXCLUDED.failover_mode,
            overseas_model_ids=EXCLUDED.overseas_model_ids,
@@ -404,6 +439,7 @@ pub(super) async fn put_template(
            updated_at=EXCLUDED.updated_at",
     )
     .bind(template.overseas_route_id)
+    .bind(template.overseas_backup_route_id)
     .bind(template.domestic_route_id)
     .bind(&template.failover_mode)
     .bind(&template.overseas_model_ids)
@@ -468,6 +504,10 @@ pub(super) async fn apply_hybrid_routing(
         Some(Some(id)) => Some(id),
         _ => None,
     };
+    let backup_override = match opt_uuid(&v, "overseas_backup_route_id")? {
+        Some(Some(id)) => Some(id),
+        _ => None,
+    };
     let domestic_override = match opt_uuid(&v, "domestic_route_id")? {
         Some(Some(id)) => Some(id),
         _ => None,
@@ -486,14 +526,21 @@ pub(super) async fn apply_hybrid_routing(
         None => default_template(),
     };
     let mode = mode_override.unwrap_or(template.failover_mode);
+    let failover = mode == HybridFailoverMode::FailoverToBackup.as_str();
     let overseas_route_id = overseas_override
         .or(template.overseas_route_id)
         .ok_or(S::BAD_REQUEST)?;
     let domestic_route_id = domestic_override
         .or(template.domestic_route_id)
         .ok_or(S::BAD_REQUEST)?;
+    let overseas_backup_route_id = backup_override.or(template.overseas_backup_route_id);
     if overseas_route_id == domestic_route_id {
         return Err(S::BAD_REQUEST);
+    }
+    if let Some(backup) = overseas_backup_route_id {
+        if backup == overseas_route_id || backup == domestic_route_id {
+            return Err(S::BAD_REQUEST);
+        }
     }
     let overseas_tokens = overseas_list_override.unwrap_or(template.overseas_model_ids);
     let domestic_tokens = domestic_list_override.unwrap_or(template.domestic_model_ids);
@@ -512,17 +559,52 @@ pub(super) async fn apply_hybrid_routing(
             .await
             .map_err(db)?
             .ok_or(S::NOT_FOUND)?;
+    let overseas_backup_group: Option<String> = match (failover, overseas_backup_route_id) {
+        (true, Some(route_id)) => Some(
+            sqlx::query_scalar(
+                "SELECT group_key FROM llm_routes WHERE id=$1 AND enabled FOR SHARE",
+            )
+            .bind(route_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db)?
+            .ok_or(S::NOT_FOUND)?,
+        ),
+        _ => None,
+    };
 
     let overseas_models = resolve_models(&mut tx, &overseas_group, &overseas_tokens).await?;
     let domestic_models = resolve_models(&mut tx, &domestic_group, &domestic_tokens).await?;
     let overseas_ids: Vec<Uuid> = overseas_models.iter().map(|(id, _)| *id).collect();
     let domestic_ids: Vec<Uuid> = domestic_models.iter().map(|(id, _)| *id).collect();
-    let domestic_public_ids: Vec<String> = domestic_models
-        .iter()
-        .map(|(_, public)| public.clone())
-        .collect();
+    let mut overseas_public_ids: Vec<String> = Vec::new();
+    for (_, public) in &overseas_models {
+        if !overseas_public_ids.iter().any(|p| p == public) {
+            overseas_public_ids.push(public.clone());
+        }
+    }
+    let mut domestic_public_ids: Vec<String> = Vec::new();
+    for (_, public) in &domestic_models {
+        if !domestic_public_ids.iter().any(|p| p == public) {
+            domestic_public_ids.push(public.clone());
+        }
+    }
+    let mut intended_pairs: Vec<(Uuid, Uuid)> =
+        Vec::with_capacity(overseas_ids.len() + domestic_ids.len());
+    for id in &overseas_ids {
+        intended_pairs.push((overseas_route_id, *id));
+    }
+    for id in &domestic_ids {
+        intended_pairs.push((domestic_route_id, *id));
+    }
 
-    for route_id in [overseas_route_id, domestic_route_id] {
+    let mut grant_routes = vec![overseas_route_id, domestic_route_id];
+    if failover {
+        if let Some(backup_route_id) = overseas_backup_route_id {
+            grant_routes.push(backup_route_id);
+        }
+    }
+    for route_id in grant_routes {
         sqlx::query(
             "INSERT INTO llm_team_route_grants(team_id,route_id,is_exclusive_override,enabled)
              VALUES($1,$2,false,true)
@@ -572,21 +654,15 @@ pub(super) async fn apply_hybrid_routing(
     .rows_affected();
 
     let mut backup_bound = 0u64;
-    let cleaned_backup = if mode == HybridFailoverMode::StrictSingle.as_str() {
-        sqlx::query(
-            "DELETE FROM llm_model_bindings b USING llm_model_registry m
-             WHERE b.team_id=$1 AND b.route_id=$2 AND b.model=m.id
-               AND (b.priority_rank >= 2
-                 OR (cardinality($3::text[]) > 0 AND m.public_model_id = ANY($3::text[])))",
-        )
-        .bind(team_id)
-        .bind(overseas_route_id)
-        .bind(&domestic_public_ids)
-        .execute(&mut *tx)
-        .await
-        .map_err(db)?
-        .rows_affected()
-    } else {
+    let mut overseas_backup_bound = 0u64;
+    let mut cleaned_backup = 0u64;
+    let mut backup_bound_models: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
+    let mut backup_route_keep: Vec<String> = Vec::new();
+
+    if failover {
+        // Domestic primary → overseas fallback. Prefer the overseas primary
+        // route and fall back to the overseas backup route when the primary
+        // group has no matching public model.
         for public_model_id in &domestic_public_ids {
             let backup_model: Option<Uuid> = sqlx::query_scalar(
                 "SELECT id FROM llm_model_registry
@@ -599,25 +675,101 @@ pub(super) async fn apply_hybrid_routing(
             .await
             .map_err(db)?;
             if let Some(backup_model) = backup_model {
-                let n = sqlx::query(
-                    "INSERT INTO llm_model_bindings
-                       (team_id,route_id,model,group_key,enabled,priority_rank)
-                     VALUES($1,$2,$3,$4,true,2)
-                     ON CONFLICT(team_id,route_id,model) DO UPDATE SET
-                       enabled=true,
-                       group_key=EXCLUDED.group_key,
-                       priority_rank=2",
-                )
-                .bind(team_id)
-                .bind(overseas_route_id)
-                .bind(backup_model)
-                .bind(&overseas_group)
-                .execute(&mut *tx)
-                .await
-                .map_err(db)?
-                .rows_affected();
+                let n = sqlx::query(UPSERT_BACKUP_SQL)
+                    .bind(team_id)
+                    .bind(overseas_route_id)
+                    .bind(backup_model)
+                    .bind(&overseas_group)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db)?
+                    .rows_affected();
                 backup_bound += n;
+                backup_bound_models.insert(backup_model);
+                intended_pairs.push((overseas_route_id, backup_model));
+                continue;
             }
+            if let (Some(backup_route), Some(backup_group)) =
+                (overseas_backup_route_id, overseas_backup_group.as_deref())
+            {
+                let backup_model: Option<Uuid> = sqlx::query_scalar(
+                    "SELECT id FROM llm_model_registry
+                     WHERE group_key=$1 AND public_model_id=$2 AND enabled
+                     ORDER BY id LIMIT 1",
+                )
+                .bind(backup_group)
+                .bind(public_model_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db)?;
+                if let Some(backup_model) = backup_model {
+                    let n = sqlx::query(UPSERT_BACKUP_SQL)
+                        .bind(team_id)
+                        .bind(backup_route)
+                        .bind(backup_model)
+                        .bind(backup_group)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(db)?
+                        .rows_affected();
+                    if backup_bound_models.insert(backup_model) {
+                        backup_bound += n;
+                    }
+                    intended_pairs.push((backup_route, backup_model));
+                    if !backup_route_keep.iter().any(|p| p == public_model_id) {
+                        backup_route_keep.push(public_model_id.clone());
+                    }
+                }
+            }
+        }
+        // Overseas primary → overseas backup cross-failover for every model in
+        // the overseas pool that also exists in the backup group.
+        if let (Some(backup_route), Some(backup_group)) =
+            (overseas_backup_route_id, overseas_backup_group.as_deref())
+        {
+            for public_model_id in &overseas_public_ids {
+                let backup_model: Option<Uuid> = sqlx::query_scalar(
+                    "SELECT id FROM llm_model_registry
+                     WHERE group_key=$1 AND public_model_id=$2 AND enabled
+                     ORDER BY id LIMIT 1",
+                )
+                .bind(backup_group)
+                .bind(public_model_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db)?;
+                if let Some(backup_model) = backup_model {
+                    let n = sqlx::query(UPSERT_BACKUP_SQL)
+                        .bind(team_id)
+                        .bind(backup_route)
+                        .bind(backup_model)
+                        .bind(backup_group)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(db)?
+                        .rows_affected();
+                    if backup_bound_models.insert(backup_model) {
+                        overseas_backup_bound += n;
+                    }
+                    intended_pairs.push((backup_route, backup_model));
+                    if !backup_route_keep.iter().any(|p| p == public_model_id) {
+                        backup_route_keep.push(public_model_id.clone());
+                    }
+                }
+            }
+            cleaned_backup += sqlx::query(
+                "DELETE FROM llm_model_bindings b USING llm_model_registry m
+                 WHERE b.team_id=$1 AND b.route_id=$2 AND b.model=m.id
+                   AND b.priority_rank >= 2
+                   AND NOT (m.public_model_id = ANY($3::text[]))",
+            )
+            .bind(team_id)
+            .bind(backup_route)
+            .bind(&backup_route_keep)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?
+            .rows_affected();
         }
         sqlx::query(
             "DELETE FROM llm_model_bindings b USING llm_model_registry m
@@ -630,9 +782,55 @@ pub(super) async fn apply_hybrid_routing(
         .bind(&domestic_public_ids)
         .execute(&mut *tx)
         .await
+        .map_err(db)?;
+    } else {
+        cleaned_backup += sqlx::query(
+            "DELETE FROM llm_model_bindings b USING llm_model_registry m
+             WHERE b.team_id=$1 AND b.route_id=$2 AND b.model=m.id
+               AND (b.priority_rank >= 2
+                 OR (cardinality($3::text[]) > 0 AND m.public_model_id = ANY($3::text[])))",
+        )
+        .bind(team_id)
+        .bind(overseas_route_id)
+        .bind(&domestic_public_ids)
+        .execute(&mut *tx)
+        .await
         .map_err(db)?
-        .rows_affected()
-    };
+        .rows_affected();
+        if let Some(backup_route) = overseas_backup_route_id {
+            cleaned_backup += sqlx::query(
+                "DELETE FROM llm_model_bindings
+                 WHERE team_id=$1 AND route_id=$2 AND priority_rank >= 2",
+            )
+            .bind(team_id)
+            .bind(backup_route)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?
+            .rows_affected();
+        }
+    }
+
+    // Sweep hybrid-managed bindings (priority_rank >= 1; manual bindings keep
+    // rank 0) that are no longer part of the applied template: stale backups
+    // on changed/cleared routes and old primary bindings after switching the
+    // overseas route between ZenMux and OpenRouter.
+    let (keep_routes, keep_models): (Vec<Uuid>, Vec<Uuid>) = intended_pairs.iter().copied().unzip();
+    cleaned_backup += sqlx::query(
+        "DELETE FROM llm_model_bindings b
+         WHERE b.team_id=$1 AND b.priority_rank >= 1
+           AND NOT EXISTS (
+             SELECT 1 FROM unnest($2::uuid[], $3::uuid[]) AS keep(route_id, model_id)
+             WHERE keep.route_id = b.route_id AND keep.model_id = b.model
+           )",
+    )
+    .bind(team_id)
+    .bind(&keep_routes)
+    .bind(&keep_models)
+    .execute(&mut *tx)
+    .await
+    .map_err(db)?
+    .rows_affected();
 
     sqlx::query(
         "INSERT INTO team_llm_policies(team_id, hybrid_failover_mode, updated_at)
@@ -650,11 +848,13 @@ pub(super) async fn apply_hybrid_routing(
     let target = json!({
         "team_id": team_id,
         "overseas_route_id": overseas_route_id,
+        "overseas_backup_route_id": overseas_backup_route_id,
         "domestic_route_id": domestic_route_id,
         "failover_mode": mode,
         "overseas_bound_count": overseas_bound,
         "domestic_bound_count": domestic_bound,
         "backup_bound_count": backup_bound,
+        "overseas_backup_bound_count": overseas_backup_bound,
         "cleaned_backup_bindings": cleaned_backup,
         "overseas_model_ids": overseas_tokens,
         "domestic_model_ids": domestic_tokens,

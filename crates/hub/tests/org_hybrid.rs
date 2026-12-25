@@ -415,6 +415,7 @@ async fn console_policy_template_and_apply_are_atomic() -> anyhow::Result<()> {
     assert_eq!(response.status(), StatusCode::OK);
     let template = body(response).await;
     assert!(template["overseas_route_id"].is_null());
+    assert!(template["overseas_backup_route_id"].is_null());
     assert!(template["domestic_route_id"].is_null());
     assert_eq!(template["failover_mode"], "strict_single");
     assert_eq!(template["overseas_model_ids"], json!([]));
@@ -428,6 +429,10 @@ async fn console_policy_template_and_apply_are_atomic() -> anyhow::Result<()> {
         json!({"overseas_route_id": "not-a-uuid"}),
         json!({"overseas_route_id": Uuid::new_v4()}),
         json!({"overseas_route_id": route_zm, "domestic_route_id": route_zm}),
+        json!({"overseas_backup_route_id": "not-a-uuid"}),
+        json!({"overseas_backup_route_id": Uuid::new_v4()}),
+        json!({"overseas_route_id": route_zm, "overseas_backup_route_id": route_zm}),
+        json!({"domestic_route_id": route_sf, "overseas_backup_route_id": route_sf}),
         json!({"overseas_model_ids": too_many}),
         json!({"domestic_model_ids": [too_long]}),
         json!({"domestic_model_ids": ["  "]}),
@@ -775,6 +780,414 @@ async fn console_policy_template_and_apply_are_atomic() -> anyhow::Result<()> {
     .await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
     assert_eq!(audit_count(&db, "apply_hybrid_routing").await?, 3);
+
+    drop_schema(&root, &schema).await;
+    Ok(())
+}
+
+async fn team_bindings(db: &PgStore, team: Uuid) -> anyhow::Result<Vec<(String, String, i32)>> {
+    let rows = sqlx::query_as(
+        "SELECT r.group_key, m.public_model_id, b.priority_rank
+         FROM llm_model_bindings b
+         JOIN llm_routes r ON r.id=b.route_id
+         JOIN llm_model_registry m ON m.id=b.model
+         WHERE b.team_id=$1 AND b.enabled
+         ORDER BY r.group_key, m.public_model_id, b.priority_rank",
+    )
+    .bind(team)
+    .fetch_all(db.pool())
+    .await?;
+    Ok(rows)
+}
+
+#[tokio::test]
+async fn console_openrouter_hybrid_cross_failover() -> anyhow::Result<()> {
+    let Ok(url) = std::env::var("HUB_TEST_DATABASE_URL") else {
+        return Ok(());
+    };
+    let (root, db, schema) = schema_db(&url).await?;
+    let pool = db.pool().clone();
+    console::create(&pool, "root", None, PW).await?;
+    let now = epoch();
+    let team_a = db
+        .create_team("orga", "Org A", 0, 0, now)
+        .await?
+        .expect("team a")
+        .id;
+    let team_b = db
+        .create_team("orgb", "Org B", 0, 0, now)
+        .await?
+        .expect("team b")
+        .id;
+
+    let route_zm = add_route(
+        &db,
+        "https://zenmux.ai/api/anthropic",
+        "zenmux",
+        "overseas_premium",
+        "sk-test-zenmux",
+    )
+    .await?;
+    let route_or = add_route(
+        &db,
+        "https://openrouter.ai/api",
+        "openrouter",
+        "openrouter",
+        "sk-test-openrouter",
+    )
+    .await?;
+    let route_sf = add_route(
+        &db,
+        "https://api.siliconflow.cn",
+        "siliconflow",
+        "siliconflow",
+        "sk-test-siliconflow",
+    )
+    .await?;
+
+    let usd = [3_000_000, 0, 0, 15_000_000];
+    for (id, public, upstream, display, group) in [
+        (
+            Uuid::new_v4(),
+            "claude-sonnet-4.5",
+            "anthropic/claude-sonnet-4.5",
+            "Claude Sonnet 4.5",
+            "overseas_premium",
+        ),
+        (
+            Uuid::new_v4(),
+            "gpt-5",
+            "openai/gpt-5",
+            "GPT-5",
+            "overseas_premium",
+        ),
+        (
+            Uuid::new_v4(),
+            "deepseek-v3.2",
+            "deepseek/deepseek-v3.2",
+            "DeepSeek V3.2",
+            "overseas_premium",
+        ),
+        (
+            Uuid::new_v4(),
+            "claude-sonnet-4.5",
+            "anthropic/claude-sonnet-4.5",
+            "Claude Sonnet 4.5",
+            "openrouter",
+        ),
+        (
+            Uuid::new_v4(),
+            "gpt-5",
+            "openai/gpt-5",
+            "GPT-5",
+            "openrouter",
+        ),
+        (
+            Uuid::new_v4(),
+            "meta-llama/llama-4",
+            "meta-llama/llama-4-maverick",
+            "Llama 4",
+            "openrouter",
+        ),
+    ] {
+        add_model(&db, id, public, upstream, display, group, "USD", usd, usd).await?;
+    }
+    let cny = [1_000_000, 0, 0, 2_000_000];
+    add_model(
+        &db,
+        Uuid::new_v4(),
+        "deepseek-v3.2",
+        "Pro/deepseek-ai/DeepSeek-V3.2",
+        "DeepSeek V3.2",
+        "siliconflow",
+        "CNY",
+        cny,
+        cny,
+    )
+    .await?;
+    add_model(
+        &db,
+        Uuid::new_v4(),
+        "qwen3-235b",
+        "Qwen/Qwen3-235B-A22B-Instruct-2507",
+        "Qwen3 235B",
+        "siliconflow",
+        "CNY",
+        [500_000, 0, 0, 1_500_000],
+        [500_000, 0, 0, 1_500_000],
+    )
+    .await?;
+
+    let app = console::router_with_pepper(
+        pool.clone(),
+        MasterKey::from_bytes(MASTER, None),
+        None,
+        None,
+    )?;
+    let (cookie, csrf) = login(&app, "root").await;
+    let template_path = "/api/admin/hybrid-routing-template";
+    let apply_a = format!("/api/admin/teams/{team_a}/apply-hybrid-routing");
+    let apply_b = format!("/api/admin/teams/{team_b}/apply-hybrid-routing");
+
+    // Template: OpenRouter primary + ZenMux backup, SiliconFlow domestic.
+    let response = call(
+        &app,
+        "PUT",
+        template_path,
+        &cookie,
+        &csrf,
+        json!({
+            "overseas_route_id": route_or,
+            "overseas_backup_route_id": route_zm,
+            "domestic_route_id": route_sf,
+            "failover_mode": "failover_to_backup",
+            "overseas_model_ids": ["claude-sonnet-4.5", "gpt-5", "meta-llama/llama-4"],
+            "domestic_model_ids": ["deepseek-v3.2", "qwen3-235b"],
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let saved = body(response).await;
+    assert_eq!(saved["overseas_route_id"], json!(route_or));
+    assert_eq!(saved["overseas_backup_route_id"], json!(route_zm));
+    assert_eq!(saved["domestic_route_id"], json!(route_sf));
+    assert_eq!(saved["failover_mode"], "failover_to_backup");
+    let response = call(&app, "GET", template_path, &cookie, &csrf, Value::Null).await;
+    assert_eq!(
+        body(response).await["overseas_backup_route_id"],
+        json!(route_zm)
+    );
+
+    // Invalid backup overrides are rejected before writing anything.
+    for (payload, status) in [
+        (
+            json!({"overseas_backup_route_id": route_or}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"overseas_backup_route_id": route_sf}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"overseas_backup_route_id": Uuid::new_v4()}),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let response = call(&app, "POST", &apply_a, &cookie, &csrf, payload.clone()).await;
+        assert_eq!(response.status(), status, "{payload}");
+    }
+    let bindings: i64 =
+        sqlx::query_scalar("SELECT count(*)::bigint FROM llm_model_bindings WHERE team_id=$1")
+            .bind(team_a)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(bindings, 0, "rejected applies must not leave side effects");
+
+    // Team A: OpenRouter primary, ZenMux backup for overseas models; domestic
+    // models fail over to ZenMux (the only overseas group with deepseek-v3.2).
+    let response = call(&app, "POST", &apply_a, &cookie, &csrf, json!({})).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let applied = body(response).await;
+    assert_eq!(applied["overseas_route_id"], json!(route_or));
+    assert_eq!(applied["overseas_backup_route_id"], json!(route_zm));
+    assert_eq!(applied["domestic_route_id"], json!(route_sf));
+    assert_eq!(applied["failover_mode"], "failover_to_backup");
+    assert_eq!(applied["overseas_bound_count"], json!(3));
+    assert_eq!(applied["domestic_bound_count"], json!(2));
+    assert_eq!(applied["backup_bound_count"], json!(1));
+    assert_eq!(applied["overseas_backup_bound_count"], json!(2));
+    assert_eq!(applied["cleaned_backup_bindings"], json!(0));
+    assert_eq!(
+        applied["overseas_model_ids"],
+        json!(["claude-sonnet-4.5", "gpt-5", "meta-llama/llama-4"])
+    );
+    assert_eq!(
+        applied["domestic_model_ids"],
+        json!(["deepseek-v3.2", "qwen3-235b"])
+    );
+    assert_eq!(
+        team_bindings(&db, team_a).await?,
+        vec![
+            ("openrouter".into(), "claude-sonnet-4.5".into(), 1),
+            ("openrouter".into(), "gpt-5".into(), 1),
+            ("openrouter".into(), "meta-llama/llama-4".into(), 1),
+            ("overseas_premium".into(), "claude-sonnet-4.5".into(), 2),
+            ("overseas_premium".into(), "deepseek-v3.2".into(), 2),
+            ("overseas_premium".into(), "gpt-5".into(), 2),
+            ("siliconflow".into(), "deepseek-v3.2".into(), 1),
+            ("siliconflow".into(), "qwen3-235b".into(), 1),
+        ]
+    );
+    let claude_routes = db.llm_routes(team_a, "claude-sonnet-4.5").await?;
+    assert_eq!(claude_routes.len(), 2);
+    assert_eq!(
+        claude_routes[0].upstream.base_url,
+        "https://openrouter.ai/api"
+    );
+    assert_eq!(
+        claude_routes[1].upstream.base_url,
+        "https://zenmux.ai/api/anthropic"
+    );
+    let deepseek_routes = db.llm_routes(team_a, "deepseek-v3.2").await?;
+    assert_eq!(deepseek_routes.len(), 2);
+    assert_eq!(
+        deepseek_routes[0].upstream.base_url,
+        "https://api.siliconflow.cn"
+    );
+    assert_eq!(
+        deepseek_routes[1].upstream.base_url,
+        "https://zenmux.ai/api/anthropic"
+    );
+    let llama_routes = db.llm_routes(team_a, "meta-llama/llama-4").await?;
+    assert_eq!(llama_routes.len(), 1);
+    assert_eq!(
+        llama_routes[0].upstream.base_url,
+        "https://openrouter.ai/api"
+    );
+    let grants: Vec<(Uuid, bool)> = sqlx::query_as(
+        "SELECT route_id, enabled FROM llm_team_route_grants WHERE team_id=$1 ORDER BY route_id",
+    )
+    .bind(team_a)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(grants.len(), 3);
+    assert!(grants.iter().all(|(_, enabled)| *enabled));
+
+    // Switch the template to ZenMux primary + OpenRouter backup.
+    let response = call(
+        &app,
+        "PUT",
+        template_path,
+        &cookie,
+        &csrf,
+        json!({
+            "overseas_route_id": route_zm,
+            "overseas_backup_route_id": route_or,
+            "domestic_route_id": route_sf,
+            "failover_mode": "failover_to_backup",
+            "overseas_model_ids": ["claude-sonnet-4.5", "gpt-5"],
+            "domestic_model_ids": ["deepseek-v3.2", "qwen3-235b"],
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        body(response).await["overseas_backup_route_id"],
+        json!(route_or)
+    );
+
+    // Fresh team B inherits ZenMux primary + OpenRouter backup.
+    let response = call(&app, "POST", &apply_b, &cookie, &csrf, json!({})).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let applied = body(response).await;
+    assert_eq!(applied["overseas_route_id"], json!(route_zm));
+    assert_eq!(applied["overseas_backup_route_id"], json!(route_or));
+    assert_eq!(applied["overseas_bound_count"], json!(2));
+    assert_eq!(applied["domestic_bound_count"], json!(2));
+    assert_eq!(applied["backup_bound_count"], json!(1));
+    assert_eq!(applied["overseas_backup_bound_count"], json!(2));
+    assert_eq!(applied["cleaned_backup_bindings"], json!(0));
+    assert_eq!(
+        team_bindings(&db, team_b).await?,
+        vec![
+            ("openrouter".into(), "claude-sonnet-4.5".into(), 2),
+            ("openrouter".into(), "gpt-5".into(), 2),
+            ("overseas_premium".into(), "claude-sonnet-4.5".into(), 1),
+            ("overseas_premium".into(), "deepseek-v3.2".into(), 2),
+            ("overseas_premium".into(), "gpt-5".into(), 1),
+            ("siliconflow".into(), "deepseek-v3.2".into(), 1),
+            ("siliconflow".into(), "qwen3-235b".into(), 1),
+        ]
+    );
+    let claude_routes = db.llm_routes(team_b, "claude-sonnet-4.5").await?;
+    assert_eq!(claude_routes.len(), 2);
+    assert_eq!(
+        claude_routes[0].upstream.base_url,
+        "https://zenmux.ai/api/anthropic"
+    );
+    assert_eq!(
+        claude_routes[1].upstream.base_url,
+        "https://openrouter.ai/api"
+    );
+    let deepseek_routes = db.llm_routes(team_b, "deepseek-v3.2").await?;
+    assert_eq!(deepseek_routes.len(), 2);
+    assert_eq!(
+        deepseek_routes[0].upstream.base_url,
+        "https://api.siliconflow.cn"
+    );
+    assert_eq!(
+        deepseek_routes[1].upstream.base_url,
+        "https://zenmux.ai/api/anthropic"
+    );
+
+    // Re-applying team A after the primary/backup swap rebinds ranks and
+    // removes the stale OpenRouter-only primary binding.
+    let response = call(&app, "POST", &apply_a, &cookie, &csrf, json!({})).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let applied = body(response).await;
+    assert_eq!(applied["overseas_bound_count"], json!(2));
+    assert_eq!(applied["domestic_bound_count"], json!(2));
+    assert_eq!(applied["backup_bound_count"], json!(1));
+    assert_eq!(applied["overseas_backup_bound_count"], json!(2));
+    assert_eq!(applied["cleaned_backup_bindings"], json!(1));
+    assert_eq!(
+        team_bindings(&db, team_a).await?,
+        team_bindings(&db, team_b).await?
+    );
+    let claude_routes = db.llm_routes(team_a, "claude-sonnet-4.5").await?;
+    assert_eq!(
+        claude_routes[0].upstream.base_url,
+        "https://zenmux.ai/api/anthropic"
+    );
+    assert_eq!(
+        claude_routes[1].upstream.base_url,
+        "https://openrouter.ai/api"
+    );
+    assert!(db
+        .llm_routes(team_a, "meta-llama/llama-4")
+        .await?
+        .is_empty());
+
+    // Strict single clears every overseas backup, including the backup route.
+    let response = call(
+        &app,
+        "POST",
+        &apply_a,
+        &cookie,
+        &csrf,
+        json!({"failover_mode": "strict_single"}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let applied = body(response).await;
+    assert_eq!(applied["failover_mode"], "strict_single");
+    assert_eq!(applied["overseas_bound_count"], json!(2));
+    assert_eq!(applied["domestic_bound_count"], json!(2));
+    assert_eq!(applied["backup_bound_count"], json!(0));
+    assert_eq!(applied["overseas_backup_bound_count"], json!(0));
+    assert_eq!(applied["cleaned_backup_bindings"], json!(3));
+    assert_eq!(
+        team_bindings(&db, team_a).await?,
+        vec![
+            ("overseas_premium".into(), "claude-sonnet-4.5".into(), 1),
+            ("overseas_premium".into(), "gpt-5".into(), 1),
+            ("siliconflow".into(), "deepseek-v3.2".into(), 1),
+            ("siliconflow".into(), "qwen3-235b".into(), 1),
+        ]
+    );
+    let claude_routes = db.llm_routes(team_a, "claude-sonnet-4.5").await?;
+    assert_eq!(claude_routes.len(), 1);
+    assert_eq!(
+        claude_routes[0].upstream.base_url,
+        "https://zenmux.ai/api/anthropic"
+    );
+    let deepseek_routes = db.llm_routes(team_a, "deepseek-v3.2").await?;
+    assert_eq!(deepseek_routes.len(), 1);
+    assert_eq!(
+        deepseek_routes[0].upstream.base_url,
+        "https://api.siliconflow.cn"
+    );
+    assert_eq!(audit_count(&db, "apply_hybrid_routing").await?, 4);
 
     drop_schema(&root, &schema).await;
     Ok(())
@@ -1319,6 +1732,28 @@ async fn gateway_enforces_effort_policy_and_catalog_leaks_nothing() -> anyhow::R
         usd,
     )
     .await?;
+    let or_mock = MockUpstream::start(MockResponse::Json(OK_BODY.to_string())).await;
+    let route_or = add_route(
+        &db,
+        &or_mock.base_url,
+        "openrouter",
+        "openrouter",
+        "sk-test-openrouter",
+    )
+    .await?;
+    let m_gemini = Uuid::new_v4();
+    add_model(
+        &db,
+        m_gemini,
+        "gemini-3-pro",
+        "google/gemini-3-pro-preview",
+        "Gemini 3 Pro",
+        "openrouter",
+        "USD",
+        usd,
+        usd,
+    )
+    .await?;
 
     let env = gateway_env(&db, "effortorg").await?;
     sqlx::query(
@@ -1331,6 +1766,19 @@ async fn gateway_enforces_effort_policy_and_catalog_leaks_nothing() -> anyhow::R
     .await?;
     grant(&db, env.team, route_sf).await?;
     grant(&db, env.team, route_zm).await?;
+    grant(&db, env.team, route_or).await?;
+    bind(
+        &db,
+        env.team,
+        route_or,
+        m_gemini,
+        "openrouter",
+        1,
+        None,
+        None,
+        None,
+    )
+    .await?;
     bind(
         &db,
         env.team,
@@ -1373,7 +1821,7 @@ async fn gateway_enforces_effort_policy_and_catalog_leaks_nothing() -> anyhow::R
     assert_eq!(resp.status, StatusCode::OK, "{:?}", resp.body);
     let org = &resp.body["orgs"][0];
     let models = org["models"].as_array().unwrap();
-    assert_eq!(models.len(), 3);
+    assert_eq!(models.len(), 4);
     let catalog_model = |id: &str| {
         models
             .iter()
@@ -1399,19 +1847,25 @@ async fn gateway_enforces_effort_policy_and_catalog_leaks_nothing() -> anyhow::R
     assert_eq!(claude["supported_reasoning_efforts"], json!([]));
     assert_eq!(claude["default_reasoning_effort"], "max");
     assert_eq!(claude["vendor"], "anthropic");
+    let gemini = catalog_model("gemini-3-pro");
+    assert_eq!(gemini["vendor"], "google");
+    assert_eq!(gemini["protocol"], "anthropic");
     for model in models {
         assert_ne!(model["vendor"], "zenmux");
+        assert_ne!(model["vendor"], "openrouter");
         assert_ne!(model["vendor"], "siliconflow");
     }
     let serialized = resp.body.to_string();
     for forbidden in [
         "zenmux",
+        "openrouter",
         "siliconflow",
         "upstream_model_id",
         "route_id",
         "Pro/deepseek-ai",
         "Qwen/Qwen3-235B",
         "anthropic/claude-sonnet",
+        "google/gemini-3-pro",
         "127.0.0.1",
         "sk-test",
     ] {
