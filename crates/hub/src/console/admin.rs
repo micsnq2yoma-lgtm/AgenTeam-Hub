@@ -76,12 +76,24 @@ pub(super) async fn list(State(c): State<C>, Path(name): Path<String>) -> Result
 pub(super) fn uuid(v: &Value, k: &str) -> Result<Uuid> {
     v[k].as_str().ok_or(S::BAD_REQUEST)?.parse().map_err(bad)
 }
+fn foreign_key_violation(e: &sqlx::Error) -> bool {
+    e.as_database_error()
+        .and_then(|d| d.code())
+        .is_some_and(|code| code.as_ref() == "23503")
+}
+fn credential_in_use(routes: i64) -> Response {
+    (
+        S::CONFLICT,
+        Json(json!({"error": "credential_in_use", "routes": routes})),
+    )
+        .into_response()
+}
 pub(super) async fn remove(
     State(c): State<C>,
     Extension(a): Extension<Actor>,
     Path(name): Path<String>,
     Json(v): Json<Value>,
-) -> Result<S> {
+) -> Result<Response> {
     let mut tx = c.pool.begin().await.map_err(db)?;
     if matches!(name.as_str(), "members" | "bindings" | "grants" | "budgets") {
         management::active(&mut tx, uuid(&v, "team_id")?).await?;
@@ -107,20 +119,49 @@ pub(super) async fn remove(
             return Err(S::METHOD_NOT_ALLOWED);
         }
         let (table, pk, _) = resource(&name)?;
+        if name == "credentials" {
+            let routes: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM llm_routes WHERE credential_id=$1")
+                    .bind(uuid(&v, "id")?)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(db)?;
+            if routes > 0 {
+                return Ok(credential_in_use(routes));
+            }
+        }
         let keys = pk
             .split(',')
             .map(|s| format!("t.{s}=x.{s}"))
             .collect::<Vec<_>>()
             .join(" AND ");
-        let n = sqlx::query(&format!(
+        let deleted = sqlx::query(&format!(
             "DELETE FROM {table} t USING jsonb_populate_record(NULL::{table},$1) x WHERE {keys}"
         ))
         .bind(&v)
         .execute(&mut *tx)
-        .await
-        .map_err(bad)?;
-        if n.rows_affected() != 1 {
-            return Err(S::NOT_FOUND);
+        .await;
+        match deleted {
+            Ok(n) if n.rows_affected() == 1 => {}
+            Ok(_) => return Err(S::NOT_FOUND),
+            Err(e) if foreign_key_violation(&e) => {
+                if name == "credentials" {
+                    let routes: i64 = sqlx::query_scalar(
+                        "SELECT count(*) FROM llm_routes WHERE credential_id=$1",
+                    )
+                    .bind(uuid(&v, "id")?)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(db)?;
+                    return Ok(credential_in_use(routes));
+                }
+                return Ok((
+                    S::CONFLICT,
+                    Json(json!({"error": "resource_in_use", "resource": name})),
+                )
+                    .into_response());
+            }
+            Err(e) => return Err(bad(e)),
         }
     }
     audit(&mut tx, a.id, &format!("remove.{name}"), target(&v))
@@ -130,7 +171,7 @@ pub(super) async fn remove(
     if let (Some(g), Some((t, u))) = (&c.gateway, cancel) {
         g.runtime().cancel_member(t, u);
     }
-    Ok(S::NO_CONTENT)
+    Ok(S::NO_CONTENT.into_response())
 }
 fn target(v: &Value) -> Value {
     let mut out = json!({});

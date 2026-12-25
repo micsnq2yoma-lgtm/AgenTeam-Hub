@@ -1652,3 +1652,22 @@ input::placeholder {
     max-width: none;
   }
 }
+
+.probe-result {
+  display: inline-block;
+  max-width: 320px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-secondary);
+  overflow-wrap: anywhere;
+}
+.probe-result.is-idle,
+.probe-result.is-loading {
+  color: var(--ink-muted);
+}
+.probe-result.is-ok {
+  color: var(--success);
+}
+.probe-result.is-fail {
+  color: var(--danger);
+}

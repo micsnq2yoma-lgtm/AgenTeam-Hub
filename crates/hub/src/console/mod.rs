@@ -8,6 +8,7 @@ mod management;
 mod openrouter;
 #[cfg(target_os = "linux")]
 mod passkey;
+mod probe;
 mod rates;
 mod siliconflow;
 use crate::{
@@ -196,6 +197,10 @@ pub fn router_with_pepper(
         .route(
             "/api/admin/teams/{team}/bind-route",
             post(binding::bind_route),
+        )
+        .route(
+            "/api/admin/credentials/{id}/test",
+            post(probe::test_credential),
         )
         .route("/api/admin/fx/live", get(rates::live))
         .route("/api/admin/fx/refresh", post(rates::refresh))
