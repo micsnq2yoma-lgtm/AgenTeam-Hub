@@ -5,6 +5,7 @@ mod binding;
 mod catalog;
 mod hybrid;
 mod management;
+mod openrouter;
 #[cfg(target_os = "linux")]
 mod passkey;
 mod rates;
@@ -43,6 +44,7 @@ struct Console {
     pool: PgPool,
     gateway: Option<Arc<LlmGateway>>,
     catalog: Arc<catalog::CatalogCache>,
+    openrouter: Arc<openrouter::OpenRouterCache>,
     #[cfg(target_os = "linux")]
     web: Option<passkey::Web>,
 }
@@ -166,6 +168,7 @@ pub fn router_with_pepper(
         pool,
         gateway,
         catalog: Arc::new(catalog::CatalogCache::new()),
+        openrouter: Arc::new(openrouter::OpenRouterCache::new()),
         #[cfg(target_os = "linux")]
         web: passkey::Web::from_env()?,
     });
@@ -173,6 +176,7 @@ pub fn router_with_pepper(
         .route("/api/session", get(session).delete(logout))
         .route("/api/admin/users", get(admin::users))
         .route("/api/admin/catalog/zenmux", get(catalog::zenmux))
+        .route("/api/admin/catalog/openrouter", get(openrouter::openrouter))
         .route(
             "/api/admin/catalog/siliconflow",
             get(siliconflow::siliconflow),

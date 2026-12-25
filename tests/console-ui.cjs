@@ -200,6 +200,7 @@ function inspect() {
         previews = 0;
       let picker = false,
         catalogHits = 0,
+        orCatalogHits = 0,
         fxRefreshes = 0,
         fxSyncs = 0;
       let teamPolicy = {
@@ -213,6 +214,7 @@ function inspect() {
       const applyHybridCalls = [];
       let hybridTemplate = {
         overseas_route_id: "route-z",
+        overseas_backup_route_id: null,
         domestic_route_id: "route-sf",
         failover_mode: "strict_single",
         overseas_model_ids: [],
@@ -253,6 +255,22 @@ function inspect() {
           billing_rates: [2000000, 0, 0, 8000000],
           enabled: true,
         },
+        {
+          id: "reg-or",
+          public_model_id: "anthropic/claude-opus-4.6",
+          upstream_model_id: "anthropic/claude-opus-4.6",
+          display_name: "Claude Opus 4.6",
+          supports_thinking: true,
+          group_key: "openrouter",
+          context_window: 200000,
+          max_output_tokens: 64000,
+          cost_version: 1,
+          billing_version: 1,
+          currency: "USD",
+          cost_rates: [15000000, 1500000, 18750000, 75000000],
+          billing_rates: [106851840, 10685184, 133564800, 534259200],
+          enabled: true,
+        },
       ];
       let registryBindings = [
         {
@@ -265,6 +283,8 @@ function inspect() {
       ];
       const pickerWrites = [];
       const pickerPosts = [];
+      const channelWrites = [];
+      let channelSeq = 0;
       let pickerGrants = [
         {
           team_id: "one",
@@ -302,6 +322,13 @@ function inspect() {
           group_key: "siliconflow",
           enabled: true,
         },
+        {
+          id: "route-or",
+          endpoint_id: "ep-or",
+          credential_id: "cred-or",
+          group_key: "openrouter",
+          enabled: true,
+        },
       ];
       const pickerEndpoints = [
         {
@@ -326,6 +353,40 @@ function inspect() {
           base_url: "https://api.siliconflow.cn",
           region: "domestic",
           compliance: "approved",
+          enabled: true,
+        },
+        {
+          id: "ep-or",
+          vendor: "openrouter",
+          base_url: "https://openrouter.ai/api",
+          region: "global",
+          compliance: "approved",
+          enabled: true,
+        },
+      ];
+      const pickerCredentials = [
+        {
+          id: "cred-z",
+          endpoint_id: "ep-z",
+          key_hint: "sk-…abcd",
+          enabled: true,
+        },
+        {
+          id: "cred-o",
+          endpoint_id: "ep-other",
+          key_hint: "sk-…wxyz",
+          enabled: true,
+        },
+        {
+          id: "cred-sf",
+          endpoint_id: "ep-sf",
+          key_hint: "sk-…sf01",
+          enabled: true,
+        },
+        {
+          id: "cred-or",
+          endpoint_id: "ep-or",
+          key_hint: "sk-…or01",
           enabled: true,
         },
       ];
@@ -492,6 +553,74 @@ function inspect() {
             },
           });
         }
+        if (u.pathname === "/api/admin/catalog/openrouter") {
+          if (u.searchParams.get("refresh") === "1") orCatalogHits++;
+          return r.fulfill({
+            json: {
+              fetched_at: created_at,
+              stale: false,
+              fx_cny_micro_per_unit: 7123456,
+              fx_rate: 7.123456,
+              models: [
+                {
+                  id: "anthropic/claude-opus-4.6",
+                  name: "Claude Opus 4.6",
+                  vendor: "anthropic",
+                  supports_thinking: true,
+                  supports_vision: true,
+                  context_window: 200000,
+                  max_output_tokens: 64000,
+                  cost_usd_per_1m: [15000000, 1500000, 18750000, 75000000],
+                  cost_cny_per_1m: [106851840, 10685184, 133564800, 534259200],
+                },
+                {
+                  id: "openai/gpt-5.2",
+                  name: "GPT-5.2",
+                  vendor: "openai",
+                  supports_thinking: false,
+                  supports_vision: true,
+                  context_window: 400000,
+                  max_output_tokens: 128000,
+                  cost_usd_per_1m: [1250000, 0, 0, 10000000],
+                  cost_cny_per_1m: [8904320, 0, 0, 71234560],
+                },
+                {
+                  id: "google/gemini-3-pro",
+                  name: "Gemini 3 Pro",
+                  vendor: "google",
+                  supports_thinking: true,
+                  supports_vision: true,
+                  context_window: 1000000,
+                  max_output_tokens: 65536,
+                  cost_usd_per_1m: [2000000, 0, 0, 12000000],
+                  cost_cny_per_1m: [14246912, 0, 0, 85481472],
+                },
+                {
+                  id: "meta-llama/llama-4-maverick",
+                  name: "Llama 4 Maverick",
+                  vendor: "meta-llama",
+                  supports_thinking: false,
+                  supports_vision: false,
+                  context_window: 1048576,
+                  max_output_tokens: 16384,
+                  cost_usd_per_1m: [1000000, 0, 0, 5000000],
+                  cost_cny_per_1m: [7123456, 0, 0, 35617280],
+                },
+                {
+                  id: "deepseek/deepseek-v3.2",
+                  name: "DeepSeek V3.2",
+                  vendor: "deepseek",
+                  supports_thinking: true,
+                  supports_vision: false,
+                  context_window: 128000,
+                  max_output_tokens: 64000,
+                  cost_usd_per_1m: [280000, 0, 0, 420000],
+                  cost_cny_per_1m: [1994568, 0, 0, 2991852],
+                },
+              ],
+            },
+          });
+        }
         if (u.pathname === "/api/admin/fx/live")
           return r.fulfill({
             json: {
@@ -568,6 +697,9 @@ function inspect() {
               overseas_bound_count: 1,
               domestic_bound_count: 1,
               backup_bound_count: mode === "failover_to_backup" ? 1 : 0,
+              overseas_backup_route_id: hybridTemplate.overseas_backup_route_id,
+              overseas_backup_bound_count:
+                mode === "failover_to_backup" ? 1 : 0,
               cleaned_backup_bindings: 0,
             },
           });
@@ -745,32 +877,39 @@ function inspect() {
               json: resource === "models" ? registry : registryBindings,
             });
           }
-          if (resource === "routes") return r.fulfill({ json: pickerRoutes });
-          if (resource === "endpoints")
-            return r.fulfill({ json: pickerEndpoints });
-          if (resource === "credentials")
+          if (["routes", "endpoints", "credentials"].includes(resource)) {
+            if (r.request().method() === "PUT") {
+              assert.equal(r.request().headers()["x-console-csrf"], "mock");
+              const body = r.request().postDataJSON();
+              channelWrites.push({ resource, body });
+              channelSeq++;
+              const id =
+                (resource === "routes"
+                  ? "route-new-"
+                  : resource === "endpoints"
+                    ? "ep-new-"
+                    : "cred-new-") + channelSeq;
+              if (resource === "routes") pickerRoutes.push({ ...body, id });
+              else if (resource === "endpoints")
+                pickerEndpoints.push({ ...body, id });
+              else
+                pickerCredentials.push({
+                  id,
+                  endpoint_id: body.endpoint_id,
+                  key_hint: "sk-…" + String(body.key || "").slice(-4),
+                  enabled: body.enabled,
+                });
+              return r.fulfill({ json: { id } });
+            }
             return r.fulfill({
-              json: [
-                {
-                  id: "cred-z",
-                  endpoint_id: "ep-z",
-                  key_hint: "sk-…abcd",
-                  enabled: true,
-                },
-                {
-                  id: "cred-o",
-                  endpoint_id: "ep-other",
-                  key_hint: "sk-…wxyz",
-                  enabled: true,
-                },
-                {
-                  id: "cred-sf",
-                  endpoint_id: "ep-sf",
-                  key_hint: "sk-…sf01",
-                  enabled: true,
-                },
-              ],
+              json:
+                resource === "routes"
+                  ? pickerRoutes
+                  : resource === "endpoints"
+                    ? pickerEndpoints
+                    : pickerCredentials,
             });
+          }
           if (resource === "grants")
             return r.fulfill({ json: pickerGrants });
         }
@@ -1145,6 +1284,10 @@ function inspect() {
       pickerWrites.length = 0;
       await nav(7).click();
       await snap("nav7");
+      assert.deepEqual(
+        await p.locator(".picker-tabs .subtab-btn").allTextContents(),
+        ["ZenMux", "OpenRouter", "硅基流动", "全局混合路由模板"],
+      );
       assert.equal(await p.locator(".zx-vendor").count(), 3);
       const summaries = await p.locator(".zx-vendor-head").allInnerTexts();
       for (const vendor of ["Anthropic", "OpenAI", "其他"]) {
@@ -1264,7 +1407,7 @@ function inspect() {
       // single model check opens the grant + binding atomically.
       const orgSel = p.locator(".zx-filters select").first();
       await orgSel.selectOption({ label: "新建组织 A" });
-      await p.getByText("该组织尚未接入此线路", { exact: true }).waitFor();
+      await p.locator(".zx-section").getByText("该组织尚未接入此线路", { exact: true }).waitFor();
       await snap("neworg");
       await gpt.locator("input[type=checkbox]").check();
       await p.waitForFunction(
@@ -1282,12 +1425,14 @@ function inspect() {
       });
       assert.ok(await gpt.locator("input[type=checkbox]").isChecked());
       await p
+        .locator(".zx-section")
         .getByText("该组织尚未接入此线路", { exact: true })
         .waitFor({ state: "hidden" });
       // Banner button on another fresh org binds every enabled model at once.
       await orgSel.selectOption({ label: "新建组织 B" });
-      await p.getByText("该组织尚未接入此线路", { exact: true }).waitFor();
+      await p.locator(".zx-section").getByText("该组织尚未接入此线路", { exact: true }).waitFor();
       await p
+        .locator(".zx-section")
         .getByRole("button", { name: "一键接入并绑定全部已启用模型" })
         .click();
       await p
@@ -1299,7 +1444,7 @@ function inspect() {
         body: { route_id: "route-z", bind_all_enabled_models: true },
       });
       assert.equal(
-        await p.getByText("该组织尚未接入此线路", { exact: true }).count(),
+        await p.locator(".zx-section").getByText("该组织尚未接入此线路", { exact: true }).count(),
         0,
       );
       assert.ok(await gpt.locator("input[type=checkbox]").isChecked());
@@ -1357,13 +1502,31 @@ function inspect() {
         .waitFor({ state: "hidden", timeout: 6000 });
       // Global hybrid routing template card.
       await nav(7).click();
+      await p
+        .getByRole("tab", { name: "全局混合路由模板", exact: true })
+        .click();
       await snap("nav7-hybrid");
       const ht = p.locator(".ht-section");
       await ht.getByText("全局混合路由模板", { exact: true }).waitFor();
-      assert.equal(await ht.locator("select").count(), 3);
+      assert.equal(await ht.locator("select").count(), 4);
       assert.equal(await ht.locator("select").nth(0).inputValue(), "route-z");
-      assert.equal(await ht.locator("select").nth(1).inputValue(), "route-sf");
-      assert.equal(await ht.locator("select").nth(2).inputValue(), "strict_single");
+      assert.equal(await ht.locator("select").nth(1).inputValue(), "");
+      assert.equal(await ht.locator("select").nth(2).inputValue(), "route-sf");
+      assert.equal(await ht.locator("select").nth(3).inputValue(), "strict_single");
+      const primaryOpts = await ht
+        .locator("select")
+        .nth(0)
+        .locator("option")
+        .allTextContents();
+      assert.equal(primaryOpts.length, 4);
+      assert.ok(primaryOpts.some((x) => x.includes("openrouter")));
+      await ht.locator("select").nth(1).selectOption("route-or");
+      await ht
+        .locator(".ht-pool")
+        .nth(0)
+        .locator("label")
+        .filter({ hasText: "Claude Opus 4.6" })
+        .waitFor();
       assert.ok(
         await ht
           .locator(".ht-pool")
@@ -1373,17 +1536,22 @@ function inspect() {
           .locator("input")
           .isChecked(),
       );
-      await ht.locator("select").nth(2).selectOption("failover_to_backup");
+      await ht.locator("select").nth(3).selectOption("failover_to_backup");
       await button("保存全局模板").click();
       await p.getByText("全局混合路由模板已保存", { exact: true }).waitFor();
       assert.deepEqual(templateWrites.at(-1), {
         overseas_route_id: "route-z",
+        overseas_backup_route_id: "route-or",
         domestic_route_id: "route-sf",
         failover_mode: "failover_to_backup",
         overseas_model_ids: [],
         domestic_model_ids: ["deepseek-v3.2"],
       });
       // SiliconFlow official catalog picker with CNY one-click import.
+      await p
+        .getByRole("tab", { name: "硅基流动", exact: true })
+        .click();
+      await snap("nav7-siliconflow");
       const sf = p.locator(".sf-section");
       await sf.getByText("硅基流动官方模型目录", { exact: true }).waitFor();
       assert.ok((await sf.locator(".sf-status").innerText()).includes("实时目录"));
@@ -1435,6 +1603,88 @@ function inspect() {
       assert.equal(await sf.locator(".sf-row").count(), 1);
       await sf.locator(".sf-only input").uncheck();
       assert.equal(await sf.locator(".sf-row").count(), 4);
+      // OpenRouter official catalog picker with USD + live CNY one-click import.
+      await p
+        .getByRole("tab", { name: "OpenRouter", exact: true })
+        .click();
+      await snap("nav7-openrouter");
+      const or = p.locator(".or-section");
+      await or.getByText("OpenRouter 官方模型目录", { exact: true }).waitFor();
+      assert.ok((await or.locator(".or-status").innerText()).includes("1 USD = 7.1235 CNY"));
+      assert.equal(await or.locator(".or-vendor").count(), 5);
+      assert.equal(await or.locator(".or-row").count(), 5);
+      const opus = or.locator(".or-row").filter({ hasText: "Claude Opus 4.6" });
+      const opusText = await opus.innerText();
+      for (const part of [
+        "anthropic/claude-opus-4.6",
+        "$15 / $75",
+        "≈ ¥106.85 / ¥534.26",
+        "推理",
+        "视觉",
+      ])
+        assert.ok(opusText.includes(part), part);
+      const orSearch = or.locator(".or-filters input[type=search]");
+      await orSearch.fill("llama");
+      assert.equal(await or.locator(".or-row").count(), 1);
+      await orSearch.fill("");
+      assert.equal(await or.locator(".or-row").count(), 5);
+      await or.locator(".or-only input").check();
+      assert.equal(await or.locator(".or-row").count(), 0);
+      await or.locator(".or-only input").uncheck();
+      assert.equal(await or.locator(".or-row").count(), 5);
+      const llama = or.locator(".or-row").filter({ hasText: "Llama 4 Maverick" });
+      await llama.locator("input[type=checkbox]").check();
+      await p.waitForFunction(
+        () => !document.querySelector(".or-row input:disabled"),
+      );
+      assert.deepEqual(pickerWrites.at(-1), {
+        resource: "models",
+        body: {
+          public_model_id: "meta-llama/llama-4-maverick",
+          upstream_model_id: "meta-llama/llama-4-maverick",
+          display_name: "Llama 4 Maverick",
+          supports_thinking: false,
+          group_key: "openrouter",
+          context_window: 1048576,
+          max_output_tokens: 16384,
+          cost_version: 1,
+          billing_version: 1,
+          currency: "USD",
+          cost_rates: [1000000, 0, 0, 5000000],
+          billing_rates: [7123456, 0, 0, 35617280],
+          enabled: true,
+        },
+      });
+      assert.deepEqual(pickerPosts.at(-1), {
+        team: "one",
+        body: {
+          route_id: "route-or",
+          model_ids: ["reg-3"],
+          bind_all_enabled_models: false,
+        },
+      });
+      assert.ok(await llama.locator("input[type=checkbox]").isChecked());
+      await llama.locator("input[type=checkbox]").uncheck();
+      await p.waitForFunction(
+        () => !document.querySelector(".or-row input:disabled"),
+      );
+      assert.deepEqual(pickerWrites.at(-1), {
+        resource: "bindings",
+        body: {
+          team_id: "one",
+          route_id: "route-or",
+          model: "reg-3",
+          group_key: "openrouter",
+          enabled: false,
+        },
+      });
+      await button("刷新 OpenRouter 目录").click();
+      await p.getByText("OpenRouter 模型目录已刷新", { exact: true }).waitFor();
+      assert.equal(orCatalogHits, 1);
+      await p
+        .locator(".toast")
+        .first()
+        .waitFor({ state: "hidden", timeout: 6000 });
       // Organization reasoning-effort policy and one-click hybrid apply.
       await nav(0).click();
       await p.locator(".org-link").first().click();
@@ -1463,8 +1713,8 @@ function inspect() {
       ]);
       const seg = p.locator(".seg-control button");
       assert.deepEqual(await seg.allTextContents(), [
-        "严格单线隔离（仅硅基流动）",
-        "主备自动切换（硅基流动主，故障切 ZenMux 备）",
+        "严格单线隔离（不切换备用）",
+        "主备自动切换（主线路故障切备用）",
       ]);
       await hideBox.check();
       await p.locator(".model-check-grid label").filter({ hasText: "Low" }).locator("input").check();
@@ -1479,18 +1729,120 @@ function inspect() {
         default_reasoning_effort: "medium",
         hybrid_failover_mode: "failover_to_backup",
       });
-      await button("一键应用混合路由（海外 ZenMux + 国内硅基流动）").click();
+      await button("一键应用混合路由（按全局模板）").click();
       await p.getByText(/已应用混合路由/).waitFor();
       assert.deepEqual(applyHybridCalls.at(-1), { team: "one", body: {} });
       assert.equal(
         await p.locator(".seg-control button.active").innerText(),
-        "主备自动切换（硅基流动主，故障切 ZenMux 备）",
+        "主备自动切换（主线路故障切备用）",
       );
       await snap("org-policy-saved");
       await p
         .locator(".toast")
         .first()
         .waitFor({ state: "hidden", timeout: 6000 });
+      // New channel presets: one click fills the exact upstream contract,
+      // then pasting an API key completes onboarding.
+      await nav(1).click();
+      await button("新建渠道").click();
+      const channelDlg = p.locator("dialog[open]");
+      await channelDlg.waitFor();
+      const presetBtns = channelDlg.locator(".channel-presets button");
+      assert.deepEqual(await presetBtns.allTextContents(), [
+        "ZenMux",
+        "OpenRouter",
+        "硅基流动",
+        "自定义",
+      ]);
+      const fieldInputs = channelDlg.locator("input");
+      const groupSel = channelDlg.locator("select").first();
+      const form = async () => ({
+        vendor: await fieldInputs.nth(0).inputValue(),
+        url: await fieldInputs.nth(1).inputValue(),
+        region: await fieldInputs.nth(2).inputValue(),
+        compliance: await fieldInputs.nth(3).inputValue(),
+        group: await groupSel.inputValue(),
+      });
+      await presetBtns.nth(0).click();
+      assert.deepEqual(await form(), {
+        vendor: "zenmux",
+        url: "https://zenmux.ai/api/anthropic",
+        region: "global",
+        compliance: "approved",
+        group: "overseas_premium",
+      });
+      await presetBtns.nth(1).click();
+      assert.deepEqual(await form(), {
+        vendor: "openrouter",
+        url: "https://openrouter.ai/api",
+        region: "global",
+        compliance: "approved",
+        group: "openrouter",
+      });
+      await presetBtns.nth(2).click();
+      assert.deepEqual(await form(), {
+        vendor: "siliconflow",
+        url: "https://api.siliconflow.cn",
+        region: "cn",
+        compliance: "approved",
+        group: "siliconflow",
+      });
+      await presetBtns.nth(3).click();
+      assert.deepEqual(await form(), {
+        vendor: "",
+        url: "",
+        region: "cn",
+        compliance: "",
+        group: "domestic_default",
+      });
+      await presetBtns.nth(1).click();
+      await fieldInputs.nth(4).fill("sk-or-test");
+      await channelDlg.getByRole("button", { name: "创建渠道" }).click();
+      await channelDlg.waitFor({ state: "hidden" });
+      assert.deepEqual(channelWrites, [
+        {
+          resource: "endpoints",
+          body: {
+            vendor: "openrouter",
+            base_url: "https://openrouter.ai/api",
+            region: "global",
+            compliance: "approved",
+            protocol: "anthropic_messages",
+            enabled: true,
+          },
+        },
+        {
+          resource: "credentials",
+          body: { endpoint_id: "ep-new-1", key: "sk-or-test", enabled: true },
+        },
+        {
+          resource: "routes",
+          body: {
+            endpoint_id: "ep-new-1",
+            credential_id: "cred-new-2",
+            group_key: "openrouter",
+            enabled: true,
+          },
+        },
+      ]);
+      await p.waitForFunction(
+        () =>
+          [...document.querySelectorAll("h2.card-title")].filter(
+            (h) => h.textContent === "openrouter",
+          ).length === 2,
+      );
+      assert.ok(
+        (await p.locator(".card").filter({ hasText: "https://openrouter.ai/api" }).count()) >= 2,
+      );
+      assert.deepEqual(pickerEndpoints.at(-1), {
+        vendor: "openrouter",
+        base_url: "https://openrouter.ai/api",
+        region: "global",
+        compliance: "approved",
+        protocol: "anthropic_messages",
+        enabled: true,
+        id: "ep-new-1",
+      });
       picker = false;
       await nav(3).click();
       await p
