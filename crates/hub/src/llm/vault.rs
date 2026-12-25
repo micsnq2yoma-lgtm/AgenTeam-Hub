@@ -187,24 +187,36 @@ fn parse_key(encoded: &str) -> anyhow::Result<[u8; KEY_BYTES]> {
     Ok(bytes)
 }
 
-/// Masked, non-reversible hint for operators, e.g. `sk-...9f2a`.
+/// Masked, non-reversible hint for operators, e.g. `sk-...9f2a` or `pk-...9f2a`.
+///
+/// The real leading prefix (1–12 ASCII word characters before the first `-`)
+/// is preserved only when at least four characters stay masked between the
+/// prefix and the four-character suffix (`dash + 9 <= total`); otherwise only
+/// the suffix is shown, so the hint never reveals the whole secret. The result
+/// always satisfies the `llm_credentials.key_hint` constraint: `***`,
+/// `...xxxx`, or `<prefix>-...xxxx`.
 pub fn key_hint(secret: &str) -> String {
     let trimmed = secret.trim();
-    if trimmed.chars().count() <= 8 {
+    let chars: Vec<char> = trimmed.chars().collect();
+    let total = chars.len();
+    if total <= 8 {
         return "***".into();
     }
-    let suffix: String = trimmed
-        .chars()
-        .rev()
-        .take(4)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    if suffix.is_empty() {
-        "…".to_string()
-    } else {
-        format!("sk-...{suffix}")
+    let suffix: String = chars[total - 4..].iter().collect();
+    let prefix: Option<String> = chars
+        .iter()
+        .position(|&ch| ch == '-')
+        .filter(|&dash| {
+            (1..=12).contains(&dash)
+                && dash + 9 <= total
+                && chars[..dash]
+                    .iter()
+                    .all(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+        })
+        .map(|dash| chars[..dash].iter().collect());
+    match prefix {
+        Some(prefix) => format!("{prefix}-...{suffix}"),
+        None => format!("...{suffix}"),
     }
 }
 
@@ -277,5 +289,38 @@ mod tests {
     fn hint_never_reveals_the_key() {
         assert_eq!(key_hint("sk-abcdef9f2a"), "sk-...9f2a");
         assert_eq!(key_hint("ab"), "***");
+    }
+
+    #[test]
+    fn hint_keeps_the_real_prefix() {
+        assert_eq!(key_hint("pk-abcdef9f2a"), "pk-...9f2a");
+        assert_eq!(key_hint("  pk-abcdef9f2a  "), "pk-...9f2a");
+        assert_eq!(key_hint("sk-or-v1-abcdef9f2a"), "sk-...9f2a");
+        assert_eq!(key_hint("key_123-abcdef9f2a"), "key_123-...9f2a");
+        assert_eq!(key_hint("abcdef9f2a"), "...9f2a");
+        assert_eq!(key_hint("sk-12345"), "***");
+        assert_eq!(key_hint("12345678"), "***");
+        assert_eq!(key_hint("123456789"), "...6789");
+    }
+
+    #[test]
+    fn hint_handles_unicode_boundaries() {
+        assert_eq!(key_hint("密钥密钥密钥密钥"), "***");
+        assert_eq!(key_hint("密钥密钥密钥密钥密"), "...钥密钥密");
+        assert_eq!(key_hint("pk-密钥abcdef9f2a"), "pk-...9f2a");
+        assert_eq!(key_hint("密钥-abcdef9f2a"), "...9f2a");
+        assert_eq!(key_hint("-abcdef9f2a"), "...9f2a");
+        assert_eq!(key_hint("abcdefghijklm-12345678"), "...5678");
+    }
+
+    #[test]
+    fn hint_requires_at_least_four_masked_characters() {
+        // Prefix + suffix must leave at least four characters hidden;
+        // otherwise the hint would expose the whole secret.
+        assert_eq!(key_hint("abcd-1234"), "...1234");
+        assert_eq!(key_hint("abcdefghijkl-1234"), "...1234");
+        assert_eq!(key_hint("pk-1234567"), "...4567");
+        assert_eq!(key_hint("pk-12345678"), "pk-...5678");
+        assert_eq!(key_hint("pk-123456789"), "pk-...6789");
     }
 }

@@ -1297,7 +1297,7 @@ async fn console_siliconflow_catalog_fallback_and_live() -> anyhow::Result<()> {
     let error = catalog["error"].as_str().expect("fallback error");
     assert!(!error.is_empty());
     let models = catalog["models"].as_array().unwrap();
-    assert_eq!(models.len(), 6);
+    assert_eq!(models.len(), 8);
     assert!(models.iter().all(|m| m["currency"] == "CNY"
         && !m["public_model_id"].as_str().unwrap().contains('/')
         && m["cost_cny_per_1m"] == json!([0, 0, 0, 0])));
@@ -1307,7 +1307,7 @@ async fn console_siliconflow_catalog_fallback_and_live() -> anyhow::Result<()> {
         .iter()
         .map(|f| f["family"].as_str().unwrap())
         .collect();
-    assert_eq!(families, vec!["deepseek", "qwen", "glm", "kimi"]);
+    assert_eq!(families, vec!["deepseek", "qwen", "glm", "kimi", "minimax"]);
     let ds = models
         .iter()
         .find(|m| m["public_model_id"] == "deepseek-v3.2")
@@ -1433,8 +1433,21 @@ async fn console_siliconflow_catalog_fallback_and_live() -> anyhow::Result<()> {
     assert_eq!(catalog["source"], "fallback");
     let error = catalog["error"].as_str().expect("error on failure");
     assert!(error.contains("500"), "{error}");
-    assert_eq!(catalog["models"].as_array().unwrap().len(), 6);
+    assert_eq!(catalog["models"].as_array().unwrap().len(), 8);
     assert_eq!(mock.hits.load(Ordering::SeqCst), 2);
+
+    // Authentication failures explain the likely causes without echoing the key.
+    mock.status.store(401, Ordering::SeqCst);
+    let response = call(&app, "GET", path, &cookie, &csrf, Value::Null).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let catalog = body(response).await;
+    assert_eq!(catalog["source"], "fallback");
+    let error = catalog["error"].as_str().expect("error on 401");
+    assert!(error.contains("HTTP 401"), "{error}");
+    assert!(error.contains("请检查 API Key"), "{error}");
+    assert!(!error.contains("sk-test-sf-secret"), "{error}");
+    assert_eq!(catalog["models"].as_array().unwrap().len(), 8);
+    assert_eq!(mock.hits.load(Ordering::SeqCst), 3);
 
     drop_schema(&root, &schema).await;
     Ok(())
