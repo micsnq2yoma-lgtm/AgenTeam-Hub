@@ -505,6 +505,10 @@ async fn fetch_live(c: &C) -> std::result::Result<Vec<SiliconFlowModel>, String>
         Err(CatalogProbeError::Fatal(err)) => return Err(err),
         Err(CatalogProbeError::ClientError(code)) => status_error(code),
     };
+    // Without a distinct unfiltered URL there is nothing new to try.
+    if fallback_url == primary_url {
+        return Err(primary_error);
+    }
     // The chat-filtered request was rejected or returned nothing: retry once
     // against the unfiltered endpoint and drop obvious non-chat models.
     match probe_catalog(&fallback_url, api_key.as_str(), true).await {
@@ -632,6 +636,13 @@ mod tests {
                 "https://api.siliconflow.cn/v1/models".to_string()
             )
         );
+        // An override without a query string yields no distinct retry URL.
+        let (primary, fallback) = catalog_endpoints(
+            Some("http://127.0.0.1:9/v1/models"),
+            "https://api.siliconflow.cn",
+        );
+        assert_eq!(primary, "http://127.0.0.1:9/v1/models");
+        assert_eq!(fallback, primary);
     }
 
     #[test]
