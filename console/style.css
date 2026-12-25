@@ -1202,9 +1202,28 @@ input::placeholder {
 .version-filter {
   border-radius: 999px;
 }
-.version-filter[aria-pressed="true"] {
+.version-filter[aria-pressed="true"],
+.version-filter[aria-pressed="true"]:hover {
   background: var(--ink);
+  border-color: var(--control-line);
   color: var(--paper);
+}
+.upstream-filter-bar {
+  gap: 8px;
+}
+.upstream-card-head {
+  align-items: flex-start;
+}
+.upstream-card-meta {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.upstream-url {
+  overflow-wrap: anywhere;
+}
+.upstream-card td .stack {
+  gap: 3px;
 }
 
 /* ZenMux model picker */

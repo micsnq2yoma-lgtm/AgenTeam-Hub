@@ -837,6 +837,13 @@ function inspect() {
         }
         if (picker) {
           const resource = u.pathname.replace(/^\/api\/admin\//, "");
+          if (resource === "models" && r.request().method() === "DELETE") {
+            assert.equal(r.request().headers()["x-console-csrf"], "mock");
+            const body = r.request().postDataJSON();
+            pickerWrites.push({ resource, method: "DELETE", body });
+            registry = registry.filter((x) => x.id !== body.id);
+            return r.fulfill({ status: 204, body: "" });
+          }
           if (resource === "models" || resource === "bindings") {
             if (r.request().method() === "PUT") {
               assert.equal(r.request().headers()["x-console-csrf"], "mock");
@@ -1843,6 +1850,146 @@ function inspect() {
         enabled: true,
         id: "ep-new-1",
       });
+      // Model directory & pricing grouped by upstream channel with filter bar.
+      registry.push({
+        id: "reg-unbound",
+        public_model_id: "custom/legacy-1",
+        upstream_model_id: "custom/legacy-1",
+        display_name: "Legacy Unbound",
+        supports_thinking: false,
+        group_key: "domestic_unmapped",
+        context_window: 64000,
+        max_output_tokens: 4096,
+        cost_version: 1,
+        billing_version: 1,
+        currency: "CNY",
+        cost_rates: [1000000, 0, 0, 2000000],
+        billing_rates: [1500000, 0, 0, 3000000],
+        enabled: true,
+      });
+      const savedSfRoutes = pickerRoutes.filter((r) => r.group_key === "siliconflow");
+      for (const sr of savedSfRoutes)
+        pickerRoutes.splice(pickerRoutes.indexOf(sr), 1);
+      await nav(2).click();
+      await p.locator(".upstream-filter-bar").waitFor();
+      assert.ok(
+        (await p.locator(".upstream-card h2.card-title").allTextContents()).includes(
+          "siliconflow（未配置路由）",
+        ),
+      );
+      pickerRoutes.push(...savedSfRoutes);
+      pickerRoutes.push({
+        id: "route-shared-anth",
+        endpoint_id: "ep-other",
+        credential_id: "cred-o",
+        group_key: "overseas_premium",
+        enabled: true,
+      });
+      await nav(2).click();
+      await snap("models-grouped");
+      const filterBtns = p.locator(".upstream-filter-bar .upstream-filter");
+      assert.deepEqual(await filterBtns.allTextContents(), [
+        "全部上游 (7)",
+        "anthropic (2)",
+        "openrouter (2)",
+        "siliconflow (2)",
+        "zenmux (2)",
+        "未绑定上游 (1)",
+      ]);
+      assert.equal(await filterBtns.first().getAttribute("aria-pressed"), "true");
+      const sectionTitles = await p
+        .locator(".upstream-card h2.card-title")
+        .allTextContents();
+      assert.deepEqual(sectionTitles, [
+        "anthropic",
+        "openrouter",
+        "siliconflow",
+        "zenmux",
+        "未绑定上游",
+      ]);
+      const zenmuxCard = p
+        .locator(".upstream-card")
+        .filter({ hasText: "https://zenmux.ai/api/anthropic" });
+      assert.equal(await zenmuxCard.count(), 1);
+      assert.match(await zenmuxCard.innerText(), /共享上游 · anthropic \/ zenmux/);
+      await zenmuxCard
+        .getByRole("button", { name: "在此上游新增模型", exact: true })
+        .click();
+      await p.locator("dialog[open]").waitFor();
+      assert.equal(
+        await p.locator("dialog[open] select").first().inputValue(),
+        "overseas_premium",
+      );
+      await p.keyboard.press("Escape");
+      await p.locator("dialog[open]").waitFor({ state: "hidden" });
+      // Filter to a single upstream and verify shortcut prefill.
+      await p
+        .locator(".upstream-filter-bar")
+        .getByRole("button", { name: "siliconflow (2)", exact: true })
+        .click();
+      assert.equal(await p.locator(".upstream-card").count(), 1);
+      assert.equal(
+        await p.locator(".upstream-card h2.card-title").innerText(),
+        "siliconflow",
+      );
+      assert.ok(
+        (await p.locator(".upstream-card").innerText()).includes(
+          "https://api.siliconflow.cn",
+        ),
+      );
+      await p
+        .locator(".upstream-card")
+        .getByRole("button", { name: "在此上游新增模型", exact: true })
+        .click();
+      await p.locator("dialog[open]").waitFor();
+      assert.equal(
+        await p.locator("dialog[open] select").first().inputValue(),
+        "siliconflow",
+      );
+      await p.keyboard.press("Escape");
+      await p.locator("dialog[open]").waitFor({ state: "hidden" });
+      // Filter state persists across toggle refresh, and falls back to all when emptied.
+      await p
+        .locator(".upstream-filter-bar")
+        .getByRole("button", { name: "未绑定上游 (1)", exact: true })
+        .click();
+      assert.equal(await p.locator(".upstream-card").count(), 1);
+      await p
+        .locator(".upstream-card")
+        .getByRole("button", { name: "停用", exact: true })
+        .click();
+      await p
+        .locator(".upstream-card")
+        .getByRole("button", { name: "启用", exact: true })
+        .waitFor();
+      assert.equal(await p.locator(".upstream-card").count(), 1);
+      assert.equal(
+        await p
+          .locator(".upstream-filter-bar")
+          .getByRole("button", { name: "未绑定上游 (1)", exact: true })
+          .getAttribute("aria-pressed"),
+        "true",
+      );
+      await p
+        .locator(".upstream-card")
+        .getByRole("button", { name: "删除", exact: true })
+        .click();
+      await p
+        .locator(".upstream-filter-bar")
+        .getByRole("button", { name: "全部上游 (6)", exact: true })
+        .waitFor();
+      assert.equal(
+        await p
+          .locator(".upstream-filter-bar")
+          .getByRole("button", { name: "全部上游 (6)", exact: true })
+          .getAttribute("aria-pressed"),
+        "true",
+      );
+      assert.equal(await p.locator(".upstream-card").count(), 4);
+      pickerRoutes.splice(
+        pickerRoutes.findIndex((r) => r.id === "route-shared-anth"),
+        1,
+      );
       picker = false;
       await nav(3).click();
       await p
