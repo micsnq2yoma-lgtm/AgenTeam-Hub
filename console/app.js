@@ -125,6 +125,26 @@ async function api(path, method = "GET", data) {
     const err = await r.text();
     if (r.status === 409 && path.endsWith("/members"))
       throw Error("预邀请已被占用，或该成员是最后一名所有者");
+    let failure = null;
+    try {
+      failure = JSON.parse(err);
+    } catch {
+      /* plain-text error body */
+    }
+    if (
+      r.status === 409 &&
+      path === "admin/credentials" &&
+      failure?.error === "credential_in_use"
+    ) {
+      const n = failure.routes;
+      throw Error(
+        n
+          ? "该密钥仍被 " + n + " 条路由引用，请先切换或删除关联路由后再删除"
+          : "该密钥仍被路由引用，请先切换或删除关联路由后再删除",
+      );
+    }
+    if (r.status === 409 && failure?.error === "resource_in_use")
+      throw Error("该记录仍被其他配置引用，请先解除引用后再删除");
     if (err.includes("strong_password_required")) throw Error(strength);
     if (err.includes("team_code_pepper_unavailable"))
       throw Error("服务尚未配置邀请码密钥");
@@ -1745,7 +1765,56 @@ const channelPresets = [
   ],
   ["custom", "自定义", null],
 ];
+const probeResults = new Map();
 function channels() {
+  function probeControl(c) {
+    const result = n("span", "probe-result");
+    const show = (state) => {
+      result.className = "probe-result";
+      if (!state) {
+        result.textContent = "—";
+        result.classList.add("is-idle");
+      } else if (state.loading) {
+        result.textContent = "测试中…";
+        result.classList.add("is-loading");
+      } else if (state.ok) {
+        const parts = ["连通正常", (state.latencyMs ?? 0) + "ms"];
+        if (state.models != null) parts.push(state.models + " 个模型");
+        result.textContent = parts.join(" · ");
+        result.classList.add("is-ok");
+      } else {
+        result.textContent = state.error || "连通失败";
+        result.classList.add("is-fail");
+      }
+    };
+    const initial = probeResults.get(c.id);
+    show(initial);
+    const button = btn("测试连通", async () => {
+      if (probeResults.get(c.id)?.loading) return;
+      const pending = { loading: true };
+      probeResults.set(c.id, pending);
+      show(pending);
+      button.textContent = "测试中…";
+      let next;
+      try {
+        next = await admin("credentials/" + c.id + "/test", "POST", {});
+      } catch (e) {
+        next = { ok: false, error: e.message };
+      }
+      probeResults.set(c.id, next);
+      if (button.isConnected) {
+        show(next);
+        button.textContent = "测试连通";
+      } else {
+        await render();
+      }
+    });
+    if (initial?.loading) {
+      button.disabled = true;
+      button.textContent = "测试中…";
+    }
+    return { button, result };
+  }
   function create() {
     const vendor = input(),
       url = input("url"),
@@ -1878,12 +1947,20 @@ function channels() {
             add("追加路由", () => route()),
           ),
           table(
-            "密钥 状态 操作",
-            creds.map((c) => [
-              c.key_hint,
-              badge(c.enabled),
-              row(toggle("credentials", c), remove("credentials", c)),
-            ]),
+            "密钥 状态 连通性 操作",
+            creds.map((c) => {
+              const probe = probeControl(c);
+              return [
+                c.key_hint,
+                badge(c.enabled),
+                probe.result,
+                row(
+                  probe.button,
+                  toggle("credentials", c),
+                  remove("credentials", c),
+                ),
+              ];
+            }),
           ),
           table(
             "分组 密钥 状态 操作",

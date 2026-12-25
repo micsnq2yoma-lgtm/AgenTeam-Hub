@@ -284,6 +284,7 @@ function inspect() {
       const pickerWrites = [];
       const pickerPosts = [];
       const channelWrites = [];
+      const probeCalls = [];
       let channelSeq = 0;
       let pickerGrants = [
         {
@@ -431,7 +432,9 @@ function inspect() {
           e.type() === "error" &&
           !(
             e.text().startsWith("Failed to load resource") &&
-            /teams\/one\/(delete|deletion-preview)$/.test(e.location().url) &&
+            /(teams\/one\/(delete|deletion-preview)|admin\/credentials)$/.test(
+              e.location().url,
+            ) &&
             /404|409|422/.test(e.text())
           )
         )
@@ -836,6 +839,40 @@ function inspect() {
           });
         }
         if (picker) {
+          if (u.pathname.match(/^\/api\/admin\/credentials\/[^/]+\/test$/)) {
+            const req = r.request();
+            assert.equal(req.method(), "POST");
+            assert.equal(req.headers()["x-console-csrf"], "mock");
+            const id = u.pathname.split("/")[4];
+            probeCalls.push(id);
+            if (id === "cred-sf")
+              return new Promise((resolve) =>
+                setTimeout(
+                  () =>
+                    resolve(
+                      r.fulfill({
+                        json: {
+                          ok: true,
+                          status: 200,
+                          latencyMs: 240,
+                          models: 42,
+                          error: null,
+                        },
+                      }),
+                    ),
+                  120,
+                ),
+              );
+            return r.fulfill({
+              json: {
+                ok: false,
+                status: 401,
+                latencyMs: 87,
+                models: null,
+                error: "密钥无效或未通过认证（HTTP 401）",
+              },
+            });
+          }
           const resource = u.pathname.replace(/^\/api\/admin\//, "");
           if (resource === "models" && r.request().method() === "DELETE") {
             assert.equal(r.request().headers()["x-console-csrf"], "mock");
@@ -907,6 +944,20 @@ function inspect() {
                   enabled: body.enabled,
                 });
               return r.fulfill({ json: { id } });
+            }
+            if (r.request().method() === "DELETE") {
+              assert.equal(r.request().headers()["x-console-csrf"], "mock");
+              const body = r.request().postDataJSON();
+              if (resource === "credentials" && body.id === "cred-sf")
+                return r.fulfill({
+                  status: 409,
+                  json: { error: "credential_in_use", routes: 1 },
+                });
+              if (resource === "credentials") {
+                const i = pickerCredentials.findIndex((x) => x.id === body.id);
+                if (i >= 0) pickerCredentials.splice(i, 1);
+              }
+              return r.fulfill({ status: 204, body: "" });
             }
             return r.fulfill({
               json:
@@ -1850,6 +1901,45 @@ function inspect() {
         enabled: true,
         id: "ep-new-1",
       });
+      // Credential connectivity probe: loading state, inline success/failure,
+      // and an explicit conflict when deleting a route-referenced key.
+      const sfCard = p
+        .locator(".card")
+        .filter({ hasText: "https://api.siliconflow.cn" })
+        .filter({ hasText: "sk-…sf01" });
+      await sfCard.locator("summary").click();
+      const sfRow = sfCard
+        .locator("table")
+        .first()
+        .locator("tr")
+        .filter({ hasText: "sk-…sf01" });
+      await sfRow.getByRole("button", { name: "测试连通", exact: true }).click();
+      await sfRow.locator(".probe-result.is-loading").waitFor();
+      await sfRow
+        .getByText("连通正常 · 240ms · 42 个模型", { exact: true })
+        .waitFor();
+      const orCard = p
+        .locator(".card")
+        .filter({ hasText: "https://openrouter.ai/api" })
+        .filter({ hasText: "sk-…or01" });
+      await orCard.locator("summary").click();
+      const orRow = orCard
+        .locator("table")
+        .first()
+        .locator("tr")
+        .filter({ hasText: "sk-…or01" });
+      await orRow.getByRole("button", { name: "测试连通", exact: true }).click();
+      await orRow
+        .getByText("密钥无效或未通过认证（HTTP 401）", { exact: true })
+        .waitFor();
+      assert.deepEqual(probeCalls, ["cred-sf", "cred-or"]);
+      await sfRow.getByRole("button", { name: "删除", exact: true }).click();
+      const conflictToast = p.locator(".toast-error", {
+        hasText: "该密钥仍被 1 条路由引用，请先切换或删除关联路由后再删除",
+      });
+      await conflictToast.waitFor();
+      await conflictToast.locator(".toast-close").click();
+      await conflictToast.waitFor({ state: "detached" });
       // Model directory & pricing grouped by upstream channel with filter bar.
       registry.push({
         id: "reg-unbound",

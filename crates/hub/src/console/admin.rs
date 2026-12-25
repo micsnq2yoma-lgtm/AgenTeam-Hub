@@ -76,12 +76,39 @@ pub(super) async fn list(State(c): State<C>, Path(name): Path<String>) -> Result
 pub(super) fn uuid(v: &Value, k: &str) -> Result<Uuid> {
     v[k].as_str().ok_or(S::BAD_REQUEST)?.parse().map_err(bad)
 }
+fn foreign_key_violation(e: &sqlx::Error) -> bool {
+    e.as_database_error()
+        .and_then(|d| d.code())
+        .is_some_and(|code| code.as_ref() == "23503")
+}
+fn credential_in_use(routes: i64) -> Response {
+    (
+        S::CONFLICT,
+        Json(json!({"error": "credential_in_use", "routes": routes})),
+    )
+        .into_response()
+}
+/// A failed DELETE leaves the transaction aborted, so roll it back before
+/// counting route references on a fresh pool connection.
+async fn credential_conflict_after_fk(
+    tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    pool: &PgPool,
+    id: Uuid,
+) -> Result<Response> {
+    let _ = tx.rollback().await;
+    let routes: i64 = sqlx::query_scalar("SELECT count(*) FROM llm_routes WHERE credential_id=$1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .map_err(db)?;
+    Ok(credential_in_use(routes))
+}
 pub(super) async fn remove(
     State(c): State<C>,
     Extension(a): Extension<Actor>,
     Path(name): Path<String>,
     Json(v): Json<Value>,
-) -> Result<S> {
+) -> Result<Response> {
     let mut tx = c.pool.begin().await.map_err(db)?;
     if matches!(name.as_str(), "members" | "bindings" | "grants" | "budgets") {
         management::active(&mut tx, uuid(&v, "team_id")?).await?;
@@ -107,20 +134,43 @@ pub(super) async fn remove(
             return Err(S::METHOD_NOT_ALLOWED);
         }
         let (table, pk, _) = resource(&name)?;
+        if name == "credentials" {
+            let routes: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM llm_routes WHERE credential_id=$1")
+                    .bind(uuid(&v, "id")?)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(db)?;
+            if routes > 0 {
+                return Ok(credential_in_use(routes));
+            }
+        }
         let keys = pk
             .split(',')
             .map(|s| format!("t.{s}=x.{s}"))
             .collect::<Vec<_>>()
             .join(" AND ");
-        let n = sqlx::query(&format!(
+        let deleted = sqlx::query(&format!(
             "DELETE FROM {table} t USING jsonb_populate_record(NULL::{table},$1) x WHERE {keys}"
         ))
         .bind(&v)
         .execute(&mut *tx)
-        .await
-        .map_err(bad)?;
-        if n.rows_affected() != 1 {
-            return Err(S::NOT_FOUND);
+        .await;
+        match deleted {
+            Ok(n) if n.rows_affected() == 1 => {}
+            Ok(_) => return Err(S::NOT_FOUND),
+            Err(e) if foreign_key_violation(&e) => {
+                if name == "credentials" {
+                    return credential_conflict_after_fk(tx, &c.pool, uuid(&v, "id")?).await;
+                }
+                let _ = tx.rollback().await;
+                return Ok((
+                    S::CONFLICT,
+                    Json(json!({"error": "resource_in_use", "resource": name})),
+                )
+                    .into_response());
+            }
+            Err(e) => return Err(bad(e)),
         }
     }
     audit(&mut tx, a.id, &format!("remove.{name}"), target(&v))
@@ -130,7 +180,7 @@ pub(super) async fn remove(
     if let (Some(g), Some((t, u))) = (&c.gateway, cancel) {
         g.runtime().cancel_member(t, u);
     }
-    Ok(S::NO_CONTENT)
+    Ok(S::NO_CONTENT.into_response())
 }
 fn target(v: &Value) -> Value {
     let mut out = json!({});
@@ -366,4 +416,76 @@ pub(super) async fn icon(
         .map_err(db)?;
     tx.commit().await.map_err(db)?;
     Ok(S::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::PgStore;
+
+    #[tokio::test]
+    async fn delete_stage_fk_violation_rolls_back_and_reports_credential_in_use(
+    ) -> anyhow::Result<()> {
+        let Ok(url) = std::env::var("HUB_TEST_DATABASE_URL") else {
+            return Ok(());
+        };
+        let root = PgStore::connect(&url, 2).await?;
+        let schema = format!("console_cred_fk_{}", Uuid::new_v4().simple());
+        sqlx::query(&format!("CREATE SCHEMA {schema}"))
+            .execute(root.pool())
+            .await?;
+        let sep = if url.contains('?') { "&" } else { "?" };
+        let pg =
+            PgStore::connect(&format!("{url}{sep}options=-c%20search_path%3D{schema}"), 3).await?;
+        pg.migrate().await?;
+        let endpoint = Uuid::new_v4();
+        let credential = Uuid::new_v4();
+        let route = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO llm_endpoints(id,vendor,base_url,region,compliance,enabled)
+             VALUES($1,'siliconflow','https://api.siliconflow.cn','cn','approved',true)",
+        )
+        .bind(endpoint)
+        .execute(pg.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO llm_credentials(id,endpoint_id,key_version,key_nonce,encrypted_api_key,key_hint,enabled)
+             VALUES($1,$2,1,$3,$4,'***',true)",
+        )
+        .bind(credential)
+        .bind(endpoint)
+        .bind(vec![0u8; 12])
+        .bind(vec![1u8; 32])
+        .execute(pg.pool())
+        .await?;
+        sqlx::query(
+            "INSERT INTO llm_routes(id,endpoint_id,credential_id,group_key,enabled)
+             VALUES($1,$2,$3,'siliconflow',true)",
+        )
+        .bind(route)
+        .bind(endpoint)
+        .bind(credential)
+        .execute(pg.pool())
+        .await?;
+        let mut tx = pg.pool().begin().await?;
+        let err = sqlx::query("DELETE FROM llm_credentials WHERE id=$1")
+            .bind(credential)
+            .execute(&mut *tx)
+            .await
+            .unwrap_err();
+        assert!(foreign_key_violation(&err), "{err}");
+        // The failed DELETE aborted `tx`; the fallback must roll it back and
+        // count references on the pool instead of reusing the aborted tx.
+        let response = credential_conflict_after_fk(tx, pg.pool(), credential)
+            .await
+            .map_err(|status| anyhow::anyhow!("unexpected status {status}"))?;
+        assert_eq!(response.status(), S::CONFLICT);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await?;
+        let body: Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(body, json!({"error": "credential_in_use", "routes": 1}));
+        let _ = sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+            .execute(root.pool())
+            .await;
+        Ok(())
+    }
 }
