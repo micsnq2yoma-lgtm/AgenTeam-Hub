@@ -722,6 +722,7 @@ async fn llm_gateway_conformance(store: Arc<dyn Store>) {
         member_max_concurrent: 3,
         member_rpm_limit: 20,
         require_device_pop: true,
+        ..Default::default()
     };
     store.llm_put_policy(team.id, &policy, now).await.unwrap();
     assert_eq!(store.llm_get_policy(team.id).await.unwrap(), policy);

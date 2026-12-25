@@ -3,10 +3,12 @@ mod admin;
 mod billing;
 mod binding;
 mod catalog;
+mod hybrid;
 mod management;
 #[cfg(target_os = "linux")]
 mod passkey;
 mod rates;
+mod siliconflow;
 use crate::{
     crypto::{ct_eq, random_token, token_digest},
     llm::{LlmGateway, MasterKey},
@@ -171,6 +173,22 @@ pub fn router_with_pepper(
         .route("/api/session", get(session).delete(logout))
         .route("/api/admin/users", get(admin::users))
         .route("/api/admin/catalog/zenmux", get(catalog::zenmux))
+        .route(
+            "/api/admin/catalog/siliconflow",
+            get(siliconflow::siliconflow),
+        )
+        .route(
+            "/api/admin/hybrid-routing-template",
+            get(hybrid::get_template).put(hybrid::put_template),
+        )
+        .route(
+            "/api/admin/teams/{team}/apply-hybrid-routing",
+            post(hybrid::apply_hybrid_routing),
+        )
+        .route(
+            "/api/admin/teams/{team}/llm-policy",
+            get(hybrid::get_policy).put(hybrid::put_policy),
+        )
         .route(
             "/api/admin/teams/{team}/bind-route",
             post(binding::bind_route),

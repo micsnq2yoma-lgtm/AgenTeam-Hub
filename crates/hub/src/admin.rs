@@ -444,6 +444,10 @@ pub async fn run_llm(
                 member_max_concurrent: *member_max_concurrent,
                 member_rpm_limit: *member_rpm_limit,
                 require_device_pop: !allow_missing_device_pop,
+                hide_reasoning_effort: false,
+                allowed_reasoning_efforts: None,
+                default_reasoning_effort: None,
+                hybrid_failover_mode: Default::default(),
             };
             store.llm_put_policy(team.id, &policy, now).await?;
             writeln!(

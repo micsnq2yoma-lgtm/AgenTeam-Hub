@@ -765,6 +765,7 @@ async function bindRouteDialog(t) {
 }
 
 function overview(t) {
+  const policyZone = box("stack");
   main.append(
     panel(
       "概览与图标",
@@ -797,8 +798,123 @@ function overview(t) {
       ),
       badge(!t.archived_at, "活跃", "已归档"),
     ),
+    policyZone,
   );
+  const ticket = seq;
+  loadOrgPolicy(t, ticket, policyZone);
   dangerZone(t, seq);
+}
+async function loadOrgPolicy(t, ticket, zone) {
+  try {
+    const policy = await admin("teams/" + t.id + "/llm-policy");
+    if (ticket !== seq || !zone.isConnected) return;
+    drawOrgPolicy(t, ticket, zone, policy && !Array.isArray(policy) ? policy : {});
+  } catch (e) {
+    if (ticket !== seq || !zone.isConnected) return;
+    zone.replaceChildren(
+      panel(
+        "思考强度管控",
+        btn("重试", () => loadOrgPolicy(t, ticket, zone), "btn btn-sm", "RotateCw"),
+        muted("策略加载失败，请稍后重试"),
+      ),
+    );
+  }
+}
+function drawOrgPolicy(t, ticket, zone, policy) {
+  const savedAllowed = Array.isArray(policy.allowed_reasoning_efforts)
+    ? policy.allowed_reasoning_efforts
+    : [];
+  const allowed = new Set(savedAllowed.map((x) => String(x).toLowerCase()));
+  let mode = failoverModes.some(
+    ([k]) => k === policy.hybrid_failover_mode,
+  )
+    ? policy.hybrid_failover_mode
+    : "strict_single";
+  const hide = check(
+    "对组织内用户隐藏思考强度",
+    !!policy.hide_reasoning_effort,
+  );
+  const allowedInputs = effortLevels.map(([key, label]) => {
+    const l = check(label, allowed.has(key));
+    return [key, l];
+  });
+  const defaultSel = select(
+    [["", "跟随模型默认"], ...effortLevels],
+    policy.default_reasoning_effort || "",
+  );
+  if (!effortLevels.some(([k]) => k === defaultSel.value)) defaultSel.value = "";
+  const modeBox = box("seg-control");
+  const modeButtons = failoverModes.map(([key, label]) => {
+    const b = n("button", key === mode ? "active" : "", label);
+    b.type = "button";
+    b.setAttribute("aria-pressed", String(key === mode));
+    b.addEventListener("click", () => {
+      mode = key;
+      for (const [k, x] of modeButtons)
+        x.classList.toggle("active", k === mode);
+      for (const [k, x] of modeButtons)
+        x.setAttribute("aria-pressed", String(k === mode));
+    });
+    return [key, b];
+  });
+  modeBox.append(...modeButtons.map(([, b]) => b));
+  const applyHybrid = btn(
+    "一键应用混合路由（海外 ZenMux + 国内硅基流动）",
+    async () => {
+      if (!confirm("将按全局混合路由模板覆盖本组织线路授权与模型绑定，确认应用？"))
+        return;
+      const res = await admin("teams/" + t.id + "/apply-hybrid-routing", "POST", {});
+      if (ticket !== seq || !zone.isConnected) return;
+      const fresh = await admin("teams/" + t.id + "/llm-policy");
+      if (ticket !== seq || !zone.isConnected) return;
+      drawOrgPolicy(t, ticket, zone, fresh && !Array.isArray(fresh) ? fresh : {});
+      message("已应用混合路由（" + failoverLabel(res?.failover_mode) + "）");
+    },
+    "btn btn-sm",
+    "Route",
+  );
+  const save = btn(
+    "保存策略",
+    async () => {
+      const body = {
+        hide_reasoning_effort: checked(hide),
+        allowed_reasoning_efforts: allowedInputs
+          .filter(([, l]) => checked(l))
+          .map(([key]) => key),
+        default_reasoning_effort: defaultSel.value || null,
+        hybrid_failover_mode: mode,
+      };
+      const saved = await admin("teams/" + t.id + "/llm-policy", "PUT", body);
+      if (ticket !== seq || !zone.isConnected) return;
+      drawOrgPolicy(
+        t,
+        ticket,
+        zone,
+        saved && !Array.isArray(saved) ? saved : body,
+      );
+      message("思考强度与切换策略已保存");
+    },
+    "btn btn-sm",
+    "Check",
+  );
+  zone.replaceChildren(
+    panel(
+      "思考强度管控",
+      row(applyHybrid, save),
+      row(hide, muted("勾选后用户端不显示思考强度选项，按下方默认强度执行")),
+      field(
+        "允许的强度等级（留空为不限制）",
+        box(
+          "model-check-grid",
+          allowedInputs.map(([, l]) => l),
+        ),
+      ),
+      pair(
+        field("默认 / 锁定强度", defaultSel),
+        field("国内模型故障切换模式", modeBox),
+      ),
+    ),
+  );
 }
 const impactFields = [
   ["成员", "member_count"],
@@ -1004,7 +1120,24 @@ async function deletedHistory(t) {
   }
 }
 
-const groups = { domestic_default: "国内默认", overseas_premium: "海外高级" };
+const groups = {
+  domestic_default: "国内默认",
+  overseas_premium: "海外高级",
+  siliconflow: "硅基流动",
+};
+const effortLevels = [
+  ["low", "Low"],
+  ["medium", "Medium"],
+  ["high", "High"],
+  ["xhigh", "XHigh"],
+  ["max", "Max"],
+];
+const failoverModes = [
+  ["strict_single", "严格单线隔离（仅硅基流动）"],
+  ["failover_to_backup", "主备自动切换（硅基流动主，故障切 ZenMux 备）"],
+];
+const failoverLabel = (v) =>
+  failoverModes.find(([k]) => k === v)?.[1] || "严格单线隔离（仅硅基流动）";
 const group = (g) => (Object.hasOwn(groups, g) ? groups[g] : g);
 function routeName(r) {
   return [
@@ -1095,6 +1228,7 @@ function editOrg(t) {
   );
   const caps = [amount(), amount()],
     invite = check("创建后立即生成首枚邀请码", true),
+    hybridApply = check("应用全局混合路由（海外 ZenMux + 国内硅基流动）", false),
     routes = [];
   if (!t) {
     for (const c of caps) c.required = false;
@@ -1108,6 +1242,7 @@ function editOrg(t) {
         routes.length ? routes.map((a) => a[1]) : muted("暂无启用路由"),
       ),
       pair(field("日预算（元）", caps[0]), field("月预算（元）", caps[1])),
+      hybridApply,
       invite,
     );
   }
@@ -1159,6 +1294,13 @@ function editOrg(t) {
               period: ["day", "month"][i],
               cap_micro: micro(c),
             });
+        step = "混合路由";
+        if (checked(hybridApply))
+          try {
+            await admin("teams/" + id + "/apply-hybrid-routing", "POST", {});
+          } catch (e) {
+            throw Error("请先在「ZenMux 模型选配」页配置并保存全局混合路由模板");
+          }
         step = "邀请码";
         if (checked(invite))
           return {
@@ -2439,12 +2581,560 @@ function zenmux() {
       statusBox,
       listBox,
     ),
+    hybridTemplateCard(),
+    siliconflowPicker(),
   );
   drawRoute();
   drawStatus();
   drawList();
   loadFx();
   loadCatalog();
+}
+
+const sfFamilyLabels = [
+  ["deepseek", "DeepSeek"],
+  ["qwen", "通义千问 Qwen"],
+  ["glm", "智谱 GLM"],
+  ["kimi", "Kimi"],
+  ["minimax", "MiniMax"],
+  ["other", "其他"],
+];
+const sfFamilyLabel = (k) =>
+  sfFamilyLabels.find(([x]) => x === k)?.[1] || "其他";
+const sfCny = (micro) =>
+  "¥" +
+  (Number(micro || 0) / 1e6).toLocaleString("zh-CN", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 4,
+  });
+const sfCatalog = (res) => ({
+  source: res?.source === "live" ? "live" : "fallback",
+  error: typeof res?.error === "string" ? res.error : "",
+  fetched_at: typeof res?.fetched_at === "string" ? res.fetched_at : null,
+  group_key: typeof res?.group_key === "string" ? res.group_key : "siliconflow",
+  currency: typeof res?.currency === "string" ? res.currency : "CNY",
+  models: Array.isArray(res?.models)
+    ? res.models.filter(
+        (m) =>
+          m &&
+          typeof m.public_model_id === "string" &&
+          typeof m.upstream_model_id === "string",
+      )
+    : [],
+});
+
+function siliconflowPicker() {
+  const orgs = cache.teams.filter((t) => !t.archived_at && !t.deleted_at);
+  const view = {
+    orgId: orgs[0]?.id || "",
+    routeId: "",
+    query: "",
+    onlyEnabled: false,
+    collapsed: new Set(),
+  };
+  let catalog = { source: "fallback", error: "", fetched_at: null, models: [], currency: "CNY" };
+  let loading = true;
+  const listBox = box("stack");
+  const statusBox = box("row sf-status");
+  const routes = () =>
+    cache.routes
+      .filter((r) => {
+        const ep = cache.endpoints.find((e) => e.id === r.endpoint_id);
+        const domestic =
+          ep?.vendor === "siliconflow" ||
+          r.group_key === "siliconflow" ||
+          r.group_key === "domestic_default";
+        return domestic && r.enabled !== false;
+      })
+      .sort((a, b) => {
+        const av = cache.endpoints.find((e) => e.id === a.endpoint_id)?.vendor === "siliconflow" || a.group_key === "siliconflow";
+        const bv = cache.endpoints.find((e) => e.id === b.endpoint_id)?.vendor === "siliconflow" || b.group_key === "siliconflow";
+        return Number(bv) - Number(av);
+      });
+  const grantedFor = (r) =>
+    (cache.grants || []).some(
+      (g) => g.team_id === view.orgId && g.route_id === r.id && g.enabled,
+    );
+  const currentRoute = () => {
+    const list = routes();
+    if (!list.some((r) => r.id === view.routeId))
+      view.routeId = list[0]?.id || "";
+    return list.find((r) => r.id === view.routeId) || null;
+  };
+  const registryFor = (m, r) =>
+    cache.models.find(
+      (x) => x.public_model_id === m.public_model_id && x.group_key === r.group_key,
+    );
+  const bindingFor = (reg, r) =>
+    cache.bindings.find(
+      (b) =>
+        b.team_id === view.orgId && b.route_id === r.id && b.model === reg.id,
+    );
+  const bindLocally = (route, target, enabled) => {
+    cache.bindings = [
+      ...cache.bindings.filter(
+        (b) =>
+          !(
+            b.team_id === view.orgId &&
+            b.route_id === route.id &&
+            b.model === target.id
+          ),
+      ),
+      {
+        team_id: view.orgId,
+        route_id: route.id,
+        model: target.id,
+        group_key: route.group_key,
+        enabled,
+      },
+    ];
+  };
+  const isPicked = (m, route) => {
+    const reg = registryFor(m, route);
+    if (!reg || reg.enabled === false) return false;
+    return !!bindingFor(reg, route)?.enabled;
+  };
+  const routeSel = select([]);
+  routeSel.className = "select sf-route";
+  function drawRoute() {
+    const list = routes();
+    const route = currentRoute();
+    routeSel.replaceChildren(...list.map((r) => new Option(routeName(r), r.id)));
+    routeSel.value = route?.id || "";
+    routeSel.disabled = !list.length;
+  }
+  function drawStatus() {
+    const chips = [];
+    if (loading) chips.push(n("span", "tag", "目录加载中…"));
+    else if (catalog.source === "live")
+      chips.push(n("span", "tag", "实时目录 · " + (catalog.fetched_at ? date(catalog.fetched_at) : "已更新")));
+    else chips.push(n("span", "tag", "内置后备目录"));
+    if (!loading && catalog.error) chips.push(muted(catalog.error));
+    statusBox.replaceChildren(...chips);
+  }
+  function modelRow(m, route) {
+    const cb = input("checkbox", "", false);
+    cb.className = "sf-check";
+    cb.checked = isPicked(m, route);
+    cb.setAttribute("aria-label", m.display_name || m.public_model_id);
+    const rates = Array.isArray(m.cost_cny_per_1m) ? m.cost_cny_per_1m : [];
+    const price = sfCny(rates[0]) + " / " + sfCny(rates[3]);
+    const rowEl = n(
+      "label",
+      "sf-row",
+      cb,
+      box(
+        "sf-main",
+        n("strong", "sf-name", m.display_name || m.public_model_id),
+        n("code", "sf-id", m.public_model_id),
+        muted("上游 " + m.upstream_model_id),
+      ),
+      box(
+        "sf-limits",
+        muted("上下文 " + zxTokens(m.context_window)),
+        muted("输出 " + zxTokens(m.max_output_tokens)),
+      ),
+      m.supports_thinking
+        ? n("span", "tag sf-tag", "推理")
+        : n("span", "sf-no-tag", ""),
+      box(
+        "sf-price",
+        n("strong", "sf-cny", price),
+        muted("CNY · 百万 Token"),
+      ),
+    );
+    rowEl.title =
+      "每百万 Token 输入 / 输出：" + price + " CNY · 上游模型 " + m.upstream_model_id;
+    cb.addEventListener("change", () => toggleModel(m, route, cb));
+    return rowEl;
+  }
+  async function toggleModel(m, route, cb) {
+    const want = cb.checked;
+    cb.disabled = true;
+    try {
+      if (!view.orgId) throw Error("请先选择组织");
+      const reg = registryFor(m, route);
+      let target = reg;
+      if (want) {
+        if (!target) {
+          const rates = [0, 1, 2, 3].map((i) =>
+            Math.max(0, Math.round(Number(m.cost_cny_per_1m?.[i]) || 0)),
+          );
+          const payload = {
+            public_model_id: m.public_model_id,
+            upstream_model_id: m.upstream_model_id,
+            display_name: m.display_name || m.public_model_id,
+            supports_thinking: !!m.supports_thinking,
+            group_key: route.group_key || catalog.group_key || "siliconflow",
+            context_window:
+              Number(m.context_window) > 0
+                ? Math.round(Number(m.context_window))
+                : 128000,
+            max_output_tokens:
+              Number(m.max_output_tokens) > 0
+                ? Math.round(Number(m.max_output_tokens))
+                : 8192,
+            cost_version: 1,
+            billing_version: 1,
+            currency: "CNY",
+            cost_rates: rates,
+            billing_rates: rates,
+            enabled: true,
+          };
+          const saved = await put("models", payload);
+          if (!saved?.id) throw Error("保存模型失败");
+          target = { ...payload, id: saved.id };
+          cache.models = [...cache.models, target];
+        } else if (target.enabled === false) {
+          await put("models", { ...target, enabled: true });
+          target = { ...target, enabled: true };
+          cache.models = cache.models.map((x) =>
+            x.id === target.id ? target : x,
+          );
+        }
+        if (!grantedFor(route)) {
+          await admin("teams/" + view.orgId + "/bind-route", "POST", {
+            route_id: route.id,
+            model_ids: [target.id],
+            bind_all_enabled_models: false,
+          });
+          cache.grants = [
+            ...(cache.grants || []).filter(
+              (g) => !(g.team_id === view.orgId && g.route_id === route.id),
+            ),
+            {
+              team_id: view.orgId,
+              route_id: route.id,
+              is_exclusive_override: false,
+              enabled: true,
+            },
+          ];
+        } else {
+          await put("bindings", {
+            team_id: view.orgId,
+            route_id: route.id,
+            model: target.id,
+            group_key: route.group_key,
+            enabled: true,
+          });
+        }
+        bindLocally(route, target, true);
+      } else {
+        if (!target) throw Error("模型尚未注册");
+        await put("bindings", {
+          team_id: view.orgId,
+          route_id: route.id,
+          model: target.id,
+          group_key: route.group_key,
+          enabled: false,
+        });
+        bindLocally(route, target, false);
+      }
+      drawList();
+    } catch (e) {
+      cb.checked = !want;
+      cb.disabled = false;
+      message(e.message || "操作失败", "error");
+    }
+  }
+  function drawList() {
+    const route = currentRoute();
+    if (!orgs.length) {
+      listBox.replaceChildren(emptyState("暂无可用组织"));
+      return;
+    }
+    if (!route) {
+      listBox.replaceChildren(
+        emptyState(
+          "暂无可用硅基流动上游线路",
+          btn("前往上游渠道与路由", () => go(1)),
+        ),
+      );
+      return;
+    }
+    if (loading) {
+      listBox.replaceChildren(emptyState("正在加载模型目录…"));
+      return;
+    }
+    const q = view.query;
+    const models = catalog.models.filter((m) => {
+      if (view.onlyEnabled && !isPicked(m, route)) return false;
+      if (!q) return true;
+      return [m.display_name, m.public_model_id, m.upstream_model_id, sfFamilyLabel(m.family)].some(
+        (x) => String(x || "").toLowerCase().includes(q),
+      );
+    });
+    if (!models.length) {
+      listBox.replaceChildren(
+        emptyState(catalog.models.length ? "没有匹配的模型" : "目录暂无可选模型"),
+      );
+      return;
+    }
+    const grouped = new Map();
+    for (const m of models) {
+      const k = sfFamilyLabels.some(([x]) => x === m.family) ? m.family : "other";
+      if (!grouped.has(k)) grouped.set(k, []);
+      grouped.get(k).push(m);
+    }
+    const sections = sfFamilyLabels
+      .filter(([k]) => grouped.has(k))
+      .map(([k, label]) => {
+        const items = grouped.get(k);
+        const d = n("details", "sf-vendor");
+        d.open = !view.collapsed.has(k);
+        d.append(
+          n(
+            "summary",
+            "sf-vendor-head",
+            icon("ChevronRight"),
+            n("strong", "", label),
+            muted(items.length + " 个模型"),
+          ),
+          box("sf-rows", items.map((m) => modelRow(m, route))),
+        );
+        d.addEventListener("toggle", () => {
+          if (d.open) view.collapsed.delete(k);
+          else view.collapsed.add(k);
+        });
+        return d;
+      });
+    listBox.replaceChildren(box("card sf-card", sections));
+  }
+  async function loadCatalog() {
+    loading = true;
+    drawStatus();
+    drawList();
+    try {
+      catalog = sfCatalog(await admin("catalog/siliconflow"));
+    } catch (e) {
+      catalog = { source: "fallback", error: e.message || "目录加载失败", fetched_at: null, models: [], currency: "CNY" };
+      message(e.message || "硅基流动目录加载失败", "error");
+    }
+    loading = false;
+    drawStatus();
+    drawList();
+  }
+  const orgSel = select(
+    orgs.map((t) => [t.id, t.name]),
+    view.orgId,
+  );
+  orgSel.className = "select sf-org";
+  orgSel.onchange = () => {
+    view.orgId = orgSel.value;
+    view.routeId = "";
+    drawRoute();
+    drawList();
+  };
+  routeSel.onchange = () => {
+    view.routeId = routeSel.value;
+    drawList();
+  };
+  const search = n("input", "input sf-search");
+  search.type = "search";
+  search.placeholder = "搜索名称、ID 或厂商";
+  search.setAttribute("aria-label", "搜索硅基流动模型");
+  search.addEventListener("input", () => {
+    view.query = search.value.trim().toLowerCase();
+    drawList();
+  });
+  const only = input("checkbox", "", false);
+  only.className = "";
+  const onlyLabel = n("label", "row sf-only", only, "仅看已启用");
+  only.addEventListener("change", () => {
+    view.onlyEnabled = only.checked;
+    drawList();
+  });
+  const refresh = btn(
+    "刷新硅基流动目录",
+    async () => {
+      await loadCatalog();
+      message(
+        catalog.source === "live"
+          ? "硅基流动目录已刷新"
+          : catalog.error || "当前显示内置后备目录",
+        catalog.source === "live" ? "success" : "warning",
+      );
+    },
+    "btn btn-sm",
+    "RotateCw",
+  );
+  const card = box(
+    "card card-pad stack sf-section",
+    box("card-head", n("h2", "card-title", "硅基流动官方模型目录"), refresh),
+    box(
+      "sf-filters",
+      field("组织", orgSel),
+      field("线路", routeSel),
+      field("搜索", search),
+      onlyLabel,
+    ),
+    statusBox,
+    listBox,
+  );
+  drawRoute();
+  drawStatus();
+  drawList();
+  loadCatalog();
+  return card;
+}
+
+function hybridTemplateCard() {
+  const card = box("stack ht-section");
+  const ticket = seq;
+  const enabledRoutes = () => cache.routes.filter((r) => r.enabled !== false);
+  const isOverseas = (r) => {
+    const ep = cache.endpoints.find((e) => e.id === r.endpoint_id);
+    return (
+      ep?.vendor === "zenmux" ||
+      r.group_key === "overseas_premium" ||
+      r.group_key === "zenmux"
+    );
+  };
+  const isDomestic = (r) => {
+    const ep = cache.endpoints.find((e) => e.id === r.endpoint_id);
+    return (
+      ep?.vendor === "siliconflow" ||
+      r.group_key === "siliconflow" ||
+      r.group_key === "domestic_default"
+    );
+  };
+  card.append(panel("全局混合路由模板", null, muted("加载模板中…")));
+  async function load() {
+    try {
+      const res = await admin("hybrid-routing-template");
+      if (ticket !== seq || !card.isConnected) return;
+      const data = res && !Array.isArray(res) ? res : {};
+      const list = enabledRoutes();
+      const overseasDefault =
+        data.overseas_route_id || list.find(isOverseas)?.id || "";
+      const domesticDefault =
+        data.domestic_route_id || list.find(isDomestic)?.id || "";
+      const state = {
+        overseas_route_id: overseasDefault,
+        domestic_route_id: domesticDefault,
+        failover_mode: failoverModes.some(([k]) => k === data.failover_mode)
+          ? data.failover_mode
+          : "strict_single",
+        overseas: new Set(Array.isArray(data.overseas_model_ids) ? data.overseas_model_ids : []),
+        domestic: new Set(Array.isArray(data.domestic_model_ids) ? data.domestic_model_ids : []),
+      };
+      const routeOpts = [["", "请选择线路"], ...list.map((r) => [r.id, routeName(r)])];
+      const overseasSel = select(routeOpts, state.overseas_route_id);
+      const domesticSel = select(routeOpts, state.domestic_route_id);
+      const modeSel = select(failoverModes, state.failover_mode);
+      const routeById = (id) => list.find((r) => r.id === id) || null;
+      const hasToken = (set, m) => set.has(m.public_model_id) || set.has(m.id);
+      const setToken = (set, m, on) => {
+        set.delete(m.public_model_id);
+        set.delete(m.id);
+        if (on) set.add(m.public_model_id);
+      };
+      function pool(title, route, set) {
+        const models = route
+          ? cache.models.filter(
+              (m) =>
+                m.enabled !== false && m.group_key === route.group_key,
+            )
+          : [];
+        const items = models.length
+          ? box(
+              "model-check-grid",
+              models.map((m) => {
+                const l = check(
+                  (m.display_name || m.public_model_id) + " · " + m.public_model_id,
+                  hasToken(set, m),
+                );
+                l.firstChild.addEventListener("change", () => {
+                  setToken(set, m, l.firstChild.checked);
+                });
+                return l;
+              }),
+            )
+          : muted(
+              route ? "该线路暂无已启用模型" : "请先选择线路",
+            );
+        return box(
+          "stack ht-pool",
+          n("strong", "", title),
+          muted(route ? group(route.group_key) : ""),
+          items,
+        );
+      }
+      const pools = box("two-col-grid ht-pools");
+      function drawPools() {
+        pools.replaceChildren(
+          pool("海外模型池", routeById(state.overseas_route_id), state.overseas),
+          pool("国内模型池", routeById(state.domestic_route_id), state.domestic),
+        );
+      }
+      overseasSel.onchange = () => {
+        state.overseas_route_id = overseasSel.value;
+        drawPools();
+      };
+      domesticSel.onchange = () => {
+        state.domestic_route_id = domesticSel.value;
+        drawPools();
+      };
+      modeSel.onchange = () => {
+        state.failover_mode = modeSel.value;
+      };
+      const save = btn(
+        "保存全局模板",
+        async () => {
+          const ov = overseasSel.value || null;
+          const dom = domesticSel.value || null;
+          if (ov && ov === dom) throw Error("海外与国内线路不能相同");
+          const body = {
+            overseas_route_id: ov,
+            domestic_route_id: dom,
+            failover_mode: modeSel.value,
+            overseas_model_ids: [...state.overseas],
+            domestic_model_ids: [...state.domestic],
+          };
+          const saved = await admin("hybrid-routing-template", "PUT", body);
+          if (ticket !== seq || !card.isConnected) return;
+          const next = saved && !Array.isArray(saved) ? saved : body;
+          state.overseas_route_id = next.overseas_route_id || "";
+          state.domestic_route_id = next.domestic_route_id || "";
+          state.failover_mode = next.failover_mode || state.failover_mode;
+          state.overseas = new Set(Array.isArray(next.overseas_model_ids) ? next.overseas_model_ids : []);
+          state.domestic = new Set(Array.isArray(next.domestic_model_ids) ? next.domestic_model_ids : []);
+          overseasSel.value = state.overseas_route_id;
+          domesticSel.value = state.domestic_route_id;
+          modeSel.value = state.failover_mode;
+          drawPools();
+          message("全局混合路由模板已保存");
+        },
+        "btn btn-sm",
+        "Check",
+      );
+      drawPools();
+      card.replaceChildren(
+        panel(
+          "全局混合路由模板",
+          save,
+          pair(
+            field("默认海外线路（ZenMux）", overseasSel),
+            field("默认国内线路（硅基流动）", domesticSel),
+          ),
+          field("默认主备切换模式", modeSel),
+          pools,
+          muted("保存后可在组织详情或新建组织时一键应用"),
+        ),
+      );
+    } catch (e) {
+      if (ticket !== seq || !card.isConnected) return;
+      card.replaceChildren(
+        panel(
+          "全局混合路由模板",
+          btn("重试", load, "btn btn-sm", "RotateCw"),
+          muted("模板加载失败，请稍后重试"),
+        ),
+      );
+    }
+  }
+  load();
+  return card;
 }
 
 function liveFxPanel() {

@@ -201,6 +201,24 @@ function inspect() {
         catalogHits = 0,
         fxRefreshes = 0,
         fxSyncs = 0;
+      let teamPolicy = {
+        team_id: "one",
+        hide_reasoning_effort: false,
+        allowed_reasoning_efforts: null,
+        default_reasoning_effort: null,
+        hybrid_failover_mode: "strict_single",
+      };
+      const policyWrites = [];
+      const applyHybridCalls = [];
+      let hybridTemplate = {
+        overseas_route_id: "route-z",
+        domestic_route_id: "route-sf",
+        failover_mode: "strict_single",
+        overseas_model_ids: [],
+        domestic_model_ids: ["deepseek-v3.2"],
+        updated_at: created_at,
+      };
+      const templateWrites = [];
       let registry = [
         {
           id: "reg-existing",
@@ -216,6 +234,22 @@ function inspect() {
           currency: "USD",
           cost_rates: [1250000, 0, 0, 10000000],
           billing_rates: [8904320, 0, 0, 71234560],
+          enabled: true,
+        },
+        {
+          id: "reg-sf",
+          public_model_id: "deepseek-v3.2",
+          upstream_model_id: "Pro/deepseek-ai/DeepSeek-V3.2",
+          display_name: "DeepSeek V3.2",
+          supports_thinking: true,
+          group_key: "siliconflow",
+          context_window: 128000,
+          max_output_tokens: 8192,
+          cost_version: 1,
+          billing_version: 1,
+          currency: "CNY",
+          cost_rates: [2000000, 0, 0, 8000000],
+          billing_rates: [2000000, 0, 0, 8000000],
           enabled: true,
         },
       ];
@@ -260,6 +294,13 @@ function inspect() {
           group_key: "overseas_premium",
           enabled: true,
         },
+        {
+          id: "route-sf",
+          endpoint_id: "ep-sf",
+          credential_id: "cred-sf",
+          group_key: "siliconflow",
+          enabled: true,
+        },
       ];
       const pickerEndpoints = [
         {
@@ -275,6 +316,14 @@ function inspect() {
           vendor: "anthropic",
           base_url: "https://api.anthropic.com",
           region: "global",
+          compliance: "approved",
+          enabled: true,
+        },
+        {
+          id: "ep-sf",
+          vendor: "siliconflow",
+          base_url: "https://api.siliconflow.cn",
+          region: "domestic",
           compliance: "approved",
           enabled: true,
         },
@@ -488,6 +537,109 @@ function inspect() {
             },
           });
         }
+        if (u.pathname.match(/^\/api\/admin\/teams\/[^/]+\/llm-policy$/)) {
+          const req = r.request();
+          const teamId = u.pathname.split("/")[4];
+          if (req.method() === "PUT") {
+            assert.equal(req.headers()["x-console-csrf"], "mock");
+            const body = req.postDataJSON();
+            policyWrites.push(body);
+            teamPolicy = { ...teamPolicy, ...body, team_id: teamId };
+            return r.fulfill({ json: teamPolicy });
+          }
+          return r.fulfill({ json: { ...teamPolicy, team_id: teamId } });
+        }
+        if (u.pathname.match(/^\/api\/admin\/teams\/[^/]+\/apply-hybrid-routing$/)) {
+          const req = r.request();
+          assert.equal(req.method(), "POST");
+          assert.equal(req.headers()["x-console-csrf"], "mock");
+          const teamId = u.pathname.split("/")[4];
+          const body = req.postDataJSON();
+          applyHybridCalls.push({ team: teamId, body });
+          const mode = body.failover_mode || hybridTemplate.failover_mode;
+          teamPolicy = { ...teamPolicy, hybrid_failover_mode: mode };
+          return r.fulfill({
+            json: {
+              team_id: teamId,
+              overseas_route_id: hybridTemplate.overseas_route_id,
+              domestic_route_id: hybridTemplate.domestic_route_id,
+              failover_mode: mode,
+              overseas_bound_count: 1,
+              domestic_bound_count: 1,
+              backup_bound_count: mode === "failover_to_backup" ? 1 : 0,
+              cleaned_backup_bindings: 0,
+            },
+          });
+        }
+        if (u.pathname === "/api/admin/hybrid-routing-template") {
+          const req = r.request();
+          if (req.method() === "PUT") {
+            assert.equal(req.headers()["x-console-csrf"], "mock");
+            const body = req.postDataJSON();
+            templateWrites.push(body);
+            hybridTemplate = { ...hybridTemplate, ...body, updated_at: created_at };
+            return r.fulfill({ json: hybridTemplate });
+          }
+          return r.fulfill({ json: hybridTemplate });
+        }
+        if (u.pathname === "/api/admin/catalog/siliconflow") {
+          return r.fulfill({
+            json: {
+              source: "live",
+              fetched_at: created_at,
+              currency: "CNY",
+              default_currency: "CNY",
+              group_key: "siliconflow",
+              error: null,
+              models: [
+                {
+                  public_model_id: "deepseek-v3.2",
+                  upstream_model_id: "Pro/deepseek-ai/DeepSeek-V3.2",
+                  display_name: "DeepSeek V3.2",
+                  family: "deepseek",
+                  supports_thinking: true,
+                  context_window: 128000,
+                  max_output_tokens: 8192,
+                  currency: "CNY",
+                  cost_cny_per_1m: [2000000, 0, 0, 8000000],
+                },
+                {
+                  public_model_id: "qwen3-235b",
+                  upstream_model_id: "Qwen/Qwen3-235B-A22B-Instruct-2507",
+                  display_name: "Qwen3 235B A22B",
+                  family: "qwen",
+                  supports_thinking: true,
+                  context_window: 128000,
+                  max_output_tokens: 8192,
+                  currency: "CNY",
+                  cost_cny_per_1m: [1500000, 0, 0, 6000000],
+                },
+                {
+                  public_model_id: "glm-4.6",
+                  upstream_model_id: "zai-org/GLM-4.6",
+                  display_name: "GLM-4.6",
+                  family: "glm",
+                  supports_thinking: true,
+                  context_window: 200000,
+                  max_output_tokens: 8192,
+                  currency: "CNY",
+                  cost_cny_per_1m: [1000000, 0, 0, 4000000],
+                },
+                {
+                  public_model_id: "kimi-k2",
+                  upstream_model_id: "moonshotai/Kimi-K2-Instruct",
+                  display_name: "Kimi K2 Instruct",
+                  family: "kimi",
+                  supports_thinking: false,
+                  context_window: 128000,
+                  max_output_tokens: 8192,
+                  currency: "CNY",
+                  cost_cny_per_1m: [1000000, 0, 0, 4000000],
+                },
+              ],
+            },
+          });
+        }
         if (u.pathname.match(/^\/api\/admin\/teams\/[^/]+\/bind-route$/)) {
           const req = r.request();
           assert.equal(req.method(), "POST");
@@ -558,7 +710,10 @@ function inspect() {
               const body = r.request().postDataJSON();
               pickerWrites.push({ resource, body });
               if (resource === "models") {
-                const id = body.id || "reg-" + registry.length;
+                const id =
+                  body.id ||
+                  "reg-" +
+                    (registry.filter((x) => /^reg-\d+$/.test(x.id)).length + 1);
                 registry = [
                   ...registry.filter((x) => x.id !== id),
                   { ...body, id },
@@ -605,6 +760,12 @@ function inspect() {
                   id: "cred-o",
                   endpoint_id: "ep-other",
                   key_hint: "sk-…wxyz",
+                  enabled: true,
+                },
+                {
+                  id: "cred-sf",
+                  endpoint_id: "ep-sf",
+                  key_hint: "sk-…sf01",
                   enabled: true,
                 },
               ],
@@ -1156,6 +1317,142 @@ function inspect() {
           bind_all_enabled_models: false,
         },
       });
+      await p
+        .locator(".toast")
+        .first()
+        .waitFor({ state: "hidden", timeout: 6000 });
+      // Global hybrid routing template card.
+      await nav(7).click();
+      await snap("nav7-hybrid");
+      const ht = p.locator(".ht-section");
+      await ht.getByText("全局混合路由模板", { exact: true }).waitFor();
+      assert.equal(await ht.locator("select").count(), 3);
+      assert.equal(await ht.locator("select").nth(0).inputValue(), "route-z");
+      assert.equal(await ht.locator("select").nth(1).inputValue(), "route-sf");
+      assert.equal(await ht.locator("select").nth(2).inputValue(), "strict_single");
+      assert.ok(
+        await ht
+          .locator(".ht-pool")
+          .nth(1)
+          .locator("label")
+          .filter({ hasText: "DeepSeek V3.2" })
+          .locator("input")
+          .isChecked(),
+      );
+      await ht.locator("select").nth(2).selectOption("failover_to_backup");
+      await button("保存全局模板").click();
+      await p.getByText("全局混合路由模板已保存", { exact: true }).waitFor();
+      assert.deepEqual(templateWrites.at(-1), {
+        overseas_route_id: "route-z",
+        domestic_route_id: "route-sf",
+        failover_mode: "failover_to_backup",
+        overseas_model_ids: [],
+        domestic_model_ids: ["deepseek-v3.2"],
+      });
+      // SiliconFlow official catalog picker with CNY one-click import.
+      const sf = p.locator(".sf-section");
+      await sf.getByText("硅基流动官方模型目录", { exact: true }).waitFor();
+      assert.ok((await sf.locator(".sf-status").innerText()).includes("实时目录"));
+      assert.equal(await sf.locator(".sf-vendor").count(), 4);
+      assert.equal(await sf.locator(".sf-row").count(), 4);
+      const qwen = sf.locator(".sf-row").filter({ hasText: "Qwen3 235B A22B" });
+      const qwenText = await qwen.innerText();
+      for (const part of [
+        "qwen3-235b",
+        "上游 Qwen/Qwen3-235B-A22B-Instruct-2507",
+        "¥1.50 / ¥6.00",
+        "CNY · 百万 Token",
+      ])
+        assert.ok(qwenText.includes(part), part);
+      assert.equal(await sf.locator(".sf-vendor").nth(1).locator("summary").innerText().then((x) => x.includes("通义千问 Qwen")), true);
+      await qwen.locator("input").check();
+      await p.waitForFunction(() => !document.querySelector(".sf-row input:disabled"));
+      assert.deepEqual(pickerWrites.at(-1), {
+        resource: "models",
+        body: {
+          public_model_id: "qwen3-235b",
+          upstream_model_id: "Qwen/Qwen3-235B-A22B-Instruct-2507",
+          display_name: "Qwen3 235B A22B",
+          supports_thinking: true,
+          group_key: "siliconflow",
+          context_window: 128000,
+          max_output_tokens: 8192,
+          cost_version: 1,
+          billing_version: 1,
+          currency: "CNY",
+          cost_rates: [1500000, 0, 0, 6000000],
+          billing_rates: [1500000, 0, 0, 6000000],
+          enabled: true,
+        },
+      });
+      assert.deepEqual(pickerPosts.at(-1), {
+        team: "one",
+        body: {
+          route_id: "route-sf",
+          model_ids: ["reg-2"],
+          bind_all_enabled_models: false,
+        },
+      });
+      assert.ok(await qwen.locator("input").isChecked());
+      await sf.locator(".sf-filters input[type=search]").fill("qwen");
+      assert.equal(await sf.locator(".sf-row").count(), 1);
+      await sf.locator(".sf-filters input[type=search]").fill("");
+      await sf.locator(".sf-only input").check();
+      assert.equal(await sf.locator(".sf-row").count(), 1);
+      await sf.locator(".sf-only input").uncheck();
+      assert.equal(await sf.locator(".sf-row").count(), 4);
+      // Organization reasoning-effort policy and one-click hybrid apply.
+      await nav(0).click();
+      await p.locator(".org-link").first().click();
+      const policyTitle = p.getByText("思考强度管控", { exact: true });
+      await policyTitle.waitFor();
+      await snap("org-policy");
+      const hideBox = p
+        .locator("label")
+        .filter({ hasText: "对组织内用户隐藏思考强度" })
+        .locator("input");
+      assert.equal(await hideBox.isChecked(), false);
+      const allowedLabels = ["Low", "Medium", "High", "XHigh", "Max"];
+      for (const level of allowedLabels) {
+        assert.ok(
+          await p
+            .locator(".model-check-grid label")
+            .filter({ hasText: level })
+            .locator("input")
+            .count(),
+        );
+      }
+      const defaultSel = p.locator(".card").filter({ hasText: "思考强度管控" }).locator("select");
+      assert.deepEqual(await defaultSel.first().locator("option").allTextContents(), [
+        "跟随模型默认",
+        ...allowedLabels,
+      ]);
+      const seg = p.locator(".seg-control button");
+      assert.deepEqual(await seg.allTextContents(), [
+        "严格单线隔离（仅硅基流动）",
+        "主备自动切换（硅基流动主，故障切 ZenMux 备）",
+      ]);
+      await hideBox.check();
+      await p.locator(".model-check-grid label").filter({ hasText: "Low" }).locator("input").check();
+      await p.locator(".model-check-grid label").filter({ hasText: "Medium" }).locator("input").check();
+      await defaultSel.first().selectOption("medium");
+      await seg.nth(1).click();
+      await button("保存策略").click();
+      await p.getByText("思考强度与切换策略已保存", { exact: true }).waitFor();
+      assert.deepEqual(policyWrites.at(-1), {
+        hide_reasoning_effort: true,
+        allowed_reasoning_efforts: ["low", "medium"],
+        default_reasoning_effort: "medium",
+        hybrid_failover_mode: "failover_to_backup",
+      });
+      await button("一键应用混合路由（海外 ZenMux + 国内硅基流动）").click();
+      await p.getByText(/已应用混合路由/).waitFor();
+      assert.deepEqual(applyHybridCalls.at(-1), { team: "one", body: {} });
+      assert.equal(
+        await p.locator(".seg-control button.active").innerText(),
+        "主备自动切换（硅基流动主，故障切 ZenMux 备）",
+      );
+      await snap("org-policy-saved");
       await p
         .locator(".toast")
         .first()

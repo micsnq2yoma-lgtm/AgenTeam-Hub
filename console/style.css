@@ -1306,6 +1306,125 @@ input::placeholder {
   font-size: 13px;
   overflow-wrap: anywhere;
 }
+/* SiliconFlow official model picker and hybrid routing template */
+.sf-section {
+  margin-top: 16px;
+}
+.sf-filters {
+  display: grid;
+  grid-template-columns: minmax(140px, 1fr) minmax(180px, 1.4fr) minmax(160px, 1.2fr) auto;
+  gap: 12px;
+  align-items: end;
+}
+.sf-filters .form-field {
+  min-width: 0;
+}
+.sf-only {
+  height: 36px;
+  white-space: nowrap;
+}
+.sf-status {
+  min-height: 24px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.sf-status .tag {
+  align-self: center;
+}
+.sf-card {
+  overflow: hidden;
+}
+.sf-vendor + .sf-vendor {
+  border-top: 1px solid var(--line);
+}
+.sf-vendor-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 16px;
+  font-weight: 700;
+  list-style: none;
+}
+.sf-vendor-head::-webkit-details-marker {
+  display: none;
+}
+.sf-vendor-head svg {
+  flex: none;
+  color: var(--ink-muted);
+  transition: transform 140ms var(--ease);
+}
+.sf-vendor[open] > .sf-vendor-head svg {
+  transform: rotate(90deg);
+}
+.sf-vendor-head:hover {
+  background: var(--hover-bg);
+}
+.sf-rows {
+  border-top: 1px solid var(--line);
+}
+.sf-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1.6fr) minmax(96px, auto) auto minmax(140px, 1fr);
+  gap: 12px;
+  align-items: center;
+  padding: 10px 16px;
+  cursor: pointer;
+  border-top: 1px solid var(--line);
+}
+.sf-row:first-child {
+  border-top: none;
+}
+.sf-row:hover {
+  background: var(--hover-bg);
+}
+.sf-check {
+  width: 16px;
+  height: 16px;
+  min-width: 0;
+  cursor: pointer;
+}
+.sf-main {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.sf-name {
+  overflow-wrap: anywhere;
+}
+.sf-id {
+  font-size: 12px;
+  color: var(--ink-muted);
+  font-family: ui-monospace, "SF Mono", "Cascadia Code", Consolas, monospace;
+  overflow-wrap: anywhere;
+}
+.sf-tag {
+  align-self: center;
+  white-space: nowrap;
+}
+.sf-limits,
+.sf-price {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.sf-price {
+  justify-items: end;
+  text-align: right;
+  font-size: 12px;
+}
+.sf-cny {
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.ht-section {
+  margin-top: 16px;
+}
+.ht-pools {
+  align-items: start;
+}
+.ht-pool > strong {
+  font-size: 13px;
+}
 .fx-live {
   display: grid;
   gap: 6px;
@@ -1326,6 +1445,18 @@ input::placeholder {
   }
   .zx-limits,
   .zx-price {
+    grid-column: 2 / -1;
+    justify-items: start;
+    text-align: left;
+  }
+  .sf-filters {
+    grid-template-columns: 1fr 1fr;
+  }
+  .sf-row {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+  }
+  .sf-limits,
+  .sf-price {
     grid-column: 2 / -1;
     justify-items: start;
     text-align: left;
