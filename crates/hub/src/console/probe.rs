@@ -227,14 +227,11 @@ pub(super) async fn test_credential(
         &key_nonce,
         &encrypted_api_key,
     );
-    let (outcome, secret) = match encrypted {
-        Ok(key) => {
-            let outcome = probe(&target, key.as_str()).await;
-            (outcome, key.as_str().to_owned())
-        }
+    let (outcome, key) = match encrypted {
+        Ok(key) => (probe(&target, key.as_str()).await, Some(key)),
         Err(_) => (
             Outcome::failed("密钥解密失败，无法读取该凭据".to_owned()),
-            String::new(),
+            None,
         ),
     };
     let mut conn = c.pool.acquire().await.map_err(db)?;
@@ -247,7 +244,8 @@ pub(super) async fn test_credential(
     .await
     .map_err(db)?;
     drop(conn);
-    Ok(Json(outcome.json(&secret)))
+    let secret = key.as_ref().map(|value| value.as_str()).unwrap_or("");
+    Ok(Json(outcome.json(secret)))
 }
 
 #[cfg(test)]
