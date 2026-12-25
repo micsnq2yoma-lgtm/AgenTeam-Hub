@@ -1928,13 +1928,21 @@ impl QuotaStore for MemoryStore {
 #[async_trait]
 impl LlmStore for MemoryStore {
     async fn llm_route(&self, team: Uuid, id: &str) -> StoreResult<Option<super::gateway::Route>> {
+        let mut routes = self.llm_routes(team, id).await?;
+        if routes.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(routes.remove(0)))
+        }
+    }
+    async fn llm_routes(&self, team: Uuid, id: &str) -> StoreResult<Vec<super::gateway::Route>> {
         let g = self.lock();
         let Some(m) = g
             .llm_models
             .iter()
             .find(|m| m.enabled && m.team_id == team && m.model_id == id)
         else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
         let Some(u) = g.llm_upstreams.iter().find(|u| {
             u.enabled
@@ -1943,9 +1951,9 @@ impl LlmStore for MemoryStore {
                 && u.vendor == m.vendor
                 && u.vendor != "zenmux"
         }) else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
-        Ok(Some(super::gateway::Route {
+        Ok(vec![super::gateway::Route {
             model: m.clone(),
             upstream: u.clone(),
             target: m.model_id.clone(),
@@ -1954,7 +1962,7 @@ impl LlmStore for MemoryStore {
             currency: "CNY".into(),
             cost_version: 0,
             billing_version: 0,
-        }))
+        }])
     }
     async fn llm_reserve(
         &self,
@@ -2063,6 +2071,10 @@ impl LlmStore for MemoryStore {
             sort_order: model.sort_order,
             prices: model.prices,
             enabled: model.enabled,
+            priority_rank: 0,
+            hide_reasoning_effort: None,
+            allowed_reasoning_efforts: None,
+            default_reasoning_effort: None,
         };
         g.llm_models
             .retain(|m| !(m.team_id == model.team_id && m.model_id == model.model_id));
@@ -2115,7 +2127,7 @@ impl LlmStore for MemoryStore {
         _now: DateTime<Utc>,
     ) -> StoreResult<()> {
         policy.validate()?;
-        self.lock().llm_policies.insert(team_id, *policy);
+        self.lock().llm_policies.insert(team_id, policy.clone());
         Ok(())
     }
 
@@ -2124,7 +2136,7 @@ impl LlmStore for MemoryStore {
             .lock()
             .llm_policies
             .get(&team_id)
-            .copied()
+            .cloned()
             .unwrap_or_default())
     }
 

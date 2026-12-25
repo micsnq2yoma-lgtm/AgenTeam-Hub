@@ -2562,6 +2562,16 @@ fn llm_model_from(row: &PgRow) -> StoreResult<LlmModelRow> {
             output_per_1m_micro: row.try_get("price_output_per_1m_micro")?,
         },
         enabled: row.try_get("enabled")?,
+        priority_rank: row.try_get::<i32, _>("priority_rank").unwrap_or(0),
+        hide_reasoning_effort: row
+            .try_get::<Option<bool>, _>("hide_reasoning_effort")
+            .unwrap_or(None),
+        allowed_reasoning_efforts: row
+            .try_get::<Option<Vec<String>>, _>("allowed_reasoning_efforts")
+            .unwrap_or(None),
+        default_reasoning_effort: row
+            .try_get::<Option<String>, _>("default_reasoning_effort")
+            .unwrap_or(None),
     })
 }
 
@@ -2577,6 +2587,43 @@ fn llm_upstream_from(row: &PgRow) -> StoreResult<LlmUpstreamRow> {
         encrypted_api_key: row.try_get("encrypted_api_key")?,
         key_hint: row.try_get("key_hint")?,
         enabled: row.try_get("enabled")?,
+    })
+}
+
+fn llm_route_from(row: &PgRow) -> StoreResult<super::gateway::Route> {
+    let m = llm_model_from(row)?;
+    let (owner, aad) = match row.try_get::<Option<Uuid>, _>("credential_id")? {
+        Some(id) => (
+            id,
+            format!(
+                "route-v2:{}:{}",
+                row.try_get::<Uuid, _>("endpoint_id")?,
+                m.base_url
+            ),
+        ),
+        None => (m.team_id, m.vendor.clone()),
+    };
+    let upstream = LlmUpstreamRow {
+        id: m.upstream_id,
+        team_id: owner,
+        vendor: aad,
+        protocol: m.protocol.clone(),
+        base_url: m.base_url.clone(),
+        key_version: row.try_get("key_version")?,
+        key_nonce: row.try_get("key_nonce")?,
+        encrypted_api_key: row.try_get("encrypted_api_key")?,
+        key_hint: String::new(),
+        enabled: true,
+    };
+    Ok(super::gateway::Route {
+        model: m,
+        upstream,
+        target: row.try_get("upstream_model_id")?,
+        group: row.try_get("group_key")?,
+        cost: super::gateway::prices(row.try_get("cost_rates")?)?,
+        currency: row.try_get("currency")?,
+        cost_version: row.try_get("cost_version")?,
+        billing_version: row.try_get("billing_version")?,
     })
 }
 
@@ -2604,49 +2651,62 @@ impl LlmStore for PgStore {
         team: Uuid,
         model: &str,
     ) -> StoreResult<Option<super::gateway::Route>> {
-        let selected=sqlx::query("SELECT m.*,coalesce(c.key_version,u.key_version) AS key_version,
- coalesce(c.key_nonce,u.key_nonce) AS key_nonce,coalesce(c.encrypted_api_key,u.encrypted_api_key) AS encrypted_api_key
+        let mut routes = self.llm_routes(team, model).await?;
+        if routes.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(routes.remove(0)))
+        }
+    }
+
+    async fn llm_routes(&self, team: Uuid, model: &str) -> StoreResult<Vec<super::gateway::Route>> {
+        const ROUTE_COLUMNS: &str =
+            "b.team_id, b.model_id, b.upstream_id, b.display_name, b.vendor, \
+            'anthropic'::text AS protocol, b.base_url, b.context_window, b.max_output_tokens, \
+            false AS supports_vision, b.supports_thinking, false AS is_default, \
+            0::smallint AS sort_order, b.billing_rates[1] AS price_input_per_1m_micro, \
+            b.billing_rates[2] AS price_cache_read_per_1m_micro, \
+            b.billing_rates[3] AS price_cache_write_per_1m_micro, \
+            b.billing_rates[4] AS price_output_per_1m_micro, true AS enabled, \
+            b.upstream_model_id, b.group_key, b.cost_version, b.billing_version, b.currency, \
+            b.cost_rates, b.billing_rates, b.endpoint_id, b.credential_id, b.priority_rank, \
+            b.hide_reasoning_effort, b.allowed_reasoning_efforts, b.default_reasoning_effort";
+        let sql = format!(
+            "SELECT {ROUTE_COLUMNS}, coalesce(c.key_version,u.key_version) AS key_version,
+ coalesce(c.key_nonce,u.key_nonce) AS key_nonce,
+ coalesce(c.encrypted_api_key,u.encrypted_api_key) AS encrypted_api_key
+ FROM llm_bound b LEFT JOIN llm_credentials c ON c.id=b.credential_id
+ LEFT JOIN team_llm_upstreams u ON b.credential_id IS NULL AND u.id=b.upstream_id AND u.team_id=b.team_id
+ WHERE b.team_id=$1 AND b.model_id=$2 AND b.active
+ AND EXISTS (SELECT 1 FROM llm_bound top WHERE top.team_id=$1 AND top.model_id=$2
+             AND top.priority=1 AND top.active)
+ ORDER BY b.priority, b.priority_rank, b.upstream_id"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(team)
+            .bind(model)
+            .fetch_all(&self.pool)
+            .await?;
+        if !rows.is_empty() {
+            return rows.iter().map(llm_route_from).collect();
+        }
+        let legacy = sqlx::query(
+            "SELECT m.*, coalesce(c.key_version,u.key_version) AS key_version,
+ coalesce(c.key_nonce,u.key_nonce) AS key_nonce,
+ coalesce(c.encrypted_api_key,u.encrypted_api_key) AS encrypted_api_key
  FROM llm_effective m LEFT JOIN llm_credentials c ON c.id=m.credential_id
  LEFT JOIN team_llm_upstreams u ON m.credential_id IS NULL AND u.id=m.upstream_id AND u.team_id=m.team_id
- WHERE m.team_id=$1 AND m.model_id=$2")
-.bind(team)
-.bind(model)
-.fetch_optional(&self.pool).await?;
-        let Some(row) = selected else { return Ok(None) };
-        let m = llm_model_from(&row)?;
-        let (owner, aad) = match row.try_get::<Option<Uuid>, _>("credential_id")? {
-            Some(id) => (
-                id,
-                format!(
-                    "route-v2:{}:{}",
-                    row.try_get::<Uuid, _>("endpoint_id")?,
-                    m.base_url
-                ),
-            ),
-            None => (team, m.vendor.clone()),
-        };
-        let upstream = LlmUpstreamRow {
-            id: m.upstream_id,
-            team_id: owner,
-            vendor: aad,
-            protocol: m.protocol.clone(),
-            base_url: m.base_url.clone(),
-            key_version: row.try_get("key_version")?,
-            key_nonce: row.try_get("key_nonce")?,
-            encrypted_api_key: row.try_get("encrypted_api_key")?,
-            key_hint: String::new(),
-            enabled: true,
-        };
-        Ok(Some(super::gateway::Route {
-            model: m,
-            upstream,
-            target: row.try_get("upstream_model_id")?,
-            group: row.try_get("group_key")?,
-            cost: super::gateway::prices(row.try_get("cost_rates")?)?,
-            currency: row.try_get("currency")?,
-            cost_version: row.try_get("cost_version")?,
-            billing_version: row.try_get("billing_version")?,
-        }))
+ WHERE m.team_id=$1 AND m.model_id=$2",
+        )
+        .bind(team)
+        .bind(model)
+        .fetch_optional(&self.pool)
+        .await?;
+        legacy
+            .as_ref()
+            .map(llm_route_from)
+            .transpose()
+            .map(|r| r.into_iter().collect())
     }
 
     async fn llm_put_upstream(&self, upstream: &NewLlmUpstream<'_>) -> StoreResult<Uuid> {
@@ -2833,12 +2893,17 @@ impl LlmStore for PgStore {
         let mut tx = self.pool.begin().await?;
         lock_active(&mut tx, team_id).await?;
         policy.validate()?;
+        let allowed = policy
+            .allowed_reasoning_efforts
+            .as_deref()
+            .and_then(crate::llm::effort::canonical_subset);
         sqlx::query(
             "INSERT INTO team_llm_policies
              (team_id, member_daily_cap_micro, member_monthly_cap_micro, team_daily_cap_micro,
               team_monthly_cap_micro, member_max_concurrent, member_rpm_limit,
-              require_device_pop, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+              require_device_pop, hide_reasoning_effort, allowed_reasoning_efforts,
+              default_reasoning_effort, hybrid_failover_mode, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
              ON CONFLICT (team_id) DO UPDATE SET
                  member_daily_cap_micro = EXCLUDED.member_daily_cap_micro,
                  member_monthly_cap_micro = EXCLUDED.member_monthly_cap_micro,
@@ -2847,6 +2912,10 @@ impl LlmStore for PgStore {
                  member_max_concurrent = EXCLUDED.member_max_concurrent,
                  member_rpm_limit = EXCLUDED.member_rpm_limit,
                  require_device_pop = EXCLUDED.require_device_pop,
+                 hide_reasoning_effort = EXCLUDED.hide_reasoning_effort,
+                 allowed_reasoning_efforts = EXCLUDED.allowed_reasoning_efforts,
+                 default_reasoning_effort = EXCLUDED.default_reasoning_effort,
+                 hybrid_failover_mode = EXCLUDED.hybrid_failover_mode,
                  updated_at = EXCLUDED.updated_at",
         )
         .bind(team_id)
@@ -2857,6 +2926,10 @@ impl LlmStore for PgStore {
         .bind(policy.member_max_concurrent)
         .bind(policy.member_rpm_limit)
         .bind(policy.require_device_pop)
+        .bind(policy.hide_reasoning_effort)
+        .bind(allowed)
+        .bind(policy.default_reasoning_effort.clone())
+        .bind(policy.hybrid_failover_mode.as_str())
         .bind(now)
         .execute(&mut *tx)
         .await?;
@@ -2868,7 +2941,8 @@ impl LlmStore for PgStore {
         let row = sqlx::query(
             "SELECT member_daily_cap_micro, member_monthly_cap_micro, team_daily_cap_micro,
                     team_monthly_cap_micro, member_max_concurrent, member_rpm_limit,
-                    require_device_pop
+                    require_device_pop, hide_reasoning_effort, allowed_reasoning_efforts,
+                    default_reasoning_effort, hybrid_failover_mode
              FROM team_llm_policies WHERE team_id = $1",
         )
         .bind(team_id)
@@ -2885,6 +2959,13 @@ impl LlmStore for PgStore {
             member_max_concurrent: row.try_get("member_max_concurrent")?,
             member_rpm_limit: row.try_get("member_rpm_limit")?,
             require_device_pop: row.try_get("require_device_pop")?,
+            hide_reasoning_effort: row.try_get("hide_reasoning_effort")?,
+            allowed_reasoning_efforts: row.try_get("allowed_reasoning_efforts")?,
+            default_reasoning_effort: row.try_get("default_reasoning_effort")?,
+            hybrid_failover_mode: super::llm::HybridFailoverMode::parse(
+                &row.try_get::<String, _>("hybrid_failover_mode")?,
+            )
+            .unwrap_or_default(),
         })
     }
 

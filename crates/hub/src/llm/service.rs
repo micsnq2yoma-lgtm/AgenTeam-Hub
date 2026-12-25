@@ -80,14 +80,53 @@ pub struct CatalogModel {
     pub supports_thinking: bool,
     pub is_default: bool,
     pub sort_order: i16,
+    pub hide_reasoning_effort: bool,
+    pub supported_reasoning_efforts: Option<Vec<String>>,
+    pub default_reasoning_effort: Option<String>,
 }
 
-impl From<&LlmModelRow> for CatalogModel {
-    fn from(model: &LlmModelRow) -> Self {
+/// Derive the public vendor label from the model family, never from the
+/// upstream endpoint vendor (which would leak the routing channel).
+pub fn model_family_vendor(model_id: &str, display_name: &str) -> String {
+    let hay = format!("{model_id} {display_name}").to_ascii_lowercase();
+    const FAMILIES: [(&str, &[&str]); 9] = [
+        ("anthropic", &["claude"]),
+        ("google", &["gemini", "gemma"]),
+        ("openai", &["gpt", "chatgpt", "openai", "o1-", "o3-", "o4-"]),
+        ("deepseek", &["deepseek"]),
+        ("qwen", &["qwen", "qwq"]),
+        ("glm", &["glm", "chatglm", "zhipu"]),
+        ("kimi", &["kimi", "moonshot"]),
+        ("minimax", &["minimax"]),
+        ("xai", &["grok", "xai"]),
+    ];
+    for (vendor, needles) in FAMILIES {
+        if needles.iter().any(|n| hay.contains(n)) {
+            return vendor.to_string();
+        }
+    }
+    String::new()
+}
+
+impl CatalogModel {
+    pub fn from_policy(model: &LlmModelRow, policy: &LlmPolicy) -> Self {
+        let hidden = model
+            .hide_reasoning_effort
+            .unwrap_or(policy.hide_reasoning_effort);
+        let allowed = model
+            .allowed_reasoning_efforts
+            .as_deref()
+            .or(policy.allowed_reasoning_efforts.as_deref())
+            .and_then(super::effort::canonical_subset);
+        let supported = if hidden { Some(Vec::new()) } else { allowed };
+        let default = model
+            .default_reasoning_effort
+            .clone()
+            .or_else(|| policy.default_reasoning_effort.clone());
         CatalogModel {
             model_id: model.model_id.clone(),
             display_name: model.display_name.clone(),
-            vendor: model.vendor.clone(),
+            vendor: model_family_vendor(&model.model_id, &model.display_name),
             protocol: model.protocol.clone(),
             context_window: model.context_window,
             max_output_tokens: model.max_output_tokens,
@@ -95,6 +134,9 @@ impl From<&LlmModelRow> for CatalogModel {
             supports_thinking: model.supports_thinking,
             is_default: model.is_default,
             sort_order: model.sort_order,
+            hide_reasoning_effort: hidden,
+            supported_reasoning_efforts: supported,
+            default_reasoning_effort: default,
         }
     }
 }
@@ -248,7 +290,11 @@ impl LlmGateway {
             name: org.org.name,
             joined_at: org.org.joined_at,
             quota: quota.to_view(day),
-            models: org.models.iter().map(CatalogModel::from).collect(),
+            models: org
+                .models
+                .iter()
+                .map(|m| CatalogModel::from_policy(m, &policy))
+                .collect(),
         })
     }
 

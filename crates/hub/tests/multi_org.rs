@@ -32,7 +32,7 @@ async fn postgres_route_and_budget_contract() -> anyhow::Result<()> {
  .bind(cred).bind(endpoint).bind(sealed.key_version).bind(sealed.nonce.as_slice()).bind(sealed.ciphertext).execute(pool).await?;
     for route in [shared, dedicated] {
         sqlx::raw_sql(&format!("INSERT INTO llm_routes VALUES('{route}','{endpoint}','{cred}','overseas_premium',true);
- INSERT INTO llm_model_bindings VALUES('{team}','{route}','{model}','overseas_premium',true);")).execute(pool).await?;
+ INSERT INTO llm_model_bindings(team_id,route_id,model,group_key,enabled) VALUES('{team}','{route}','{model}','overseas_premium',true);")).execute(pool).await?;
     }
     assert!(db.llm_user_catalog(user).await?.is_empty());
     assert!(db.llm_route(team, "public").await?.is_none());

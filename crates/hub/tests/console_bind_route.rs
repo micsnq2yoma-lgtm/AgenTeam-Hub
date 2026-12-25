@@ -301,7 +301,7 @@ async fn bind_route_is_atomic_idempotent_and_guarded() -> anyhow::Result<()> {
         .bind(route_dom)
         .execute(&pool)
         .await?;
-    sqlx::query("INSERT INTO llm_model_bindings VALUES($1,$2,$3,'domestic_default',true)")
+    sqlx::query("INSERT INTO llm_model_bindings(team_id,route_id,model,group_key,enabled) VALUES($1,$2,$3,'domestic_default',true)")
         .bind(fresh_team)
         .bind(route_dom)
         .bind(m_dom)

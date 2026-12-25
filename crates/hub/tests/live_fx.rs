@@ -476,7 +476,7 @@ async fn live_fx_endpoints_admission_and_settlement_contract() -> anyhow::Result
         .await?;
     sqlx::raw_sql(&format!(
         "INSERT INTO llm_routes VALUES('{route}','{endpoint}','{cred}','overseas_premium',true);
- INSERT INTO llm_model_bindings VALUES('{team}','{route}','{model}','overseas_premium',true);
+ INSERT INTO llm_model_bindings(team_id,route_id,model,group_key,enabled) VALUES('{team}','{route}','{model}','overseas_premium',true);
  INSERT INTO llm_team_route_grants VALUES('{team}','{route}',false,true);"
     ))
     .execute(&pool)

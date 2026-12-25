@@ -27,8 +27,34 @@ pub struct LlmPrices {
     pub output_per_1m_micro: i64,
 }
 
+/// How a domestic primary route may fall back to an overseas backup route.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HybridFailoverMode {
+    #[default]
+    StrictSingle,
+    FailoverToBackup,
+}
+
+impl HybridFailoverMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HybridFailoverMode::StrictSingle => "strict_single",
+            HybridFailoverMode::FailoverToBackup => "failover_to_backup",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "strict_single" => Some(HybridFailoverMode::StrictSingle),
+            "failover_to_backup" => Some(HybridFailoverMode::FailoverToBackup),
+            _ => None,
+        }
+    }
+}
+
 /// Quota and anti-abuse policy for one team. `None` means "no ceiling".
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LlmPolicy {
     pub member_daily_cap_micro: i64,
     pub member_monthly_cap_micro: Option<i64>,
@@ -37,6 +63,10 @@ pub struct LlmPolicy {
     pub member_max_concurrent: i16,
     pub member_rpm_limit: i16,
     pub require_device_pop: bool,
+    pub hide_reasoning_effort: bool,
+    pub allowed_reasoning_efforts: Option<Vec<String>>,
+    pub default_reasoning_effort: Option<String>,
+    pub hybrid_failover_mode: HybridFailoverMode,
 }
 
 impl Default for LlmPolicy {
@@ -49,6 +79,10 @@ impl Default for LlmPolicy {
             member_max_concurrent: DEFAULT_MEMBER_MAX_CONCURRENT,
             member_rpm_limit: DEFAULT_MEMBER_RPM_LIMIT,
             require_device_pop: true,
+            hide_reasoning_effort: false,
+            allowed_reasoning_efforts: None,
+            default_reasoning_effort: None,
+            hybrid_failover_mode: HybridFailoverMode::StrictSingle,
         }
     }
 }
@@ -72,6 +106,18 @@ impl LlmPolicy {
         anyhow::ensure!(
             (1..=600).contains(&self.member_rpm_limit),
             "member_rpm_limit must be 1..=600"
+        );
+        anyhow::ensure!(
+            self.allowed_reasoning_efforts
+                .as_deref()
+                .is_none_or(|v| crate::llm::effort::canonical_subset(v).is_some()),
+            "allowed_reasoning_efforts must be a non-empty subset of low/medium/high/xhigh/max"
+        );
+        anyhow::ensure!(
+            self.default_reasoning_effort
+                .as_deref()
+                .is_none_or(|v| crate::llm::effort::rank(v).is_some()),
+            "default_reasoning_effort must be one of low/medium/high/xhigh/max"
         );
         Ok(())
     }
@@ -165,6 +211,12 @@ pub struct LlmModelRow {
     pub sort_order: i16,
     pub prices: LlmPrices,
     pub enabled: bool,
+    /// Binding rank: smaller is preferred (primary = 1, backup = 2, legacy = 0).
+    pub priority_rank: i32,
+    /// Per-model overrides; `None` inherits the organization policy.
+    pub hide_reasoning_effort: Option<bool>,
+    pub allowed_reasoning_efforts: Option<Vec<String>>,
+    pub default_reasoning_effort: Option<String>,
 }
 
 /// A model about to be written. `upstream_id` is resolved by the caller.
@@ -233,6 +285,9 @@ pub trait LlmStore: Send + Sync {
         team: Uuid,
         model: &str,
     ) -> StoreResult<Option<super::gateway::Route>>;
+    /// Active routes for one public model ordered by preference (primary first,
+    /// then backup). Used by `failover_to_backup`.
+    async fn llm_routes(&self, team: Uuid, model: &str) -> StoreResult<Vec<super::gateway::Route>>;
     async fn llm_reserve(
         &self,
         req: &super::gateway::Admission<'_>,

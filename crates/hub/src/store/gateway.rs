@@ -36,7 +36,7 @@ pub struct Hold {
 
 impl Admission<'_> {
     pub fn limits(&self) -> Vec<(&'static str, NaiveDate, i64)> {
-        let p = self.policy;
+        let p = &self.policy;
         let mut v = vec![
             ("member", self.day, p.member_daily_cap_micro),
             ("org", self.day, p.team_daily_cap_micro),
