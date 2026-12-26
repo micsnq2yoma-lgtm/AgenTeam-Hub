@@ -1,16 +1,17 @@
 //! SiliconFlow (硅基流动) official model picker catalog.
 //!
-//! Prefers a configured, enabled SiliconFlow credential and the official
-//! `/v1/models?sub_type=chat` endpoint derived from that endpoint's base URL
-//! (or `HUB_SILICONFLOW_CATALOG_URL` when set); when a query-filtered request
-//! is rejected or empty it retries once against `/v1/models` and filters out
-//! non-chat models. When no credential exists or the fetch fails, returns a
+//! Fetches the full `/v1/models` catalog using either the explicitly requested
+//! route (`?route_id=...`) or the first enabled SiliconFlow credential, filters
+//! non-chat models with `NON_CHAT_KEYWORDS`, and merges with `/v1/models?sub_type=chat`
+//! when available so newly launched chat models without a `sub_type=chat` tag
+//! are never missed. When no credential exists or the fetch fails, returns a
 //! built-in hot domestic flagship fallback labeled `source: "fallback"` with a
-//! clear error message.
+//! clear, secret-free diagnostic message.
 
 use super::*;
+use axum::extract::Query;
 use chrono::Utc;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 const DEFAULT_BASE_URL: &str = "https://api.siliconflow.cn";
@@ -19,9 +20,9 @@ const MAX_BODY: usize = 16 * 1024 * 1024;
 
 /// Keywords that identify non-chat models (OCR, embeddings, rerankers,
 /// speech/audio, image/video generation, safety classifiers, …) in a
-/// `/v1/models` response. Applied to both the chat-filtered and the
-/// unfiltered endpoint so non-chat models never reach the chat catalog.
-const NON_CHAT_KEYWORDS: [&str; 27] = [
+/// `/v1/models` response. Applied to both the full and chat-filtered
+/// endpoints so non-chat models never reach the chat catalog.
+const NON_CHAT_KEYWORDS: [&str; 41] = [
     "embedding",
     "embed",
     "reranker",
@@ -32,6 +33,13 @@ const NON_CHAT_KEYWORDS: [&str; 27] = [
     "cosyvoice",
     "fish-speech",
     "indextts",
+    "chattts",
+    "melotts",
+    "f5-tts",
+    "kokoro",
+    "funasr",
+    "paraformer",
+    "tele-speech",
     "tts",
     "speech",
     "audio",
@@ -39,7 +47,15 @@ const NON_CHAT_KEYWORDS: [&str; 27] = [
     "music",
     "flux",
     "stable-diffusion",
+    "sdxl",
     "kolors",
+    "cogview",
+    "cogvideo",
+    "hunyuanvideo",
+    "ltx-video",
+    "mochi",
+    "seedream",
+    "seedance",
     "image",
     "video",
     "t2v",
@@ -48,8 +64,13 @@ const NON_CHAT_KEYWORDS: [&str; 27] = [
     "wan-ai",
     "ocr",
     "moderation",
-    "guard",
 ];
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct SiliconFlowQuery {
+    #[serde(default)]
+    pub route_id: Option<Uuid>,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SiliconFlowModel {
@@ -95,6 +116,12 @@ const OFFICIAL_METADATA: &[OfficialMeta] = &[
         cost_cny_per_1m: Some([4 * M, 400_000, 0, 6 * M]),
     },
     OfficialMeta {
+        tail: "deepseek-v3.2-exp",
+        context_window: 163_840,
+        max_output_tokens: 8_192,
+        cost_cny_per_1m: Some([2 * M, 400_000, 0, 3 * M]),
+    },
+    OfficialMeta {
         tail: "deepseek-v3.1-terminus",
         context_window: 163_840,
         max_output_tokens: 8_192,
@@ -119,6 +146,12 @@ const OFFICIAL_METADATA: &[OfficialMeta] = &[
         cost_cny_per_1m: Some([4 * M, 0, 0, 16 * M]),
     },
     OfficialMeta {
+        tail: "deepseek-r1-0528",
+        context_window: 163_840,
+        max_output_tokens: 8_192,
+        cost_cny_per_1m: Some([4 * M, 0, 0, 16 * M]),
+    },
+    OfficialMeta {
         tail: "deepseek-v4-pro",
         context_window: 1_049_000,
         max_output_tokens: 8_192,
@@ -138,10 +171,28 @@ const OFFICIAL_METADATA: &[OfficialMeta] = &[
         cost_cny_per_1m: Some([2_500_000, 0, 0, 10 * M]),
     },
     OfficialMeta {
+        tail: "qwen3-235b-a22b",
+        context_window: 131_072,
+        max_output_tokens: 8_192,
+        cost_cny_per_1m: Some([2_500_000, 0, 0, 10 * M]),
+    },
+    OfficialMeta {
         tail: "qwen3-32b",
         context_window: 131_072,
         max_output_tokens: 8_192,
         cost_cny_per_1m: Some([M, 0, 0, 4 * M]),
+    },
+    OfficialMeta {
+        tail: "qwen3-30b-a3b",
+        context_window: 131_072,
+        max_output_tokens: 8_192,
+        cost_cny_per_1m: Some([700_000, 0, 0, 2_800_000]),
+    },
+    OfficialMeta {
+        tail: "qwen3-14b",
+        context_window: 131_072,
+        max_output_tokens: 8_192,
+        cost_cny_per_1m: Some([500_000, 0, 0, 2 * M]),
     },
     OfficialMeta {
         tail: "qwen3-8b",
@@ -154,6 +205,42 @@ const OFFICIAL_METADATA: &[OfficialMeta] = &[
         context_window: 262_144,
         max_output_tokens: 8_192,
         cost_cny_per_1m: Some([4 * M, 0, 0, 16 * M]),
+    },
+    OfficialMeta {
+        tail: "qwen3-coder-30b-a3b-instruct",
+        context_window: 262_144,
+        max_output_tokens: 8_192,
+        cost_cny_per_1m: Some([700_000, 0, 0, 2_800_000]),
+    },
+    OfficialMeta {
+        tail: "qwen3.5-397b-a17b",
+        context_window: 262_144,
+        max_output_tokens: 8_192,
+        cost_cny_per_1m: None,
+    },
+    OfficialMeta {
+        tail: "qwen3.5-122b-a10b",
+        context_window: 262_144,
+        max_output_tokens: 8_192,
+        cost_cny_per_1m: None,
+    },
+    OfficialMeta {
+        tail: "qwen3.5-35b-a3b",
+        context_window: 262_144,
+        max_output_tokens: 8_192,
+        cost_cny_per_1m: None,
+    },
+    OfficialMeta {
+        tail: "qwen3.5-27b",
+        context_window: 262_144,
+        max_output_tokens: 8_192,
+        cost_cny_per_1m: None,
+    },
+    OfficialMeta {
+        tail: "qwen3.5-9b",
+        context_window: 262_144,
+        max_output_tokens: 8_192,
+        cost_cny_per_1m: None,
     },
     OfficialMeta {
         tail: "qwen3.5-4b",
@@ -173,6 +260,12 @@ const OFFICIAL_METADATA: &[OfficialMeta] = &[
         context_window: 204_800,
         max_output_tokens: 8_192,
         cost_cny_per_1m: Some([4 * M, 0, 0, 16 * M]),
+    },
+    OfficialMeta {
+        tail: "glm-4.5",
+        context_window: 131_072,
+        max_output_tokens: 8_192,
+        cost_cny_per_1m: Some([3_500_000, 0, 0, 14 * M]),
     },
     OfficialMeta {
         tail: "glm-4.5-air",
@@ -200,6 +293,18 @@ const OFFICIAL_METADATA: &[OfficialMeta] = &[
         cost_cny_per_1m: Some([4 * M, 0, 0, 16 * M]),
     },
     OfficialMeta {
+        tail: "kimi-k2-instruct-0905",
+        context_window: 262_144,
+        max_output_tokens: 8_192,
+        cost_cny_per_1m: Some([4 * M, 0, 0, 16 * M]),
+    },
+    OfficialMeta {
+        tail: "kimi-k2-thinking",
+        context_window: 262_144,
+        max_output_tokens: 8_192,
+        cost_cny_per_1m: Some([4 * M, 0, 0, 16 * M]),
+    },
+    OfficialMeta {
         tail: "kimi-k2.5",
         context_window: 262_144,
         max_output_tokens: 8_192,
@@ -223,6 +328,18 @@ const OFFICIAL_METADATA: &[OfficialMeta] = &[
         context_window: 204_800,
         max_output_tokens: 8_192,
         cost_cny_per_1m: Some([2_100_000, 0, 0, 8_400_000]),
+    },
+    OfficialMeta {
+        tail: "minimax-m2.1",
+        context_window: 204_800,
+        max_output_tokens: 8_192,
+        cost_cny_per_1m: None,
+    },
+    OfficialMeta {
+        tail: "minimax-m2",
+        context_window: 204_800,
+        max_output_tokens: 8_192,
+        cost_cny_per_1m: None,
     },
 ];
 
@@ -303,6 +420,7 @@ fn looks_thinking(haystack: &str) -> bool {
         "thinking",
         "deepseek-r1",
         "deepseek-v3",
+        "deepseek-v4",
         "qwen3",
         "qwq",
         "glm-4.5",
@@ -310,6 +428,8 @@ fn looks_thinking(haystack: &str) -> bool {
         "glm-4.7",
         "glm-5",
         "kimi-k2.5",
+        "kimi-k2.6",
+        "kimi-k2.7",
         "minimax-m2",
     ]
     .iter()
@@ -372,6 +492,9 @@ fn fallback_models() -> Vec<SiliconFlowModel> {
 fn is_non_chat_model(upstream: &str, display: &str) -> bool {
     let hay = format!("{upstream} {display}").to_ascii_lowercase();
     NON_CHAT_KEYWORDS.iter().any(|needle| hay.contains(needle))
+        || hay.contains("-guard")
+        || hay.contains("/guard")
+        || hay.contains("guard-")
 }
 
 fn parse_live_filtered(body: &[u8]) -> anyhow::Result<Vec<SiliconFlowModel>> {
@@ -503,7 +626,12 @@ fn families_json(models: &[SiliconFlowModel]) -> Vec<Value> {
         .collect()
 }
 
-fn catalog_json(source: &str, error: Option<String>, mut models: Vec<SiliconFlowModel>) -> Value {
+fn catalog_json(
+    source: &str,
+    error: Option<String>,
+    endpoint_hint: Option<String>,
+    mut models: Vec<SiliconFlowModel>,
+) -> Value {
     sort_models(&mut models);
     let families = families_json(&models);
     json!({
@@ -512,10 +640,34 @@ fn catalog_json(source: &str, error: Option<String>, mut models: Vec<SiliconFlow
         "currency": "CNY",
         "default_currency": "CNY",
         "group_key": "siliconflow",
+        "endpoint_hint": endpoint_hint,
         "error": error,
         "families": families,
         "models": models,
     })
+}
+
+/// Produce a safe, secret-free origin hint (`scheme://host[:port]`) for console diagnostics.
+fn sanitized_endpoint_hint(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    if let Ok(parsed) = reqwest::Url::parse(trimmed) {
+        if let Some(host) = parsed.host_str() {
+            return match parsed.port() {
+                Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+                None => format!("{}://{host}", parsed.scheme()),
+            };
+        }
+    }
+    DEFAULT_BASE_URL.to_string()
+}
+
+/// Ensure no part of the decrypted API key can ever leak into a diagnostic message.
+fn scrub_secret(msg: String, api_key: &str) -> String {
+    let key = api_key.trim();
+    if key.is_empty() {
+        return msg;
+    }
+    msg.replace(key, "[REDACTED]")
 }
 
 /// Normalize a configured SiliconFlow base URL into the prefix that serves
@@ -538,37 +690,76 @@ fn normalize_base_url(base_url: &str) -> String {
     }
 }
 
-/// Primary chat-filtered catalog URL and the unfiltered fallback URL.
+/// Primary full catalog URL (`/v1/models`) and the secondary chat-filtered URL
+/// (`/v1/models?sub_type=chat`). Querying the full `/v1/models` first avoids
+/// missing newly launched chat models that SiliconFlow has not tagged with
+/// `sub_type=chat` yet; merging with `sub_type=chat` ensures nothing is lost
+/// if an upstream proxy only populates one view.
 /// A non-empty `HUB_SILICONFLOW_CATALOG_URL` wins (tests point it at a mock).
 fn catalog_endpoints(override_url: Option<&str>, base_url: &str) -> (String, String) {
     if let Some(override_url) = override_url.map(str::trim).filter(|s| !s.is_empty()) {
-        let fallback = override_url
+        let base_override = override_url
             .split(['?', '#'])
             .next()
             .unwrap_or(override_url)
             .to_string();
-        return (override_url.to_string(), fallback);
+        if base_override != override_url {
+            return (base_override, override_url.to_string());
+        }
+        return (override_url.to_string(), override_url.to_string());
     }
     let base = normalize_base_url(base_url);
     (
-        format!("{base}/v1/models?sub_type=chat"),
         format!("{base}/v1/models"),
+        format!("{base}/v1/models?sub_type=chat"),
     )
 }
 
-fn status_error(code: u16) -> String {
+/// Merge two parsed SiliconFlow model lists by `upstream_model_id` (case-insensitive),
+/// preferring entries with richer metadata (known pricing or positive token limits).
+fn merge_catalog_models(
+    primary: Vec<SiliconFlowModel>,
+    secondary: Vec<SiliconFlowModel>,
+) -> Vec<SiliconFlowModel> {
+    let mut merged: Vec<SiliconFlowModel> = Vec::with_capacity(primary.len() + secondary.len());
+    for item in primary.into_iter().chain(secondary) {
+        if let Some(existing) = merged.iter_mut().find(|m| {
+            m.upstream_model_id
+                .eq_ignore_ascii_case(&item.upstream_model_id)
+        }) {
+            if !existing.pricing_known && item.pricing_known {
+                existing.pricing_known = true;
+                existing.cost_cny_per_1m = item.cost_cny_per_1m;
+            }
+            if existing.context_window == 0 && item.context_window > 0 {
+                existing.context_window = item.context_window;
+            }
+            if existing.max_output_tokens == 0 && item.max_output_tokens > 0 {
+                existing.max_output_tokens = item.max_output_tokens;
+            }
+            if !existing.supports_thinking && item.supports_thinking {
+                existing.supports_thinking = true;
+            }
+        } else {
+            merged.push(item);
+        }
+    }
+    merged
+}
+
+fn status_error(code: u16, endpoint_hint: &str) -> String {
     if code == 401 || code == 403 {
         format!(
-            "硅基流动官方目录返回 HTTP {code}（请检查 API Key 是否有效、前缀是否为硅基流动标准密钥，以及账户余额），当前显示内置兜底目录"
+            "硅基流动官方目录（{endpoint_hint}）返回 HTTP {code}（请检查 API Key 是否有效、前缀是否为硅基流动标准密钥，以及账户余额），当前显示内置兜底目录"
         )
     } else {
-        format!("硅基流动官方目录返回 HTTP {code}，已使用内置兜底目录")
+        format!("硅基流动官方目录（{endpoint_hint}）返回 HTTP {code}，已使用内置兜底目录")
     }
 }
 
 #[derive(Debug)]
 enum CatalogProbeError {
-    /// 4xx other than 401/403: the caller may retry the unfiltered endpoint.
+    /// 4xx other than 401/403: the caller may retry the secondary endpoint.
     ClientError(u16),
     /// Terminal failure, already formatted for the console.
     Fatal(String),
@@ -578,8 +769,12 @@ async fn request_models_body(
     url: &str,
     api_key: &str,
 ) -> std::result::Result<Vec<u8>, CatalogProbeError> {
+    let hint = sanitized_endpoint_hint(url);
     let parsed = crate::fx::validate_fetch_url(url).map_err(|err| {
-        CatalogProbeError::Fatal(format!("硅基流动目录地址无效（{err}），已使用内置兜底目录"))
+        CatalogProbeError::Fatal(scrub_secret(
+            format!("硅基流动目录地址无效（{hint}：{err}），已使用内置兜底目录"),
+            api_key,
+        ))
     })?;
     let response = crate::fx::shared_client()
         .get(parsed)
@@ -590,8 +785,9 @@ async fn request_models_body(
         .send()
         .await
         .map_err(|err| {
-            CatalogProbeError::Fatal(format!(
-                "请求硅基流动官方目录失败（{err}），已使用内置兜底目录"
+            CatalogProbeError::Fatal(scrub_secret(
+                format!("请求硅基流动官方目录失败（{hint}：{err}），已使用内置兜底目录"),
+                api_key,
             ))
         })?;
     let status = response.status();
@@ -600,25 +796,26 @@ async fn request_models_body(
         if (400..500).contains(&code) && code != 401 && code != 403 {
             return Err(CatalogProbeError::ClientError(code));
         }
-        return Err(CatalogProbeError::Fatal(status_error(code)));
+        return Err(CatalogProbeError::Fatal(status_error(code, &hint)));
     }
     if response
         .content_length()
         .is_some_and(|n| n as usize > MAX_BODY)
     {
-        return Err(CatalogProbeError::Fatal(
-            "硅基流动官方目录响应过大，已使用内置兜底目录".into(),
-        ));
+        return Err(CatalogProbeError::Fatal(format!(
+            "硅基流动官方目录（{hint}）响应过大，已使用内置兜底目录"
+        )));
     }
     let bytes = response.bytes().await.map_err(|err| {
-        CatalogProbeError::Fatal(format!(
-            "读取硅基流动官方目录失败（{err}），已使用内置兜底目录"
+        CatalogProbeError::Fatal(scrub_secret(
+            format!("读取硅基流动官方目录失败（{hint}：{err}），已使用内置兜底目录"),
+            api_key,
         ))
     })?;
     if bytes.len() > MAX_BODY {
-        return Err(CatalogProbeError::Fatal(
-            "硅基流动官方目录响应过大，已使用内置兜底目录".into(),
-        ));
+        return Err(CatalogProbeError::Fatal(format!(
+            "硅基流动官方目录（{hint}）响应过大，已使用内置兜底目录"
+        )));
     }
     Ok(bytes.to_vec())
 }
@@ -627,49 +824,141 @@ async fn probe_catalog(
     url: &str,
     api_key: &str,
 ) -> std::result::Result<Vec<SiliconFlowModel>, CatalogProbeError> {
+    let hint = sanitized_endpoint_hint(url);
     let bytes = request_models_body(url, api_key).await?;
     parse_live_filtered(&bytes).map_err(|err| {
-        CatalogProbeError::Fatal(format!(
-            "解析硅基流动官方目录失败（{err}），已使用内置兜底目录"
+        CatalogProbeError::Fatal(scrub_secret(
+            format!("解析硅基流动官方目录失败（{hint}：{err}），已使用内置兜底目录"),
+            api_key,
         ))
     })
 }
 
-async fn fetch_live(c: &C) -> std::result::Result<Vec<SiliconFlowModel>, String> {
-    let row = sqlx::query(
-        "SELECT c.id, c.endpoint_id, c.key_version, c.key_nonce, c.encrypted_api_key, e.base_url
-         FROM llm_credentials c JOIN llm_endpoints e ON e.id=c.endpoint_id
-         WHERE e.vendor='siliconflow' AND c.enabled AND e.enabled
-         ORDER BY c.id LIMIT 1",
-    )
-    .fetch_optional(&c.pool)
-    .await
-    .map_err(|_| "读取硅基流动凭据失败，已使用内置兜底目录".to_string())?;
-    let Some(row) = row else {
-        return Err("未配置已启用的硅基流动凭据，已使用内置兜底目录".into());
+async fn fetch_and_merge_catalog(
+    primary_url: &str,
+    secondary_url: &str,
+    api_key: &str,
+) -> std::result::Result<Vec<SiliconFlowModel>, String> {
+    let hint = sanitized_endpoint_hint(primary_url);
+    let primary_res = probe_catalog(primary_url, api_key).await;
+    match primary_res {
+        Ok(primary_models) if !primary_models.is_empty() => {
+            if secondary_url != primary_url {
+                if let Ok(secondary_models) = probe_catalog(secondary_url, api_key).await {
+                    if !secondary_models.is_empty() {
+                        return Ok(merge_catalog_models(primary_models, secondary_models));
+                    }
+                }
+            }
+            Ok(primary_models)
+        }
+        Ok(_) => {
+            if secondary_url == primary_url {
+                return Err(format!(
+                    "硅基流动官方目录（{hint}）为空，已使用内置兜底目录"
+                ));
+            }
+            match probe_catalog(secondary_url, api_key).await {
+                Ok(models) if !models.is_empty() => Ok(models),
+                Ok(_) => Err(format!(
+                    "硅基流动官方目录（{hint}）为空，已使用内置兜底目录"
+                )),
+                Err(CatalogProbeError::Fatal(err)) => Err(err),
+                Err(CatalogProbeError::ClientError(code)) => Err(status_error(code, &hint)),
+            }
+        }
+        Err(CatalogProbeError::Fatal(err)) => Err(err),
+        Err(CatalogProbeError::ClientError(code)) => {
+            if secondary_url == primary_url {
+                return Err(status_error(code, &hint));
+            }
+            match probe_catalog(secondary_url, api_key).await {
+                Ok(models) if !models.is_empty() => Ok(models),
+                Ok(_) => Err(status_error(code, &hint)),
+                Err(CatalogProbeError::Fatal(err)) => Err(err),
+                Err(CatalogProbeError::ClientError(c2)) => Err(status_error(c2, &hint)),
+            }
+        }
+    }
+}
+
+enum FetchLiveError {
+    /// Explicit `?route_id=` does not point to an enabled SiliconFlow route.
+    InvalidRoute,
+    /// Recoverable catalog fetch failure that degrades to the built-in fallback.
+    Fallback(String, Option<String>),
+}
+
+async fn fetch_live(
+    c: &C,
+    route_id: Option<Uuid>,
+) -> std::result::Result<(Vec<SiliconFlowModel>, String), FetchLiveError> {
+    let row = if let Some(rid) = route_id {
+        let found = sqlx::query(
+            "SELECT c.id, c.endpoint_id, c.key_version, c.key_nonce, c.encrypted_api_key, e.base_url
+             FROM llm_routes r
+             JOIN llm_credentials c ON c.id=r.credential_id
+             JOIN llm_endpoints e ON e.id=r.endpoint_id
+             WHERE r.id=$1 AND e.vendor='siliconflow' AND r.enabled AND c.enabled AND e.enabled
+             LIMIT 1",
+        )
+        .bind(rid)
+        .fetch_optional(&c.pool)
+        .await
+        .map_err(|_| {
+            FetchLiveError::Fallback("读取所选线路凭据失败，已使用内置兜底目录".to_string(), None)
+        })?;
+        match found {
+            Some(row) => row,
+            None => return Err(FetchLiveError::InvalidRoute),
+        }
+    } else {
+        let found = sqlx::query(
+            "SELECT c.id, c.endpoint_id, c.key_version, c.key_nonce, c.encrypted_api_key, e.base_url
+             FROM llm_credentials c JOIN llm_endpoints e ON e.id=c.endpoint_id
+             WHERE e.vendor='siliconflow' AND c.enabled AND e.enabled
+             ORDER BY c.id LIMIT 1",
+        )
+        .fetch_optional(&c.pool)
+        .await
+        .map_err(|_| {
+            FetchLiveError::Fallback("读取硅基流动凭据失败，已使用内置兜底目录".to_string(), None)
+        })?;
+        match found {
+            Some(row) => row,
+            None => {
+                return Err(FetchLiveError::Fallback(
+                    "未配置已启用的硅基流动凭据，已使用内置兜底目录".into(),
+                    None,
+                ));
+            }
+        }
     };
-    let credential_id: Uuid = row
-        .try_get("id")
-        .map_err(|_| "读取硅基流动凭据失败，已使用内置兜底目录".to_string())?;
-    let endpoint_id: Uuid = row
-        .try_get("endpoint_id")
-        .map_err(|_| "读取硅基流动凭据失败，已使用内置兜底目录".to_string())?;
-    let key_version: i16 = row
-        .try_get("key_version")
-        .map_err(|_| "读取硅基流动凭据失败，已使用内置兜底目录".to_string())?;
-    let key_nonce: Vec<u8> = row
-        .try_get("key_nonce")
-        .map_err(|_| "读取硅基流动凭据失败，已使用内置兜底目录".to_string())?;
-    let encrypted_api_key: Vec<u8> = row
-        .try_get("encrypted_api_key")
-        .map_err(|_| "读取硅基流动凭据失败，已使用内置兜底目录".to_string())?;
-    let base_url: String = row
-        .try_get("base_url")
-        .map_err(|_| "读取硅基流动凭据失败，已使用内置兜底目录".to_string())?;
-    let gateway = c
-        .gateway
-        .as_ref()
-        .ok_or_else(|| "模型网关未初始化，无法解密硅基流动凭据，已使用内置兜底目录".to_string())?;
+    let credential_id: Uuid = row.try_get("id").map_err(|_| {
+        FetchLiveError::Fallback("读取硅基流动凭据失败，已使用内置兜底目录".to_string(), None)
+    })?;
+    let endpoint_id: Uuid = row.try_get("endpoint_id").map_err(|_| {
+        FetchLiveError::Fallback("读取硅基流动凭据失败，已使用内置兜底目录".to_string(), None)
+    })?;
+    let key_version: i16 = row.try_get("key_version").map_err(|_| {
+        FetchLiveError::Fallback("读取硅基流动凭据失败，已使用内置兜底目录".to_string(), None)
+    })?;
+    let key_nonce: Vec<u8> = row.try_get("key_nonce").map_err(|_| {
+        FetchLiveError::Fallback("读取硅基流动凭据失败，已使用内置兜底目录".to_string(), None)
+    })?;
+    let encrypted_api_key: Vec<u8> = row.try_get("encrypted_api_key").map_err(|_| {
+        FetchLiveError::Fallback("读取硅基流动凭据失败，已使用内置兜底目录".to_string(), None)
+    })?;
+    let base_url: String = row.try_get("base_url").map_err(|_| {
+        FetchLiveError::Fallback("读取硅基流动凭据失败，已使用内置兜底目录".to_string(), None)
+    })?;
+    let hint = sanitized_endpoint_hint(&base_url);
+    let gateway = c.gateway.as_ref().ok_or_else(|| {
+        FetchLiveError::Fallback(
+            format!("模型网关未初始化，无法解密硅基流动凭据（{hint}），已使用内置兜底目录"),
+            Some(hint.clone()),
+        )
+    })?;
     let api_key = gateway
         .master()
         .decrypt(
@@ -679,34 +968,38 @@ async fn fetch_live(c: &C) -> std::result::Result<Vec<SiliconFlowModel>, String>
             &key_nonce,
             &encrypted_api_key,
         )
-        .map_err(|_| "硅基流动凭据解密失败，已使用内置兜底目录".to_string())?;
+        .map_err(|_| {
+            FetchLiveError::Fallback(
+                format!("硅基流动凭据解密失败（{hint}），已使用内置兜底目录"),
+                Some(hint.clone()),
+            )
+        })?;
     let env_override = std::env::var("HUB_SILICONFLOW_CATALOG_URL").ok();
-    let (primary_url, fallback_url) = catalog_endpoints(env_override.as_deref(), &base_url);
-    let primary_error = match probe_catalog(&primary_url, api_key.as_str()).await {
-        Ok(models) if !models.is_empty() => return Ok(models),
-        Ok(_) => "硅基流动官方目录为空，已使用内置兜底目录".to_string(),
-        Err(CatalogProbeError::Fatal(err)) => return Err(err),
-        Err(CatalogProbeError::ClientError(code)) => status_error(code),
-    };
-    // Without a distinct unfiltered URL there is nothing new to try.
-    if fallback_url == primary_url {
-        return Err(primary_error);
-    }
-    // The chat-filtered request was rejected or returned nothing: retry once
-    // against the unfiltered endpoint and drop non-chat models.
-    match probe_catalog(&fallback_url, api_key.as_str()).await {
-        Ok(models) if !models.is_empty() => Ok(models),
-        Ok(_) => Err(primary_error),
-        Err(CatalogProbeError::Fatal(err)) => Err(err),
-        Err(CatalogProbeError::ClientError(code)) => Err(status_error(code)),
+    let (primary_url, secondary_url) = catalog_endpoints(env_override.as_deref(), &base_url);
+    let effective_hint = sanitized_endpoint_hint(&primary_url);
+    match fetch_and_merge_catalog(&primary_url, &secondary_url, api_key.as_str()).await {
+        Ok(models) => Ok((models, effective_hint)),
+        Err(err) => Err(FetchLiveError::Fallback(
+            scrub_secret(err, api_key.as_str()),
+            Some(effective_hint),
+        )),
     }
 }
 
-/// `GET /api/admin/catalog/siliconflow`.
-pub(super) async fn siliconflow(State(c): State<C>) -> Result<Json<Value>> {
-    match fetch_live(&c).await {
-        Ok(models) => Ok(Json(catalog_json("live", None, models))),
-        Err(err) => Ok(Json(catalog_json("fallback", Some(err), fallback_models()))),
+/// `GET /api/admin/catalog/siliconflow` (optional `?route_id=<uuid>`).
+pub(super) async fn siliconflow(
+    State(c): State<C>,
+    Query(query): Query<SiliconFlowQuery>,
+) -> Result<Json<Value>> {
+    match fetch_live(&c, query.route_id).await {
+        Ok((models, hint)) => Ok(Json(catalog_json("live", None, Some(hint), models))),
+        Err(FetchLiveError::InvalidRoute) => Err(S::BAD_REQUEST),
+        Err(FetchLiveError::Fallback(err, hint)) => Ok(Json(catalog_json(
+            "fallback",
+            Some(err),
+            hint,
+            fallback_models(),
+        ))),
     }
 }
 
@@ -876,8 +1169,8 @@ mod tests {
         assert_eq!(
             catalog_endpoints(None, "https://api.siliconflow.cn/v1/messages"),
             (
-                "https://api.siliconflow.cn/v1/models?sub_type=chat".to_string(),
-                "https://api.siliconflow.cn/v1/models".to_string()
+                "https://api.siliconflow.cn/v1/models".to_string(),
+                "https://api.siliconflow.cn/v1/models?sub_type=chat".to_string()
             )
         );
         assert_eq!(
@@ -886,18 +1179,18 @@ mod tests {
                 "https://api.siliconflow.cn"
             ),
             (
-                "http://127.0.0.1:9/v1/models?type=text&sub_type=chat".to_string(),
-                "http://127.0.0.1:9/v1/models".to_string()
+                "http://127.0.0.1:9/v1/models".to_string(),
+                "http://127.0.0.1:9/v1/models?type=text&sub_type=chat".to_string()
             )
         );
         assert_eq!(
             catalog_endpoints(Some("  "), "https://api.siliconflow.cn/v1"),
             (
-                "https://api.siliconflow.cn/v1/models?sub_type=chat".to_string(),
-                "https://api.siliconflow.cn/v1/models".to_string()
+                "https://api.siliconflow.cn/v1/models".to_string(),
+                "https://api.siliconflow.cn/v1/models?sub_type=chat".to_string()
             )
         );
-        // An override without a query string yields no distinct retry URL.
+        // An override without a query string yields no distinct secondary URL.
         let (primary, fallback) = catalog_endpoints(
             Some("http://127.0.0.1:9/v1/models"),
             "https://api.siliconflow.cn",
@@ -1032,5 +1325,95 @@ mod tests {
             Err(CatalogProbeError::ClientError(_)) => panic!("5xx must not be retried"),
             Ok(_) => panic!("expected server error"),
         }
+    }
+
+    #[tokio::test]
+    async fn full_models_merges_with_chat_subset_without_missing_new_models_or_leaking_secrets() {
+        use axum::http::{StatusCode, Uri};
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::get;
+        use axum::Router;
+
+        async fn mock(uri: Uri) -> Response {
+            if uri.query().unwrap_or("").contains("sub_type=chat") {
+                // Simulate SiliconFlow tagging older models with sub_type=chat
+                // while omitting a brand-new untagged flagship model.
+                return (
+                    StatusCode::OK,
+                    axum::Json(json!({"data": [
+                        {"id": "Pro/deepseek-ai/DeepSeek-V3.2", "context_length": 163840},
+                        {"id": "moonshotai/Kimi-K2.5"}
+                    ]})),
+                )
+                    .into_response();
+            }
+            (
+                StatusCode::OK,
+                axum::Json(json!({"data": [
+                    {"id": "Pro/deepseek-ai/DeepSeek-V3.2"},
+                    {"id": "deepseek-ai/DeepSeek-V4-Untagged-Preview"},
+                    {"id": "Qwen/Qwen3.5-397B-A17B"},
+                    {"id": "deepseek-ai/DeepSeek-OCR"},
+                    {"id": "Qwen/Qwen3-Embedding-8B"},
+                    {"id": "THUDM/CogVideoX-5B"}
+                ]})),
+            )
+                .into_response()
+        }
+
+        let app = Router::new().route("/v1/models", get(mock));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let base = format!("http://{addr}");
+        let (primary, secondary) = catalog_endpoints(None, &base);
+        let merged = fetch_and_merge_catalog(&primary, &secondary, "sk-top-secret-key-999")
+            .await
+            .expect("merged catalog");
+        let ids: Vec<&str> = merged
+            .iter()
+            .map(|m| m.upstream_model_id.as_str())
+            .collect();
+        assert!(
+            ids.contains(&"deepseek-ai/DeepSeek-V4-Untagged-Preview"),
+            "brand-new untagged chat model from /v1/models must be preserved: {ids:?}"
+        );
+        assert!(
+            ids.contains(&"Qwen/Qwen3.5-397B-A17B"),
+            "new Qwen3.5 model must be preserved: {ids:?}"
+        );
+        assert!(
+            ids.contains(&"moonshotai/Kimi-K2.5"),
+            "chat-subset-only model must also be merged: {ids:?}"
+        );
+        assert_eq!(
+            ids.iter()
+                .filter(|&&id| id == "Pro/deepseek-ai/DeepSeek-V3.2")
+                .count(),
+            1,
+            "duplicate upstream ids must be deduplicated"
+        );
+        assert!(
+            ids.iter().all(|id| !id.contains("OCR")
+                && !id.contains("Embedding")
+                && !id.contains("CogVideo")),
+            "non-chat models must be filtered out: {ids:?}"
+        );
+
+        // Sanitized endpoint hint never retains query params or userinfo;
+        // scrub_secret strips any accidental key echo.
+        assert_eq!(
+            sanitized_endpoint_hint("https://user:sk-leak@api.siliconflow.cn/v1/models?token=abc"),
+            "https://api.siliconflow.cn"
+        );
+        assert_eq!(
+            scrub_secret(
+                "err sk-top-secret-key-999 failed".into(),
+                "sk-top-secret-key-999"
+            ),
+            "err [REDACTED] failed"
+        );
     }
 }

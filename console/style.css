@@ -1568,6 +1568,17 @@ input::placeholder {
   font-size: 13px;
   overflow-wrap: anywhere;
 }
+.sf-drawer-hint {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface-subtle, var(--hover-bg));
+  gap: 4px;
+}
+.sf-drawer-hint strong {
+  font-size: 13px;
+  color: var(--ink);
+}
 .ht-section {
   margin-top: 16px;
 }

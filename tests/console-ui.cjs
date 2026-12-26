@@ -202,6 +202,7 @@ function inspect() {
         catalogHits = 0,
         orCatalogHits = 0,
         sfCatalogHits = 0,
+        sfCatalogRouteIds = [],
         sfCatalogMode = "live",
         fxRefreshes = 0,
         fxSyncs = 0;
@@ -326,6 +327,13 @@ function inspect() {
           enabled: true,
         },
         {
+          id: "route-sf-2",
+          endpoint_id: "ep-sf",
+          credential_id: "cred-sf-2",
+          group_key: "siliconflow",
+          enabled: true,
+        },
+        {
           id: "route-or",
           endpoint_id: "ep-or",
           credential_id: "cred-or",
@@ -384,6 +392,12 @@ function inspect() {
           id: "cred-sf",
           endpoint_id: "ep-sf",
           key_hint: "sk-…sf01",
+          enabled: true,
+        },
+        {
+          id: "cred-sf-2",
+          endpoint_id: "ep-sf",
+          key_hint: "sk-…sf02",
           enabled: true,
         },
         {
@@ -722,6 +736,7 @@ function inspect() {
         }
         if (u.pathname === "/api/admin/catalog/siliconflow") {
           sfCatalogHits++;
+          sfCatalogRouteIds.push(u.searchParams.get("route_id") || "");
           const common = {
             currency: "CNY",
             is_pro: false,
@@ -789,6 +804,18 @@ function inspect() {
               max_output_tokens: 0,
               cost_cny_per_1m: [0, 0, 0, 0],
             },
+            {
+              ...common,
+              public_model_id: "free-community-7b",
+              upstream_model_id: "acme/Free-Community-7B",
+              display_name: "Free Community 7B",
+              family: "other",
+              supports_thinking: false,
+              pricing_known: false,
+              context_window: 0,
+              max_output_tokens: 0,
+              cost_cny_per_1m: [0, 0, 0, 0],
+            },
           ];
           if (sfCatalogMode === "fallback")
             return r.fulfill({
@@ -798,7 +825,9 @@ function inspect() {
                 currency: "CNY",
                 default_currency: "CNY",
                 group_key: "siliconflow",
-                error: "上游暂不可用，当前显示内置后备目录",
+                endpoint_hint: "https://api.siliconflow.cn",
+                error:
+                  "硅基流动官方目录（https://api.siliconflow.cn）返回 HTTP 401（请检查 API Key 是否有效），当前显示内置兜底目录",
                 models: [liveModels[0], liveModels[1]],
               },
             });
@@ -809,6 +838,7 @@ function inspect() {
               currency: "CNY",
               default_currency: "CNY",
               group_key: "siliconflow",
+              endpoint_hint: "https://api.siliconflow.cn",
               error: null,
               models: liveModels,
             },
@@ -1862,16 +1892,25 @@ function inspect() {
       await nav(7).click();
       await p.getByRole("tab", { name: "全局混合路由模板", exact: true }).click();
       await assertTemplateRestored("page");
-      // SiliconFlow official catalog picker with CNY one-click import.
+      // SiliconFlow official catalog picker with CNY one-click import,
+      // inline pricing drawer, custom model addition, and route-scoped refresh.
       await p
         .getByRole("tab", { name: "硅基流动", exact: true })
         .click();
       await snap("nav7-siliconflow");
       const sf = p.locator(".sf-section");
       await sf.getByText("硅基流动官方模型目录", { exact: true }).waitFor();
-      assert.ok((await sf.locator(".sf-status").innerText()).includes("实时目录"));
+      const sfStatusText = await sf.locator(".sf-status").innerText();
+      assert.ok(sfStatusText.includes("实时目录（共 7 个模型）"), sfStatusText);
+      assert.ok(sfStatusText.includes("https://api.siliconflow.cn"), sfStatusText);
+      assert.equal(sfCatalogRouteIds.at(-1), "route-sf");
+      // P1-1: non-SiliconFlow routes (e.g. route-dom on anthropic) must NOT appear in the SF route selector.
+      const sfRouteOptionValues = await sf
+        .locator(".sf-route option")
+        .evaluateAll((opts) => opts.map((o) => o.value));
+      assert.deepEqual(sfRouteOptionValues, ["route-sf", "route-sf-2"]);
       assert.equal(await sf.locator(".sf-vendor").count(), 5);
-      assert.equal(await sf.locator(".sf-row").count(), 6);
+      assert.equal(await sf.locator(".sf-row").count(), 7);
       // Non-chat models (OCR, embeddings, rerankers, speech, image/video) are
       // filtered out of the chat catalog.
       assert.equal(
@@ -1902,35 +1941,111 @@ function inspect() {
         for (const part of ["¥4.00 / ¥6.00", "CNY · 百万 Token"])
           assert.ok(text.includes(part), part);
       }
-      // Unknown-pricing models never render fake zeros and cannot be enabled.
-      const unknownRow = sf.locator(".sf-row.sf-row-unknown");
+      // 1) Unknown-pricing model: clicking opens inline pricing drawer instead of hard-failing.
+      const unknownRow = sf
+        .locator(".sf-row.sf-row-unknown")
+        .filter({ hasText: "Future Mystery 9B" });
       assert.equal(await unknownRow.count(), 1);
       const unknownText = await unknownRow.innerText();
       for (const part of [
         "Future Mystery 9B",
         "future-mystery-9b",
         "待填定价",
-        "官方未公布",
+        "勾选就地填价",
         "上下文 —",
         "输出 —",
       ])
         assert.ok(unknownText.includes(part), part);
       const writesBeforeUnknown = pickerWrites.length;
       await unknownRow.locator("input").click();
-      const unknownToast = p.locator(".toast-error", {
-        hasText: "该模型暂无官方公布定价，请先在「模型目录与定价」手动填写价格后再启用",
-      });
-      await unknownToast.waitFor();
-      const tabsBox = await p.locator(".picker-tabs").boundingBox();
-      const unknownToastBox = await unknownToast.boundingBox();
-      assert.ok(
-        unknownToastBox.y >= tabsBox.y + tabsBox.height,
-        "toast does not cover picker tabs",
-      );
-      assert.equal(await unknownRow.locator("input").isChecked(), false);
+      const drawerEl = p.locator("dialog[open]");
+      await drawerEl.getByRole("heading", { name: "填价并启用模型" }).waitFor();
+      await snap("nav7-sf-inline-price-drawer");
+      // Submitting all-zero without checking "确认免费模型 ¥0" is blocked inside drawer output.
+      await drawerEl.getByRole("button", { name: "填价并启用" }).click();
+      await drawerEl
+        .locator("output")
+        .getByText("请填写至少一项单价，或勾选「确认免费模型 ¥0」")
+        .waitFor();
       assert.equal(pickerWrites.length, writesBeforeUnknown);
-      await unknownToast.locator(".toast-close").click();
-      await unknownToast.waitFor({ state: "detached" });
+      // Fill real CNY rates and confirm -> registers, binds, and immediately shows real price.
+      const priceInputs = drawerEl.locator(".price-grid-4 input");
+      await priceInputs.nth(0).fill("2.5");
+      await priceInputs.nth(3).fill("10");
+      await drawerEl.getByRole("button", { name: "填价并启用" }).click();
+      await drawerEl.waitFor({ state: "detached" });
+      const mysteryRowAfter = sf
+        .locator(".sf-row")
+        .filter({ hasText: "Future Mystery 9B" });
+      await mysteryRowAfter.locator("input:checked").waitFor();
+      const mysteryAfterText = await mysteryRowAfter.innerText();
+      assert.ok(mysteryAfterText.includes("¥2.50 / ¥10.00"), mysteryAfterText);
+      assert.ok(!mysteryAfterText.includes("待填定价"), mysteryAfterText);
+      // 2) Unknown-pricing free model: explicit "确认免费模型 ¥0" enables with zero rates.
+      const freeRow = sf
+        .locator(".sf-row.sf-row-unknown")
+        .filter({ hasText: "Free Community 7B" });
+      await freeRow.locator("input").click();
+      await drawerEl.getByRole("heading", { name: "填价并启用模型" }).waitFor();
+      await drawerEl.getByLabel("确认免费模型 ¥0").check();
+      await drawerEl.getByRole("button", { name: "填价并启用" }).click();
+      await drawerEl.waitFor({ state: "detached" });
+      const freeRowAfter = sf
+        .locator(".sf-row")
+        .filter({ hasText: "Free Community 7B" });
+      await freeRowAfter.locator("input:checked").waitFor();
+      assert.ok((await freeRowAfter.innerText()).includes("免费"));
+      const freeReg = registry.find((x) => x.public_model_id === "free-community-7b");
+      assert.ok(freeReg);
+      assert.deepEqual(freeReg.cost_rates, [0, 0, 0, 0]);
+      // 3) "+ 手动添加模型" custom model drawer -> auto-derives ids, saves, binds, and shows in 模型目录与定价.
+      await sf.getByRole("button", { name: "手动添加模型" }).click();
+      await drawerEl.getByRole("heading", { name: "手动添加硅基流动模型" }).waitFor();
+      await drawerEl.getByLabel("上游模型 ID").fill("Pro/deepseek-ai/DeepSeek-V4-Custom");
+      assert.equal(
+        await drawerEl.getByLabel("公开模型 ID").inputValue(),
+        "pro-deepseek-v4-custom",
+      );
+      assert.equal(
+        await drawerEl.getByLabel("显示名称").inputValue(),
+        "DeepSeek-V4-Custom",
+      );
+      assert.equal(await drawerEl.getByLabel("支持推理").isChecked(), true);
+      const customPriceInputs = drawerEl.locator(".price-grid-4 input");
+      await customPriceInputs.nth(0).fill("8");
+      await customPriceInputs.nth(3).fill("24");
+      await snap("nav7-sf-custom-add-drawer");
+      await drawerEl.getByRole("button", { name: "添加并启用" }).click();
+      await drawerEl.waitFor({ state: "detached" });
+      const customRow = sf
+        .locator(".sf-row")
+        .filter({ hasText: "pro-deepseek-v4-custom" });
+      await customRow.locator("input:checked").waitFor();
+      assert.ok((await customRow.innerText()).includes("¥8.00 / ¥24.00"));
+      // Verify custom model appears immediately under 模型目录与定价 -> siliconflow and preset drawer shows clear context.
+      await nav(2).click();
+      const sfCatalogCard = p
+        .locator(".upstream-card")
+        .filter({ hasText: "siliconflow" })
+        .first();
+      await sfCatalogCard.getByText("pro-deepseek-v4-custom").waitFor();
+      await snap("nav2-models-sf-added");
+      await sfCatalogCard.getByRole("button", { name: "在此上游新增模型" }).click();
+      await drawerEl.getByText(/目标上游：siliconflow/).waitFor();
+      await drawerEl.getByRole("button", { name: "关闭" }).click();
+      await drawerEl.waitFor({ state: "detached" });
+      await nav(7).click();
+      await p.getByRole("tab", { name: "硅基流动", exact: true }).click();
+      await sf.getByText("硅基流动官方模型目录", { exact: true }).waitFor();
+      // P1-2: manually added custom model MUST remain visible & enabled after leaving and returning to the tab.
+      const customAfterReturn = sf
+        .locator(".sf-row")
+        .filter({ hasText: "pro-deepseek-v4-custom" });
+      await customAfterReturn.locator("input:checked").waitFor();
+      assert.ok((await customAfterReturn.innerText()).includes("¥8.00 / ¥24.00"));
+      assert.ok(
+        (await sf.locator(".sf-status").innerText()).includes("实时目录（共 8 个模型）"),
+      );
       const qwen = sf.locator(".sf-row").filter({ hasText: "Qwen3 235B A22B" });
       const qwenText = await qwen.innerText();
       for (const part of [
@@ -1944,7 +2059,8 @@ function inspect() {
       assert.equal(await sf.locator(".sf-vendor").nth(1).locator("summary").innerText().then((x) => x.includes("通义千问 Qwen")), true);
       await qwen.locator("input").check();
       await p.waitForFunction(() => !document.querySelector(".sf-row input:disabled"));
-      assert.deepEqual(pickerWrites.at(-1), {
+      const qwenModelWrite = pickerWrites.findLast((w) => w.resource === "models");
+      assert.deepEqual(qwenModelWrite, {
         resource: "models",
         body: {
           public_model_id: "qwen3-235b-a22b-instruct-2507",
@@ -1962,36 +2078,28 @@ function inspect() {
           enabled: true,
         },
       });
-      assert.deepEqual(pickerPosts.at(-1), {
-        team: "one",
-        body: {
-          route_id: "route-sf",
-          model_ids: ["reg-2"],
-          bind_all_enabled_models: false,
-        },
-      });
       assert.ok(await qwen.locator("input").isChecked());
       const postsAfterQwen = pickerPosts.length;
       // Enabling the Pro and standard variants registers separate models and
       // binds each without overwriting the other.
       await proDs.locator("input").check();
       await p.waitForFunction(() => !document.querySelector(".sf-row input:disabled"));
+      const proReg = registry.find((m) => m.public_model_id === "pro-deepseek-v3.2");
+      assert.ok(proReg);
+      assert.equal(proReg.upstream_model_id, "Pro/deepseek-ai/DeepSeek-V3.2");
+      assert.equal(proReg.display_name, "DeepSeek V3.2 · Pro");
       assert.deepEqual(pickerWrites.at(-1), {
         resource: "bindings",
         body: {
           team_id: "one",
           route_id: "route-sf",
-          model: "reg-3",
+          model: proReg.id,
           group_key: "siliconflow",
           enabled: true,
         },
       });
       assert.equal(pickerPosts.length, postsAfterQwen);
       const postsAfterPro = pickerPosts.length;
-      const proReg = registry.find((m) => m.id === "reg-3");
-      assert.equal(proReg.public_model_id, "pro-deepseek-v3.2");
-      assert.equal(proReg.upstream_model_id, "Pro/deepseek-ai/DeepSeek-V3.2");
-      assert.equal(proReg.display_name, "DeepSeek V3.2 · Pro");
       await stdDs.locator("input").check();
       await p.waitForFunction(() => !document.querySelector(".sf-row input:disabled"));
       assert.deepEqual(pickerWrites.at(-1), {
@@ -2007,26 +2115,41 @@ function inspect() {
       assert.ok(await proDs.locator("input").isChecked());
       assert.ok(await stdDs.locator("input").isChecked());
       assert.equal(pickerPosts.length, postsAfterPro);
-      assert.notEqual(
-        registry.find((m) => m.id === "reg-3").public_model_id,
-        registry.find((m) => m.id === "reg-sf").public_model_id,
-      );
+      assert.notEqual(proReg.public_model_id, "deepseek-v3.2");
       await sf.locator(".sf-filters input[type=search]").fill("qwen");
       assert.equal(await sf.locator(".sf-row").count(), 1);
       await sf.locator(".sf-filters input[type=search]").fill("");
       await sf.locator(".sf-only input").check();
-      assert.equal(await sf.locator(".sf-row").count(), 3);
-      await sf.locator(".sf-only input").uncheck();
       assert.equal(await sf.locator(".sf-row").count(), 6);
+      await sf.locator(".sf-only input").uncheck();
+      assert.equal(await sf.locator(".sf-row").count(), 8);
+      // 4) Switching between SiliconFlow routes triggers route-scoped live refresh (`?route_id=...`)
+      // and keeps manually added custom models visible after switching back.
+      const hitsBeforeRouteSwitch = sfCatalogHits;
+      await sf.locator(".sf-route").selectOption("route-sf-2");
+      await p.waitForFunction(() => !document.querySelector(".sf-status .tag")?.textContent?.includes("加载中"));
+      assert.ok(sfCatalogHits > hitsBeforeRouteSwitch);
+      assert.equal(sfCatalogRouteIds.at(-1), "route-sf-2");
+      await sf.locator(".sf-route").selectOption("route-sf");
+      await p.waitForFunction(() => !document.querySelector(".sf-status .tag")?.textContent?.includes("加载中"));
+      assert.equal(sfCatalogRouteIds.at(-1), "route-sf");
+      assert.equal(
+        await sf.locator(".sf-row").filter({ hasText: "pro-deepseek-v4-custom" }).locator("input:checked").count(),
+        1,
+      );
       // Refreshing the live directory and the built-in fallback keep real
-      // prices and never fabricate zeros.
+      // prices, preserve custom models, and expose clear diagnostics without leaking secrets.
       const hitsBeforeRefresh = sfCatalogHits;
       await button("刷新硅基流动目录").click();
       const refreshToast = p.locator(".toast-success", {
-        hasText: "硅基流动目录已刷新",
+        hasText: "硅基流动目录已刷新（共 8 个模型）",
       });
       await refreshToast.waitFor();
       assert.ok(sfCatalogHits > hitsBeforeRefresh);
+      assert.equal(
+        await sf.locator(".sf-row").filter({ hasText: "pro-deepseek-v4-custom" }).locator("input:checked").count(),
+        1,
+      );
       const refreshTabsBox = await p.locator(".picker-tabs").boundingBox();
       const refreshToastBox = await refreshToast.boundingBox();
       assert.ok(
@@ -2039,15 +2162,23 @@ function inspect() {
       await button("刷新硅基流动目录").click();
       await sf
         .locator(".sf-status")
-        .getByText("内置后备目录", { exact: true })
+        .getByText("兜底目录（共 6 个模型）", { exact: true })
         .waitFor();
-      assert.equal(await sf.locator(".sf-row").count(), 2);
+      assert.equal(await sf.locator(".sf-row").count(), 6);
+      assert.equal(
+        await sf.locator(".sf-row").filter({ hasText: "pro-deepseek-v4-custom" }).locator("input:checked").count(),
+        1,
+      );
       const fallbackRowsText = (
         await sf.locator(".sf-row").allInnerTexts()
       ).join("\n");
       assert.ok(!fallbackRowsText.includes("¥0.00"));
       assert.ok(fallbackRowsText.includes("¥4.00 / ¥6.00"));
-      await sf.getByText("上游暂不可用，当前显示内置后备目录", { exact: true }).waitFor();
+      await sf
+        .getByText(/HTTP 401.*当前显示内置兜底目录/)
+        .waitFor();
+      assert.ok(!(await sf.locator(".sf-status").innerText()).includes("sk-"));
+      await snap("nav7-sf-fallback-diagnostic");
       await p.locator(".toast").first().waitFor({ state: "hidden", timeout: 6000 });
       sfCatalogMode = "live";
       // OpenRouter official catalog picker with USD + live CNY one-click import.
@@ -2102,11 +2233,15 @@ function inspect() {
           enabled: true,
         },
       });
+      const llamaReg = registry.find(
+        (m) => m.public_model_id === "meta-llama/llama-4-maverick",
+      );
+      assert.ok(llamaReg);
       assert.deepEqual(pickerPosts.at(-1), {
         team: "one",
         body: {
           route_id: "route-or",
-          model_ids: ["reg-4"],
+          model_ids: [llamaReg.id],
           bind_all_enabled_models: false,
         },
       });
@@ -2120,7 +2255,7 @@ function inspect() {
         body: {
           team_id: "one",
           route_id: "route-or",
-          model: "reg-4",
+          model: llamaReg.id,
           group_key: "openrouter",
           enabled: false,
         },
@@ -2557,10 +2692,10 @@ function inspect() {
       await snap("models-grouped");
       const filterBtns = p.locator(".upstream-filter-bar .upstream-filter");
       assert.deepEqual(await filterBtns.allTextContents(), [
-        "全部上游 (8)",
+        "全部上游 (11)",
         "anthropic (2)",
         "openrouter (2)",
-        "siliconflow (3)",
+        "siliconflow (6)",
         "zenmux (2)",
         "未绑定上游 (1)",
       ]);
@@ -2593,7 +2728,7 @@ function inspect() {
       // Filter to a single upstream and verify shortcut prefill.
       await p
         .locator(".upstream-filter-bar")
-        .getByRole("button", { name: "siliconflow (3)", exact: true })
+        .getByRole("button", { name: "siliconflow (6)", exact: true })
         .click();
       assert.equal(await p.locator(".upstream-card").count(), 1);
       assert.equal(
@@ -2611,7 +2746,13 @@ function inspect() {
         "DeepSeek V3.2 · Pro",
         "pro-deepseek-v3.2",
         "DeepSeek V3.2",
-        "3 个模型",
+        "Future Mystery 9B",
+        "Free Community 7B",
+        "0 / 0 / 0 / 0（免费）",
+        "DeepSeek-V4-Custom",
+        "pro-deepseek-v4-custom",
+        "8 / 0 / 0 / 24",
+        "6 个模型",
       ])
         assert.ok(sfSectionText.includes(part), part);
       assert.ok(sfSectionText.includes("4 / 0.4 / 0 / 6"));
@@ -2655,12 +2796,12 @@ function inspect() {
         .click();
       await p
         .locator(".upstream-filter-bar")
-        .getByRole("button", { name: "全部上游 (7)", exact: true })
+        .getByRole("button", { name: "全部上游 (10)", exact: true })
         .waitFor();
       assert.equal(
         await p
           .locator(".upstream-filter-bar")
-          .getByRole("button", { name: "全部上游 (7)", exact: true })
+          .getByRole("button", { name: "全部上游 (10)", exact: true })
           .getAttribute("aria-pressed"),
         "true",
       );
@@ -2702,12 +2843,12 @@ function inspect() {
       await nav(2).click();
       await p.locator(".upstream-filter-bar").waitFor();
       assert.deepEqual(await filterBtns.allTextContents(), [
-        "全部上游 (7)",
+        "全部上游 (10)",
         "anthropic (2)",
         "bailian (0)",
         "deepseek (0)",
         "openrouter (2)",
-        "siliconflow (3)",
+        "siliconflow (6)",
         "zenmux (2)",
       ]);
       assert.deepEqual(
