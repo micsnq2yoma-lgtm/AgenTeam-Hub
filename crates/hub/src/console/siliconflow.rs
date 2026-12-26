@@ -22,7 +22,7 @@ const MAX_BODY: usize = 16 * 1024 * 1024;
 /// speech/audio, image/video generation, safety classifiers, …) in a
 /// `/v1/models` response. Applied to both the full and chat-filtered
 /// endpoints so non-chat models never reach the chat catalog.
-const NON_CHAT_KEYWORDS: [&str; 39] = [
+const NON_CHAT_KEYWORDS: [&str; 41] = [
     "embedding",
     "embed",
     "reranker",
@@ -54,6 +54,8 @@ const NON_CHAT_KEYWORDS: [&str; 39] = [
     "hunyuanvideo",
     "ltx-video",
     "mochi",
+    "seedream",
+    "seedance",
     "image",
     "video",
     "t2v",
@@ -418,6 +420,7 @@ fn looks_thinking(haystack: &str) -> bool {
         "thinking",
         "deepseek-r1",
         "deepseek-v3",
+        "deepseek-v4",
         "qwen3",
         "qwq",
         "glm-4.5",
@@ -425,6 +428,8 @@ fn looks_thinking(haystack: &str) -> bool {
         "glm-4.7",
         "glm-5",
         "kimi-k2.5",
+        "kimi-k2.6",
+        "kimi-k2.7",
         "minimax-m2",
     ]
     .iter()
@@ -877,25 +882,38 @@ async fn fetch_and_merge_catalog(
     }
 }
 
+enum FetchLiveError {
+    /// Explicit `?route_id=` does not point to an enabled SiliconFlow route.
+    InvalidRoute,
+    /// Recoverable catalog fetch failure that degrades to the built-in fallback.
+    Fallback(String, Option<String>),
+}
+
 async fn fetch_live(
     c: &C,
     route_id: Option<Uuid>,
-) -> std::result::Result<(Vec<SiliconFlowModel>, String), (String, Option<String>)> {
+) -> std::result::Result<(Vec<SiliconFlowModel>, String), FetchLiveError> {
     let row = if let Some(rid) = route_id {
-        sqlx::query(
+        let found = sqlx::query(
             "SELECT c.id, c.endpoint_id, c.key_version, c.key_nonce, c.encrypted_api_key, e.base_url
              FROM llm_routes r
              JOIN llm_credentials c ON c.id=r.credential_id
              JOIN llm_endpoints e ON e.id=r.endpoint_id
-             WHERE r.id=$1 AND r.enabled AND c.enabled AND e.enabled
+             WHERE r.id=$1 AND e.vendor='siliconflow' AND r.enabled AND c.enabled AND e.enabled
              LIMIT 1",
         )
         .bind(rid)
         .fetch_optional(&c.pool)
         .await
-        .map_err(|_| ("读取所选线路凭据失败，已使用内置兜底目录".to_string(), None))?
+        .map_err(|_| {
+            FetchLiveError::Fallback("读取所选线路凭据失败，已使用内置兜底目录".to_string(), None)
+        })?;
+        match found {
+            Some(row) => row,
+            None => return Err(FetchLiveError::InvalidRoute),
+        }
     } else {
-        sqlx::query(
+        let found = sqlx::query(
             "SELECT c.id, c.endpoint_id, c.key_version, c.key_nonce, c.encrypted_api_key, e.base_url
              FROM llm_credentials c JOIN llm_endpoints e ON e.id=c.endpoint_id
              WHERE e.vendor='siliconflow' AND c.enabled AND e.enabled
@@ -903,37 +921,40 @@ async fn fetch_live(
         )
         .fetch_optional(&c.pool)
         .await
-        .map_err(|_| ("读取硅基流动凭据失败，已使用内置兜底目录".to_string(), None))?
+        .map_err(|_| {
+            FetchLiveError::Fallback("读取硅基流动凭据失败，已使用内置兜底目录".to_string(), None)
+        })?;
+        match found {
+            Some(row) => row,
+            None => {
+                return Err(FetchLiveError::Fallback(
+                    "未配置已启用的硅基流动凭据，已使用内置兜底目录".into(),
+                    None,
+                ));
+            }
+        }
     };
-    let Some(row) = row else {
-        let msg = if route_id.is_some() {
-            "所选硅基流动线路未配置已启用凭据，已使用内置兜底目录"
-        } else {
-            "未配置已启用的硅基流动凭据，已使用内置兜底目录"
-        };
-        return Err((msg.into(), None));
-    };
-    let credential_id: Uuid = row
-        .try_get("id")
-        .map_err(|_| ("读取硅基流动凭据失败，已使用内置兜底目录".to_string(), None))?;
-    let endpoint_id: Uuid = row
-        .try_get("endpoint_id")
-        .map_err(|_| ("读取硅基流动凭据失败，已使用内置兜底目录".to_string(), None))?;
-    let key_version: i16 = row
-        .try_get("key_version")
-        .map_err(|_| ("读取硅基流动凭据失败，已使用内置兜底目录".to_string(), None))?;
-    let key_nonce: Vec<u8> = row
-        .try_get("key_nonce")
-        .map_err(|_| ("读取硅基流动凭据失败，已使用内置兜底目录".to_string(), None))?;
-    let encrypted_api_key: Vec<u8> = row
-        .try_get("encrypted_api_key")
-        .map_err(|_| ("读取硅基流动凭据失败，已使用内置兜底目录".to_string(), None))?;
-    let base_url: String = row
-        .try_get("base_url")
-        .map_err(|_| ("读取硅基流动凭据失败，已使用内置兜底目录".to_string(), None))?;
+    let credential_id: Uuid = row.try_get("id").map_err(|_| {
+        FetchLiveError::Fallback("读取硅基流动凭据失败，已使用内置兜底目录".to_string(), None)
+    })?;
+    let endpoint_id: Uuid = row.try_get("endpoint_id").map_err(|_| {
+        FetchLiveError::Fallback("读取硅基流动凭据失败，已使用内置兜底目录".to_string(), None)
+    })?;
+    let key_version: i16 = row.try_get("key_version").map_err(|_| {
+        FetchLiveError::Fallback("读取硅基流动凭据失败，已使用内置兜底目录".to_string(), None)
+    })?;
+    let key_nonce: Vec<u8> = row.try_get("key_nonce").map_err(|_| {
+        FetchLiveError::Fallback("读取硅基流动凭据失败，已使用内置兜底目录".to_string(), None)
+    })?;
+    let encrypted_api_key: Vec<u8> = row.try_get("encrypted_api_key").map_err(|_| {
+        FetchLiveError::Fallback("读取硅基流动凭据失败，已使用内置兜底目录".to_string(), None)
+    })?;
+    let base_url: String = row.try_get("base_url").map_err(|_| {
+        FetchLiveError::Fallback("读取硅基流动凭据失败，已使用内置兜底目录".to_string(), None)
+    })?;
     let hint = sanitized_endpoint_hint(&base_url);
     let gateway = c.gateway.as_ref().ok_or_else(|| {
-        (
+        FetchLiveError::Fallback(
             format!("模型网关未初始化，无法解密硅基流动凭据（{hint}），已使用内置兜底目录"),
             Some(hint.clone()),
         )
@@ -948,7 +969,7 @@ async fn fetch_live(
             &encrypted_api_key,
         )
         .map_err(|_| {
-            (
+            FetchLiveError::Fallback(
                 format!("硅基流动凭据解密失败（{hint}），已使用内置兜底目录"),
                 Some(hint.clone()),
             )
@@ -958,7 +979,10 @@ async fn fetch_live(
     let effective_hint = sanitized_endpoint_hint(&primary_url);
     match fetch_and_merge_catalog(&primary_url, &secondary_url, api_key.as_str()).await {
         Ok(models) => Ok((models, effective_hint)),
-        Err(err) => Err((scrub_secret(err, api_key.as_str()), Some(effective_hint))),
+        Err(err) => Err(FetchLiveError::Fallback(
+            scrub_secret(err, api_key.as_str()),
+            Some(effective_hint),
+        )),
     }
 }
 
@@ -969,7 +993,8 @@ pub(super) async fn siliconflow(
 ) -> Result<Json<Value>> {
     match fetch_live(&c, query.route_id).await {
         Ok((models, hint)) => Ok(Json(catalog_json("live", None, Some(hint), models))),
-        Err((err, hint)) => Ok(Json(catalog_json(
+        Err(FetchLiveError::InvalidRoute) => Err(S::BAD_REQUEST),
+        Err(FetchLiveError::Fallback(err, hint)) => Ok(Json(catalog_json(
             "fallback",
             Some(err),
             hint,

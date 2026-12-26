@@ -1626,6 +1626,57 @@ async fn console_siliconflow_catalog_fallback_and_live() -> anyhow::Result<()> {
         Some("Bearer sk-test-sf-route2-secret")
     );
 
+    // Negative test (P1-1): a route belonging to a non-SiliconFlow vendor
+    // (even under domestic_default) MUST be rejected with 400 and never hit
+    // any upstream endpoint with its credential.
+    let non_sf_ep = Uuid::new_v4();
+    let non_sf_cred = Uuid::new_v4();
+    let non_sf_route = Uuid::new_v4();
+    let non_sf_sealed = key.seal_route(
+        non_sf_cred,
+        non_sf_ep,
+        "https://api.anthropic.com",
+        "sk-ant-must-not-be-probed",
+    )?;
+    sqlx::query(
+        "INSERT INTO llm_endpoints(id,vendor,base_url,region,compliance,enabled)
+         VALUES($1,'anthropic','https://api.anthropic.com','global','approved',true)",
+    )
+    .bind(non_sf_ep)
+    .execute(db.pool())
+    .await?;
+    sqlx::query(
+        "INSERT INTO llm_credentials(id,endpoint_id,key_version,key_nonce,encrypted_api_key,enabled)
+         VALUES($1,$2,$3,$4,$5,true)",
+    )
+    .bind(non_sf_cred)
+    .bind(non_sf_ep)
+    .bind(non_sf_sealed.key_version)
+    .bind(non_sf_sealed.nonce.as_slice())
+    .bind(non_sf_sealed.ciphertext)
+    .execute(db.pool())
+    .await?;
+    sqlx::query(
+        "INSERT INTO llm_routes(id,endpoint_id,credential_id,group_key,enabled)
+         VALUES($1,$2,$3,'domestic_default',true)",
+    )
+    .bind(non_sf_route)
+    .bind(non_sf_ep)
+    .bind(non_sf_cred)
+    .execute(db.pool())
+    .await?;
+    let hits_before_reject = mock.hits.load(Ordering::SeqCst);
+    let non_sf_path = format!("{path}?route_id={non_sf_route}");
+    let response = call(&app, "GET", &non_sf_path, &cookie, &csrf, Value::Null).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(mock.hits.load(Ordering::SeqCst), hits_before_reject);
+    assert!(mock
+        .seen_auth
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|h| !h.contains("sk-ant-must-not-be-probed")));
+
     let missing_route_path = format!("{path}?route_id={}", Uuid::new_v4());
     let response = call(
         &app,
@@ -1636,12 +1687,8 @@ async fn console_siliconflow_catalog_fallback_and_live() -> anyhow::Result<()> {
         Value::Null,
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let catalog = body(response).await;
-    assert_eq!(catalog["source"], "fallback");
-    let err = catalog["error"].as_str().expect("missing route error");
-    assert!(err.contains("所选硅基流动线路未配置已启用凭据"), "{err}");
-    assert!(!err.contains("sk-test-sf"), "{err}");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(mock.hits.load(Ordering::SeqCst), hits_before_reject);
 
     drop_schema(&root, &schema).await;
     Ok(())

@@ -2319,7 +2319,9 @@ function models() {
   const price = (a, m) => {
     if (!Array.isArray(a) || a.length !== 4) return "待填定价";
     if (a.every((x) => !(Number(x) > 0)))
-      return m?.enabled !== false ? "0 / 0 / 0 / 0（免费）" : "待填定价";
+      return m?.group_key === "siliconflow" && m?.enabled !== false
+        ? "0 / 0 / 0 / 0（免费）"
+        : "待填定价";
     return a.map((x) => Number(x) / 1e6).join(" / ");
   };
   const allModels = Array.isArray(cache.models) ? cache.models : [];
@@ -3272,20 +3274,11 @@ function siliconflowPicker() {
   const listBox = box("stack");
   const statusBox = box("row sf-status");
   const routes = () =>
-    cache.routes
-      .filter((r) => {
-        const ep = cache.endpoints.find((e) => e.id === r.endpoint_id);
-        const domestic =
-          ep?.vendor === "siliconflow" ||
-          r.group_key === "siliconflow" ||
-          r.group_key === "domestic_default";
-        return domestic && r.enabled !== false;
-      })
-      .sort((a, b) => {
-        const av = cache.endpoints.find((e) => e.id === a.endpoint_id)?.vendor === "siliconflow" || a.group_key === "siliconflow";
-        const bv = cache.endpoints.find((e) => e.id === b.endpoint_id)?.vendor === "siliconflow" || b.group_key === "siliconflow";
-        return Number(bv) - Number(av);
-      });
+    cache.routes.filter((r) => {
+      if (r.enabled === false) return false;
+      const ep = cache.endpoints.find((e) => e.id === r.endpoint_id);
+      return ep?.vendor === "siliconflow";
+    });
   const grantedFor = (r) =>
     (cache.grants || []).some(
       (g) => g.team_id === view.orgId && g.route_id === r.id && g.enabled,
@@ -3358,6 +3351,45 @@ function siliconflowPicker() {
         !sfPriceKnown(m) && regRates ? regRates : sfRates(m),
     };
   };
+  const mergedCatalogModels = (route) => {
+    const base = catalog.models.slice();
+    const gKey = route?.group_key || catalog.group_key || "siliconflow";
+    const seenUp = new Set(
+      base.map((m) => String(m.upstream_model_id || "").toLowerCase()),
+    );
+    const seenPub = new Set(
+      base.map((m) => String(m.public_model_id || "").toLowerCase()),
+    );
+    const customExtras = [];
+    for (const reg of Array.isArray(cache.models) ? cache.models : []) {
+      if (!reg || reg.group_key !== gKey) continue;
+      const upKey = String(reg.upstream_model_id || "").toLowerCase();
+      const pubKey = String(reg.public_model_id || "").toLowerCase();
+      if ((upKey && seenUp.has(upKey)) || (pubKey && seenPub.has(pubKey)))
+        continue;
+      if (upKey) seenUp.add(upKey);
+      if (pubKey) seenPub.add(pubKey);
+      customExtras.push({
+        public_model_id: reg.public_model_id,
+        upstream_model_id: reg.upstream_model_id || reg.public_model_id,
+        display_name: reg.display_name || reg.public_model_id,
+        family: sfInferFamily(reg.upstream_model_id, reg.display_name),
+        is_pro: sfIsPro(reg),
+        supports_thinking: !!reg.supports_thinking,
+        context_window: Number(reg.context_window) || 0,
+        max_output_tokens: Number(reg.max_output_tokens) || 0,
+        currency: reg.currency || "CNY",
+        cost_cny_per_1m: Array.isArray(reg.cost_rates)
+          ? [0, 1, 2, 3].map((i) =>
+              Math.max(0, Math.round(Number(reg.cost_rates[i]) || 0)),
+            )
+          : [0, 0, 0, 0],
+        pricing_known: true,
+        is_custom: true,
+      });
+    }
+    return [...customExtras, ...base];
+  };
   const routeSel = select([]);
   routeSel.className = "select sf-route";
   function drawRoute() {
@@ -3369,7 +3401,7 @@ function siliconflowPicker() {
   }
   function drawStatus() {
     const chips = [];
-    const total = catalog.models.length;
+    const total = mergedCatalogModels(currentRoute()).length;
     if (loading) chips.push(n("span", "tag", "目录加载中…"));
     else if (catalog.source === "live") {
       chips.push(
@@ -3465,11 +3497,11 @@ function siliconflowPicker() {
     body.append(
       box(
         "sf-drawer-hint stack",
-        n("strong", "", "目标组织：" + orgName + " · 线路：" + routeName(route)),
+        n("strong", "", orgName + " · " + routeName(route)),
         muted(
           isCustom
-            ? "输入硅基流动上游模型 ID 与单价（CNY / 百万 Token），确认后自动入库并绑定至当前组织与线路。"
-            : "该模型暂无官方公开定价，就地填写单价（或勾选免费模型）即可一键入库并启用。",
+            ? "填写上游模型 ID 与 CNY 单价，确认后入库并绑定当前线路。"
+            : "填写单价或勾选免费模型，确认后入库并启用。",
         ),
       ),
     );
@@ -3573,6 +3605,7 @@ function siliconflowPicker() {
         }
         const contextWindow = Math.max(1, Math.round(Number(ctxInput.value) || 128000));
         const maxOutput = Math.max(1, Math.round(Number(outInput.value) || 8192));
+        const existingReg = model ? registryFor(model, route) : registryFor({ public_model_id: publicId, upstream_model_id: upstreamId }, route);
         const payload = {
           public_model_id: publicId,
           upstream_model_id: upstreamId,
@@ -3581,14 +3614,14 @@ function siliconflowPicker() {
           group_key: route.group_key || catalog.group_key || "siliconflow",
           context_window: contextWindow,
           max_output_tokens: maxOutput,
-          cost_version: 1,
-          billing_version: 1,
+          cost_version: Number(existingReg?.cost_version) > 0 ? Number(existingReg.cost_version) : 1,
+          billing_version: Number(existingReg?.billing_version) > 0 ? Number(existingReg.billing_version) : 1,
           currency: "CNY",
           cost_rates: parsedRates,
           billing_rates: parsedRates,
           enabled: true,
         };
-        await persistAndBindSiliconFlowModel(route, payload, model ? registryFor(model, route) : null);
+        await persistAndBindSiliconFlowModel(route, payload, existingReg);
         drawStatus();
         drawList();
         return { displayName };
@@ -3768,7 +3801,8 @@ function siliconflowPicker() {
       return;
     }
     const q = view.query;
-    const models = catalog.models.filter((m) => {
+    const allItems = mergedCatalogModels(route);
+    const models = allItems.filter((m) => {
       if (view.onlyEnabled && !isPicked(m, route)) return false;
       if (!q) return true;
       return [m.display_name, m.public_model_id, m.upstream_model_id, sfFamilyLabel(m.family)].some(
@@ -3777,7 +3811,7 @@ function siliconflowPicker() {
     });
     if (!models.length) {
       listBox.replaceChildren(
-        emptyState(catalog.models.length ? "没有匹配的模型" : "目录暂无可选模型"),
+        emptyState(allItems.length ? "没有匹配的模型" : "目录暂无可选模型"),
       );
       return;
     }
@@ -3886,9 +3920,10 @@ function siliconflowPicker() {
     "刷新硅基流动目录",
     async () => {
       await loadCatalog();
+      const total = mergedCatalogModels(currentRoute()).length;
       message(
         catalog.source === "live"
-          ? "硅基流动目录已刷新（共 " + catalog.models.length + " 个模型）"
+          ? "硅基流动目录已刷新（共 " + total + " 个模型）"
           : catalog.error || "当前显示兜底目录",
         catalog.source === "live" ? "success" : "warning",
       );

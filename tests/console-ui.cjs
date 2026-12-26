@@ -327,6 +327,13 @@ function inspect() {
           enabled: true,
         },
         {
+          id: "route-sf-2",
+          endpoint_id: "ep-sf",
+          credential_id: "cred-sf-2",
+          group_key: "siliconflow",
+          enabled: true,
+        },
+        {
           id: "route-or",
           endpoint_id: "ep-or",
           credential_id: "cred-or",
@@ -385,6 +392,12 @@ function inspect() {
           id: "cred-sf",
           endpoint_id: "ep-sf",
           key_hint: "sk-…sf01",
+          enabled: true,
+        },
+        {
+          id: "cred-sf-2",
+          endpoint_id: "ep-sf",
+          key_hint: "sk-…sf02",
           enabled: true,
         },
         {
@@ -1891,6 +1904,11 @@ function inspect() {
       assert.ok(sfStatusText.includes("实时目录（共 7 个模型）"), sfStatusText);
       assert.ok(sfStatusText.includes("https://api.siliconflow.cn"), sfStatusText);
       assert.equal(sfCatalogRouteIds.at(-1), "route-sf");
+      // P1-1: non-SiliconFlow routes (e.g. route-dom on anthropic) must NOT appear in the SF route selector.
+      const sfRouteOptionValues = await sf
+        .locator(".sf-route option")
+        .evaluateAll((opts) => opts.map((o) => o.value));
+      assert.deepEqual(sfRouteOptionValues, ["route-sf", "route-sf-2"]);
       assert.equal(await sf.locator(".sf-vendor").count(), 5);
       assert.equal(await sf.locator(".sf-row").count(), 7);
       // Non-chat models (OCR, embeddings, rerankers, speech, image/video) are
@@ -2019,6 +2037,15 @@ function inspect() {
       await nav(7).click();
       await p.getByRole("tab", { name: "硅基流动", exact: true }).click();
       await sf.getByText("硅基流动官方模型目录", { exact: true }).waitFor();
+      // P1-2: manually added custom model MUST remain visible & enabled after leaving and returning to the tab.
+      const customAfterReturn = sf
+        .locator(".sf-row")
+        .filter({ hasText: "pro-deepseek-v4-custom" });
+      await customAfterReturn.locator("input:checked").waitFor();
+      assert.ok((await customAfterReturn.innerText()).includes("¥8.00 / ¥24.00"));
+      assert.ok(
+        (await sf.locator(".sf-status").innerText()).includes("实时目录（共 8 个模型）"),
+      );
       const qwen = sf.locator(".sf-row").filter({ hasText: "Qwen3 235B A22B" });
       const qwenText = await qwen.innerText();
       for (const part of [
@@ -2093,27 +2120,36 @@ function inspect() {
       assert.equal(await sf.locator(".sf-row").count(), 1);
       await sf.locator(".sf-filters input[type=search]").fill("");
       await sf.locator(".sf-only input").check();
-      assert.equal(await sf.locator(".sf-row").count(), 5);
+      assert.equal(await sf.locator(".sf-row").count(), 6);
       await sf.locator(".sf-only input").uncheck();
-      assert.equal(await sf.locator(".sf-row").count(), 7);
-      // 4) Switching route triggers route-scoped live refresh (`?route_id=...`).
+      assert.equal(await sf.locator(".sf-row").count(), 8);
+      // 4) Switching between SiliconFlow routes triggers route-scoped live refresh (`?route_id=...`)
+      // and keeps manually added custom models visible after switching back.
       const hitsBeforeRouteSwitch = sfCatalogHits;
-      await sf.locator(".sf-route").selectOption("route-dom");
+      await sf.locator(".sf-route").selectOption("route-sf-2");
       await p.waitForFunction(() => !document.querySelector(".sf-status .tag")?.textContent?.includes("加载中"));
       assert.ok(sfCatalogHits > hitsBeforeRouteSwitch);
-      assert.equal(sfCatalogRouteIds.at(-1), "route-dom");
+      assert.equal(sfCatalogRouteIds.at(-1), "route-sf-2");
       await sf.locator(".sf-route").selectOption("route-sf");
       await p.waitForFunction(() => !document.querySelector(".sf-status .tag")?.textContent?.includes("加载中"));
       assert.equal(sfCatalogRouteIds.at(-1), "route-sf");
+      assert.equal(
+        await sf.locator(".sf-row").filter({ hasText: "pro-deepseek-v4-custom" }).locator("input:checked").count(),
+        1,
+      );
       // Refreshing the live directory and the built-in fallback keep real
-      // prices and expose clear diagnostics without leaking secrets.
+      // prices, preserve custom models, and expose clear diagnostics without leaking secrets.
       const hitsBeforeRefresh = sfCatalogHits;
       await button("刷新硅基流动目录").click();
       const refreshToast = p.locator(".toast-success", {
-        hasText: "硅基流动目录已刷新（共 7 个模型）",
+        hasText: "硅基流动目录已刷新（共 8 个模型）",
       });
       await refreshToast.waitFor();
       assert.ok(sfCatalogHits > hitsBeforeRefresh);
+      assert.equal(
+        await sf.locator(".sf-row").filter({ hasText: "pro-deepseek-v4-custom" }).locator("input:checked").count(),
+        1,
+      );
       const refreshTabsBox = await p.locator(".picker-tabs").boundingBox();
       const refreshToastBox = await refreshToast.boundingBox();
       assert.ok(
@@ -2126,9 +2162,13 @@ function inspect() {
       await button("刷新硅基流动目录").click();
       await sf
         .locator(".sf-status")
-        .getByText("兜底目录（共 2 个模型）", { exact: true })
+        .getByText("兜底目录（共 6 个模型）", { exact: true })
         .waitFor();
-      assert.equal(await sf.locator(".sf-row").count(), 2);
+      assert.equal(await sf.locator(".sf-row").count(), 6);
+      assert.equal(
+        await sf.locator(".sf-row").filter({ hasText: "pro-deepseek-v4-custom" }).locator("input:checked").count(),
+        1,
+      );
       const fallbackRowsText = (
         await sf.locator(".sf-row").allInnerTexts()
       ).join("\n");
