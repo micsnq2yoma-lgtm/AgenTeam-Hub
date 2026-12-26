@@ -564,6 +564,18 @@ table.data-table {
 .badge-ok::before {
   background: var(--success);
 }
+.badge-warn {
+  background: var(--warning-soft);
+  border-color: color-mix(in srgb, var(--warning) 35%, transparent);
+  color: var(--warning);
+  font-weight: 600;
+}
+.badge-warn::before {
+  background: var(--warning);
+}
+.card-head .badge {
+  align-self: center;
+}
 .audit-target {
   display: block;
   overflow-wrap: anywhere;
@@ -787,6 +799,49 @@ td.right > .row {
   height: 16px;
   margin-top: 2px;
   flex: none;
+}
+.effort-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}
+.effort-pills > label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 130ms var(--ease),
+    border-color 130ms var(--ease);
+}
+.effort-pills > label:hover {
+  background: var(--hover-bg);
+}
+.effort-pills > label:has(input:checked) {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  font-weight: 600;
+}
+.effort-pills > label > input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  flex: none;
+}
+.policy-fields {
+  margin-top: 4px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
 }
 .model-check-item {
   padding: 8px 11px;

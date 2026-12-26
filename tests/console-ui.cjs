@@ -1750,6 +1750,13 @@ function inspect() {
         .filter({ hasText: "Claude Opus 4.6" })
         .waitFor();
       assert.ok(await domesticDeepSeek.locator("input").isChecked());
+      const overseasClaude = ht
+        .locator(".ht-pool")
+        .nth(0)
+        .locator("label")
+        .filter({ hasText: "Claude Opus 4.6" });
+      await overseasClaude.locator("input").check();
+      assert.ok(await overseasClaude.locator("input").isChecked());
       const overseasLabels = ht.locator(".ht-pool").nth(0).locator("label");
       assert.equal(await overseasLabels.count(), 3);
       const overseasBoxes = [];
@@ -1801,9 +1808,60 @@ function inspect() {
         overseas_backup_route_id: "route-or",
         domestic_route_id: "route-sf",
         failover_mode: "failover_to_backup",
-        overseas_model_ids: [],
+        overseas_model_ids: ["anthropic/claude-opus-4.6"],
         domestic_model_ids: ["deepseek-v3.2"],
       });
+      // Saved pools come back from GET after sub-tab and full page switches.
+      const assertTemplateRestored = async (label) => {
+        const cur = p.locator(".ht-section");
+        await cur.locator(".ht-pools").waitFor();
+        const selects = cur.locator("select");
+        assert.equal(await selects.nth(0).inputValue(), "route-z", label + " overseas");
+        assert.equal(await selects.nth(1).inputValue(), "route-or", label + " backup");
+        assert.equal(await selects.nth(2).inputValue(), "route-sf", label + " domestic");
+        assert.equal(
+          await selects.nth(3).inputValue(),
+          "failover_to_backup",
+          label + " mode",
+        );
+        const checkedOverseas = await cur
+          .locator(".ht-pool")
+          .nth(0)
+          .locator("label")
+          .evaluateAll((els) =>
+            els
+              .filter((l) => l.querySelector("input").checked)
+              .map((l) => l.textContent),
+          );
+        assert.equal(checkedOverseas.length, 1, label + " overseas checked count");
+        assert.ok(
+          checkedOverseas[0].includes("Claude Opus 4.6"),
+          label + " overseas model restored",
+        );
+        const checkedDomestic = await cur
+          .locator(".ht-pool")
+          .nth(1)
+          .locator("label")
+          .evaluateAll((els) =>
+            els
+              .filter((l) => l.querySelector("input").checked)
+              .map((l) => l.textContent),
+          );
+        assert.equal(checkedDomestic.length, 1, label + " domestic checked count");
+        assert.ok(
+          checkedDomestic[0].includes("DeepSeek V3.2"),
+          label + " domestic model restored",
+        );
+      };
+      await p.getByRole("tab", { name: "ZenMux", exact: true }).click();
+      await p.getByRole("tab", { name: "全局混合路由模板", exact: true }).click();
+      await assertTemplateRestored("subtab");
+      await snap("nav7-hybrid-restored");
+      await nav(0).click();
+      await p.locator(".org-link").first().waitFor();
+      await nav(7).click();
+      await p.getByRole("tab", { name: "全局混合路由模板", exact: true }).click();
+      await assertTemplateRestored("page");
       // SiliconFlow official catalog picker with CNY one-click import.
       await p
         .getByRole("tab", { name: "硅基流动", exact: true })
@@ -2080,36 +2138,127 @@ function inspect() {
       const policyTitle = p.getByText("思考强度管控", { exact: true });
       await policyTitle.waitFor();
       await snap("org-policy");
-      const hideBox = p
+      const allowedLabels = ["Low", "Medium", "High", "XHigh", "Max"];
+      const policyCard = () =>
+        p.locator(".card").filter({ hasText: "思考强度管控" });
+      const policyBox = (level) =>
+        policyCard()
+          .locator(".effort-pills > label")
+          .nth(allowedLabels.indexOf(level))
+          .locator("input");
+      const policyBadge = policyCard().locator(".badge-warn");
+      const discardBtn = policyCard().getByRole("button", {
+        name: "放弃更改",
+        exact: true,
+      });
+      const hideBox = policyCard()
         .locator("label")
         .filter({ hasText: "对组织内用户隐藏思考强度" })
         .locator("input");
       assert.equal(await hideBox.isChecked(), false);
-      const allowedLabels = ["Low", "Medium", "High", "XHigh", "Max"];
-      for (const level of allowedLabels) {
+      const pills = policyCard().locator(".effort-pills > label");
+      assert.equal(await pills.count(), 5);
+      assert.deepEqual(await pills.allTextContents(), allowedLabels);
+      // Compact flex-wrap pill row: five levels on one line, tightly packed,
+      // with clear vertical spacing above the fields.
+      const pillLayout = await policyCard()
+        .locator(".effort-pills")
+        .evaluate((row) => {
+          const s = getComputedStyle(row);
+          return {
+            display: s.display,
+            wrap: s.flexWrap,
+            labels: [...row.children].map((l) => {
+              const r = l.getBoundingClientRect();
+              return { x: r.x, y: r.y, right: r.right, width: r.width };
+            }),
+          };
+        });
+      assert.equal(pillLayout.display, "flex");
+      assert.equal(pillLayout.wrap, "wrap");
+      for (const box of pillLayout.labels) {
         assert.ok(
-          await p
-            .locator(".model-check-grid label")
-            .filter({ hasText: level })
-            .locator("input")
-            .count(),
+          Math.abs(box.y - pillLayout.labels[0].y) <= 1,
+          "effort pills share one row",
+        );
+        assert.ok(box.width <= 104, "effort pill stays compact: " + box.width);
+      }
+      for (let i = 1; i < pillLayout.labels.length; i++) {
+        const a = pillLayout.labels[i - 1],
+          b = pillLayout.labels[i];
+        assert.ok(
+          b.x >= a.right + 4 && b.x - a.right <= 14,
+          "tight even pill gap",
         );
       }
-      const defaultSel = p.locator(".card").filter({ hasText: "思考强度管控" }).locator("select");
-      assert.deepEqual(await defaultSel.first().locator("option").allTextContents(), [
+      const pillsBox = await policyCard().locator(".effort-pills").boundingBox();
+      const firstPolicyField = await policyCard()
+        .locator(".policy-fields .form-field")
+        .first()
+        .boundingBox();
+      assert.ok(
+        firstPolicyField.y - (pillsBox.y + pillsBox.height) >= 28,
+        "effort pills have clear vertical spacing above the fields",
+      );
+      for (const level of allowedLabels)
+        assert.equal(await policyBox(level).count(), 1, level);
+      const defaultSel = policyCard().locator("select").first();
+      assert.deepEqual(await defaultSel.locator("option").allTextContents(), [
         "跟随模型默认",
         ...allowedLabels,
       ]);
-      const seg = p.locator(".seg-control button");
+      const seg = policyCard().locator(".seg-control button");
       assert.deepEqual(await seg.allTextContents(), [
         "严格单线隔离（不切换备用）",
         "主备自动切换（主线路故障切备用）",
       ]);
+      assert.equal(await policyBadge.isVisible(), false);
+      assert.equal(await discardBtn.isVisible(), false);
+      // Unsaved selections are flagged immediately and survive tab switches.
+      await policyBox("Low").check();
+      await policyBox("Medium").check();
+      await policyBadge.waitFor();
+      assert.equal(await policyBadge.innerText(), "有未保存更改");
+      assert.equal(await discardBtn.isVisible(), true);
+      assert.equal(policyWrites.length, 0, "no implicit save");
+      await snap("org-policy-unsaved");
+      await p
+        .locator(".subtab-btn")
+        .filter({ hasText: "路由与模型授权" })
+        .click();
+      await policyTitle.waitFor({ state: "detached" });
+      await p.locator(".subtab-btn").filter({ hasText: "概览与图标" }).click();
+      await policyTitle.waitFor();
+      assert.equal(await policyBox("Low").isChecked(), true);
+      assert.equal(await policyBox("Medium").isChecked(), true);
+      assert.equal(await policyBadge.isVisible(), true);
+      assert.equal(await discardBtn.isVisible(), true);
+      assert.equal(policyWrites.length, 0);
+      // Discarding clears the draft back to the server state.
+      await discardBtn.click();
+      await p.waitForFunction(() => {
+        const card = [...document.querySelectorAll(".card")].find((c) =>
+          c.textContent.includes("思考强度管控"),
+        );
+        const low =
+          card &&
+          [...card.querySelectorAll(".effort-pills label")].find(
+            (l) => l.textContent.trim() === "Low",
+          );
+        const badge = card && card.querySelector(".badge-warn");
+        return (
+          low && !low.querySelector("input").checked && badge && badge.hidden
+        );
+      });
+      assert.equal(await policyBox("Low").isChecked(), false);
+      assert.equal(await policyBox("Medium").isChecked(), false);
+      assert.equal(await policyBadge.isVisible(), false);
       await hideBox.check();
-      await p.locator(".model-check-grid label").filter({ hasText: "Low" }).locator("input").check();
-      await p.locator(".model-check-grid label").filter({ hasText: "Medium" }).locator("input").check();
-      await defaultSel.first().selectOption("medium");
+      await policyBox("Low").check();
+      await policyBox("Medium").check();
+      await defaultSel.selectOption("medium");
       await seg.nth(1).click();
+      assert.equal(await policyBadge.isVisible(), true);
       await button("保存策略").click();
       await p.getByText("思考强度与切换策略已保存", { exact: true }).waitFor();
       assert.deepEqual(policyWrites.at(-1), {
@@ -2118,13 +2267,55 @@ function inspect() {
         default_reasoning_effort: "medium",
         hybrid_failover_mode: "failover_to_backup",
       });
+      assert.equal(await policyBadge.isVisible(), false);
+      assert.equal(await discardBtn.isVisible(), false);
+      const assertPolicyRestored = async (label) => {
+        assert.equal(await hideBox.isChecked(), true, label + " hide");
+        assert.equal(await policyBox("Low").isChecked(), true, label + " low");
+        assert.equal(
+          await policyBox("Medium").isChecked(),
+          true,
+          label + " medium",
+        );
+        for (const off of ["High", "XHigh", "Max"])
+          assert.equal(
+            await policyBox(off).isChecked(),
+            false,
+            label + " " + off,
+          );
+        assert.equal(
+          await policyCard().locator("select").first().inputValue(),
+          "medium",
+          label + " default",
+        );
+        assert.equal(
+          await policyCard().locator(".seg-control button.active").innerText(),
+          "主备自动切换（主线路故障切备用）",
+          label + " mode",
+        );
+        assert.equal(await policyBadge.isVisible(), false, label + " clean");
+      };
+      // Saved policy survives sub-tab and full page switches via GET.
+      await p.locator(".subtab-btn").filter({ hasText: "成员与邀请码" }).click();
+      await p.getByText("林晓", { exact: true }).waitFor();
+      await p.locator(".subtab-btn").filter({ hasText: "概览与图标" }).click();
+      await policyTitle.waitFor();
+      await assertPolicyRestored("tab");
+      await snap("org-policy-restored");
+      await nav(1).click();
+      await button("新建渠道").waitFor();
+      await nav(0).click();
+      await p.locator(".org-link").first().click();
+      await policyTitle.waitFor();
+      await assertPolicyRestored("page");
       await button("一键应用混合路由（按全局模板）").click();
       await p.getByText(/已应用混合路由/).waitFor();
       assert.deepEqual(applyHybridCalls.at(-1), { team: "one", body: {} });
-      assert.equal(
-        await p.locator(".seg-control button.active").innerText(),
-        "主备自动切换（主线路故障切备用）",
-      );
+      await p.waitForFunction(() => {
+        const b = document.querySelector(".seg-control button.active");
+        return b && b.textContent.includes("主备自动切换");
+      });
+      await assertPolicyRestored("after-apply");
       await snap("org-policy-saved");
       await p
         .locator(".toast")

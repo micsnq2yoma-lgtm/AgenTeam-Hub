@@ -13,6 +13,7 @@ let session,
   tab = 0,
   orgFilter = "0",
   modelUpstreamFilter = "all";
+const policyDrafts = new Map();
 function n(tag, cls, ...children) {
   const e = document.createElement(tag);
   if (cls) e.className = cls;
@@ -856,29 +857,65 @@ async function loadOrgPolicy(t, ticket, zone) {
     );
   }
 }
-function drawOrgPolicy(t, ticket, zone, policy) {
-  const savedAllowed = Array.isArray(policy.allowed_reasoning_efforts)
-    ? policy.allowed_reasoning_efforts
+function policySnapshot(src) {
+  const allowed = Array.isArray(src.allowed_reasoning_efforts)
+    ? src.allowed_reasoning_efforts.map((x) => String(x).toLowerCase())
     : [];
-  const allowed = new Set(savedAllowed.map((x) => String(x).toLowerCase()));
-  let mode = failoverModes.some(
-    ([k]) => k === policy.hybrid_failover_mode,
-  )
-    ? policy.hybrid_failover_mode
-    : "strict_single";
+  return {
+    hide_reasoning_effort: !!src.hide_reasoning_effort,
+    allowed_reasoning_efforts: effortLevels
+      .map(([key]) => key)
+      .filter((key) => allowed.includes(key)),
+    default_reasoning_effort: effortLevels.some(
+      ([key]) => key === src.default_reasoning_effort,
+    )
+      ? src.default_reasoning_effort
+      : "",
+    hybrid_failover_mode: failoverModes.some(
+      ([key]) => key === src.hybrid_failover_mode,
+    )
+      ? src.hybrid_failover_mode
+      : "strict_single",
+  };
+}
+function samePolicy(a, b) {
+  return (
+    a.hide_reasoning_effort === b.hide_reasoning_effort &&
+    a.default_reasoning_effort === b.default_reasoning_effort &&
+    a.hybrid_failover_mode === b.hybrid_failover_mode &&
+    a.allowed_reasoning_efforts.length ===
+      b.allowed_reasoning_efforts.length &&
+    a.allowed_reasoning_efforts.every(
+      (x, i) => x === b.allowed_reasoning_efforts[i],
+    )
+  );
+}
+window.addEventListener("beforeunload", (e) => {
+  if (!policyDrafts.size) return;
+  e.preventDefault();
+  e.returnValue = "";
+});
+function drawOrgPolicy(t, ticket, zone, policy) {
+  const saved = policySnapshot(policy);
+  let draft = policyDrafts.get(t.id);
+  if (draft && samePolicy(policySnapshot(draft), saved)) {
+    policyDrafts.delete(t.id);
+    draft = null;
+  }
+  const initial = policySnapshot(draft || saved);
   const hide = check(
     "对组织内用户隐藏思考强度",
-    !!policy.hide_reasoning_effort,
+    initial.hide_reasoning_effort,
   );
-  const allowedInputs = effortLevels.map(([key, label]) => {
-    const l = check(label, allowed.has(key));
-    return [key, l];
-  });
+  const allowedInputs = effortLevels.map(([key, label]) => [
+    key,
+    check(label, initial.allowed_reasoning_efforts.includes(key)),
+  ]);
   const defaultSel = select(
     [["", "跟随模型默认"], ...effortLevels],
-    policy.default_reasoning_effort || "",
+    initial.default_reasoning_effort,
   );
-  if (!effortLevels.some(([k]) => k === defaultSel.value)) defaultSel.value = "";
+  let mode = initial.hybrid_failover_mode;
   const modeBox = box("seg-control");
   const modeButtons = failoverModes.map(([key, label]) => {
     const b = n("button", key === mode ? "active" : "", label);
@@ -890,10 +927,22 @@ function drawOrgPolicy(t, ticket, zone, policy) {
         x.classList.toggle("active", k === mode);
       for (const [k, x] of modeButtons)
         x.setAttribute("aria-pressed", String(k === mode));
+      syncDirty();
     });
     return [key, b];
   });
   modeBox.append(...modeButtons.map(([, b]) => b));
+  const dirtyBadge = n("span", "badge badge-warn", "有未保存更改");
+  dirtyBadge.setAttribute("role", "status");
+  const draftOfForm = () =>
+    policySnapshot({
+      hide_reasoning_effort: checked(hide),
+      allowed_reasoning_efforts: allowedInputs
+        .filter(([, l]) => checked(l))
+        .map(([key]) => key),
+      default_reasoning_effort: defaultSel.value,
+      hybrid_failover_mode: mode,
+    });
   const applyHybrid = btn(
     "一键应用混合路由（按全局模板）",
     async () => {
@@ -909,6 +958,14 @@ function drawOrgPolicy(t, ticket, zone, policy) {
     "btn btn-sm",
     "Route",
   );
+  const discard = btn(
+    "放弃更改",
+    () => {
+      policyDrafts.delete(t.id);
+      loadOrgPolicy(t, ticket, zone);
+    },
+    "btn btn-sm",
+  );
   const save = btn(
     "保存策略",
     async () => {
@@ -920,32 +977,49 @@ function drawOrgPolicy(t, ticket, zone, policy) {
         default_reasoning_effort: defaultSel.value || null,
         hybrid_failover_mode: mode,
       };
-      const saved = await admin("teams/" + t.id + "/llm-policy", "PUT", body);
+      const response = await admin("teams/" + t.id + "/llm-policy", "PUT", body);
+      policyDrafts.delete(t.id);
       if (ticket !== seq || !zone.isConnected) return;
       drawOrgPolicy(
         t,
         ticket,
         zone,
-        saved && !Array.isArray(saved) ? saved : body,
+        response && !Array.isArray(response) ? response : body,
       );
       message("思考强度与切换策略已保存");
     },
     "btn btn-sm",
     "Check",
   );
+  function syncDirty() {
+    const draft = draftOfForm();
+    const dirty = !samePolicy(draft, saved);
+    if (dirty) policyDrafts.set(t.id, draft);
+    else policyDrafts.delete(t.id);
+    dirtyBadge.hidden = !dirty;
+    discard.hidden = !dirty;
+    save.classList.toggle("btn-primary", dirty);
+    return dirty;
+  }
+  hide.firstChild.addEventListener("change", syncDirty);
+  for (const [, l] of allowedInputs)
+    l.firstChild.addEventListener("change", syncDirty);
+  defaultSel.addEventListener("change", syncDirty);
+  syncDirty();
   zone.replaceChildren(
     panel(
       "思考强度管控",
-      row(applyHybrid, save),
+      row(dirtyBadge, discard, applyHybrid, save),
       row(hide, muted("勾选后用户端不显示思考强度选项，按下方默认强度执行")),
       field(
         "允许的强度等级（留空为不限制）",
         box(
-          "model-check-grid",
+          "effort-pills",
           allowedInputs.map(([, l]) => l),
         ),
       ),
-      pair(
+      box(
+        "two-col-grid policy-fields",
         field("默认 / 锁定强度", defaultSel),
         field("国内模型故障切换模式", modeBox),
       ),

@@ -476,7 +476,18 @@ async fn console_policy_template_and_apply_are_atomic() -> anyhow::Result<()> {
     );
     assert!(saved["updated_at"].as_str().is_some());
     let response = call(&app, "GET", template_path, &cookie, &csrf, Value::Null).await;
-    assert_eq!(body(response).await["failover_mode"], "failover_to_backup");
+    let persisted_template = body(response).await;
+    assert_eq!(persisted_template["overseas_route_id"], json!(route_zm));
+    assert_eq!(persisted_template["domestic_route_id"], json!(route_sf));
+    assert_eq!(persisted_template["failover_mode"], "failover_to_backup");
+    assert_eq!(
+        persisted_template["overseas_model_ids"],
+        json!(["claude-sonnet-4.5", "deepseek-v3.2"])
+    );
+    assert_eq!(
+        persisted_template["domestic_model_ids"],
+        json!(["deepseek-v3.2", "qwen3-235b"])
+    );
     assert_eq!(audit_count(&db, "write.hybrid_routing_template").await?, 1);
 
     // Policy defaults for a team with no persisted policy row.
@@ -535,6 +546,24 @@ async fn console_policy_template_and_apply_are_atomic() -> anyhow::Result<()> {
     );
     assert_eq!(policy["default_reasoning_effort"], "high");
     assert_eq!(policy["hybrid_failover_mode"], "failover_to_backup");
+    // The policy row is persisted in Postgres, not just echoed in the response.
+    let stored_policy: (bool, Option<Vec<String>>, Option<String>, String) = sqlx::query_as(
+        "SELECT hide_reasoning_effort, allowed_reasoning_efforts, default_reasoning_effort,
+                hybrid_failover_mode
+         FROM team_llm_policies WHERE team_id=$1",
+    )
+    .bind(team_a)
+    .fetch_one(db.pool())
+    .await?;
+    assert_eq!(
+        stored_policy,
+        (
+            true,
+            Some(vec!["low".into(), "high".into(), "max".into()]),
+            Some("high".into()),
+            "failover_to_backup".into(),
+        )
+    );
 
     // Partial updates leave untouched fields intact.
     let response = call(
@@ -588,6 +617,33 @@ async fn console_policy_template_and_apply_are_atomic() -> anyhow::Result<()> {
     assert_eq!(body(response).await, policy);
     assert_eq!(audit_count(&db, "write.llm_policy").await?, 4);
 
+    // One-click hybrid apply must not wipe the saved effort policy.
+    let response = call(
+        &app,
+        "PUT",
+        &policy_a,
+        &cookie,
+        &csrf,
+        json!({
+            "hide_reasoning_effort": true,
+            "allowed_reasoning_efforts": ["low", "medium"],
+            "default_reasoning_effort": "medium",
+            "hybrid_failover_mode": "failover_to_backup",
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = call(&app, "GET", &policy_a, &cookie, &csrf, Value::Null).await;
+    let before_apply = body(response).await;
+    assert_eq!(before_apply["hide_reasoning_effort"], json!(true));
+    assert_eq!(
+        before_apply["allowed_reasoning_efforts"],
+        json!(["low", "medium"])
+    );
+    assert_eq!(before_apply["default_reasoning_effort"], "medium");
+    assert_eq!(before_apply["hybrid_failover_mode"], "failover_to_backup");
+    assert_eq!(audit_count(&db, "write.llm_policy").await?, 5);
+
     // Apply in template failover mode: domestic primary + overseas backup.
     let response = call(&app, "POST", &apply_a, &cookie, &csrf, json!({})).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -639,6 +695,15 @@ async fn console_policy_template_and_apply_are_atomic() -> anyhow::Result<()> {
             .fetch_one(db.pool())
             .await?;
     assert_eq!(mode, "failover_to_backup");
+    let response = call(&app, "GET", &policy_a, &cookie, &csrf, Value::Null).await;
+    let after_apply = body(response).await;
+    assert_eq!(after_apply["hide_reasoning_effort"], json!(true));
+    assert_eq!(
+        after_apply["allowed_reasoning_efforts"],
+        json!(["low", "medium"])
+    );
+    assert_eq!(after_apply["default_reasoning_effort"], "medium");
+    assert_eq!(after_apply["hybrid_failover_mode"], "failover_to_backup");
 
     // Re-apply in strict single mode: redundant overseas binding is deleted.
     let response = call(
