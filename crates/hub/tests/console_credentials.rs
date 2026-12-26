@@ -207,6 +207,24 @@ async fn deleting_a_referenced_credential_is_explicit_and_then_final() -> anyhow
     )
     .await;
     assert_eq!(listed.as_array().unwrap().len(), 2);
+    let hint_of = |id: &Value| {
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == *id)
+            .and_then(|c| c["key_hint"].as_str().map(str::to_owned))
+            .expect("credential hint")
+    };
+    assert_eq!(hint_of(&old["id"]), "sk-...1W54");
+    // `pk-` SiliconFlow keys keep their prefix in the non-reversible hint and
+    // the plaintext key never appears in admin responses.
+    assert_eq!(hint_of(&new["id"]), "pk-...jbje");
+    let listed_text = listed.to_string();
+    assert!(!listed_text.contains("sk-old-secret-1W54"), "{listed_text}");
+    assert!(!listed_text.contains("pk-new-secret-jbje"), "{listed_text}");
+    assert!(!old.to_string().contains("sk-old-secret-1W54"));
+    assert!(!new.to_string().contains("pk-new-secret-jbje"));
 
     // Once the route no longer references it, deletion is real and visible in
     // the database and in the admin list.
@@ -244,6 +262,7 @@ async fn deleting_a_referenced_credential_is_explicit_and_then_final() -> anyhow
         .map(|c| c["id"].as_str().unwrap())
         .collect();
     assert_eq!(ids, vec![new["id"].as_str().unwrap()]);
+    assert_eq!(listed[0]["key_hint"], "pk-...jbje");
 
     // Deleting an already removed credential is reported, not silently ignored.
     let (status, _) = req(
@@ -310,6 +329,18 @@ async fn credential_probe_reports_success_and_failure_without_leaking_key() -> a
         "pk-probe-secret-1234",
     )
     .await;
+    let (status, listed) = req(
+        &app,
+        "GET",
+        "/api/admin/credentials",
+        &cookie,
+        &csrf,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, S::OK);
+    assert_eq!(listed[0]["key_hint"], "pk-...1234");
+    assert!(!listed.to_string().contains("pk-probe-secret-1234"));
     let path = format!(
         "/api/admin/credentials/{}/test",
         good["id"].as_str().unwrap()

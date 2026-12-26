@@ -201,6 +201,8 @@ function inspect() {
       let picker = false,
         catalogHits = 0,
         orCatalogHits = 0,
+        sfCatalogHits = 0,
+        sfCatalogMode = "live",
         fxRefreshes = 0,
         fxSyncs = 0;
       let teamPolicy = {
@@ -242,17 +244,17 @@ function inspect() {
         {
           id: "reg-sf",
           public_model_id: "deepseek-v3.2",
-          upstream_model_id: "Pro/deepseek-ai/DeepSeek-V3.2",
+          upstream_model_id: "deepseek-ai/DeepSeek-V3.2",
           display_name: "DeepSeek V3.2",
           supports_thinking: true,
           group_key: "siliconflow",
-          context_window: 128000,
+          context_window: 163840,
           max_output_tokens: 8192,
           cost_version: 1,
           billing_version: 1,
           currency: "CNY",
-          cost_rates: [2000000, 0, 0, 8000000],
-          billing_rates: [2000000, 0, 0, 8000000],
+          cost_rates: [4000000, 400000, 0, 6000000],
+          billing_rates: [4000000, 400000, 0, 6000000],
           enabled: true,
         },
         {
@@ -719,6 +721,87 @@ function inspect() {
           return r.fulfill({ json: hybridTemplate });
         }
         if (u.pathname === "/api/admin/catalog/siliconflow") {
+          sfCatalogHits++;
+          const common = {
+            currency: "CNY",
+            is_pro: false,
+            pricing_known: true,
+            max_output_tokens: 8192,
+            supports_thinking: true,
+          };
+          const liveModels = [
+            {
+              ...common,
+              public_model_id: "pro-deepseek-v3.2",
+              upstream_model_id: "Pro/deepseek-ai/DeepSeek-V3.2",
+              display_name: "DeepSeek V3.2",
+              family: "deepseek",
+              is_pro: true,
+              context_window: 163840,
+              cost_cny_per_1m: [4000000, 400000, 0, 6000000],
+            },
+            {
+              ...common,
+              public_model_id: "deepseek-v3.2",
+              upstream_model_id: "deepseek-ai/DeepSeek-V3.2",
+              display_name: "DeepSeek V3.2",
+              family: "deepseek",
+              context_window: 163840,
+              cost_cny_per_1m: [4000000, 400000, 0, 6000000],
+            },
+            {
+              ...common,
+              public_model_id: "qwen3-235b-a22b-instruct-2507",
+              upstream_model_id: "Qwen/Qwen3-235B-A22B-Instruct-2507",
+              display_name: "Qwen3 235B A22B",
+              family: "qwen",
+              context_window: 262144,
+              cost_cny_per_1m: [2500000, 0, 0, 10000000],
+            },
+            {
+              ...common,
+              public_model_id: "glm-4.6",
+              upstream_model_id: "zai-org/GLM-4.6",
+              display_name: "GLM-4.6",
+              family: "glm",
+              context_window: 200000,
+              cost_cny_per_1m: [1000000, 0, 0, 4000000],
+            },
+            {
+              ...common,
+              public_model_id: "kimi-k2-instruct",
+              upstream_model_id: "moonshotai/Kimi-K2-Instruct",
+              display_name: "Kimi K2 Instruct",
+              family: "kimi",
+              supports_thinking: false,
+              context_window: 131072,
+              cost_cny_per_1m: [1000000, 0, 0, 4000000],
+            },
+            {
+              ...common,
+              public_model_id: "future-mystery-9b",
+              upstream_model_id: "acme/Future-Mystery-9B",
+              display_name: "Future Mystery 9B",
+              family: "other",
+              supports_thinking: false,
+              pricing_known: false,
+              context_window: 0,
+              max_output_tokens: 0,
+              cost_cny_per_1m: [0, 0, 0, 0],
+            },
+          ];
+          if (sfCatalogMode === "fallback")
+            return r.fulfill({
+              json: {
+                source: "fallback",
+                fetched_at: created_at,
+                currency: "CNY",
+                default_currency: "CNY",
+                group_key: "siliconflow",
+                error: "上游暂不可用，当前显示内置后备目录",
+                models: [liveModels[0], liveModels[1]],
+              },
+            });
           return r.fulfill({
             json: {
               source: "live",
@@ -727,52 +810,7 @@ function inspect() {
               default_currency: "CNY",
               group_key: "siliconflow",
               error: null,
-              models: [
-                {
-                  public_model_id: "deepseek-v3.2",
-                  upstream_model_id: "Pro/deepseek-ai/DeepSeek-V3.2",
-                  display_name: "DeepSeek V3.2",
-                  family: "deepseek",
-                  supports_thinking: true,
-                  context_window: 128000,
-                  max_output_tokens: 8192,
-                  currency: "CNY",
-                  cost_cny_per_1m: [2000000, 0, 0, 8000000],
-                },
-                {
-                  public_model_id: "qwen3-235b",
-                  upstream_model_id: "Qwen/Qwen3-235B-A22B-Instruct-2507",
-                  display_name: "Qwen3 235B A22B",
-                  family: "qwen",
-                  supports_thinking: true,
-                  context_window: 128000,
-                  max_output_tokens: 8192,
-                  currency: "CNY",
-                  cost_cny_per_1m: [1500000, 0, 0, 6000000],
-                },
-                {
-                  public_model_id: "glm-4.6",
-                  upstream_model_id: "zai-org/GLM-4.6",
-                  display_name: "GLM-4.6",
-                  family: "glm",
-                  supports_thinking: true,
-                  context_window: 200000,
-                  max_output_tokens: 8192,
-                  currency: "CNY",
-                  cost_cny_per_1m: [1000000, 0, 0, 4000000],
-                },
-                {
-                  public_model_id: "kimi-k2",
-                  upstream_model_id: "moonshotai/Kimi-K2-Instruct",
-                  display_name: "Kimi K2 Instruct",
-                  family: "kimi",
-                  supports_thinking: false,
-                  context_window: 128000,
-                  max_output_tokens: 8192,
-                  currency: "CNY",
-                  cost_cny_per_1m: [1000000, 0, 0, 4000000],
-                },
-              ],
+              models: liveModels,
             },
           });
         }
@@ -936,13 +974,20 @@ function inspect() {
               if (resource === "routes") pickerRoutes.push({ ...body, id });
               else if (resource === "endpoints")
                 pickerEndpoints.push({ ...body, id });
-              else
+              else {
+                const rawKey = String(body.key || "").trim();
+                const hintPrefix = /^pk-/i.test(rawKey)
+                  ? "pk-…"
+                  : /^sk-/i.test(rawKey)
+                    ? "sk-…"
+                    : "…";
                 pickerCredentials.push({
                   id,
                   endpoint_id: body.endpoint_id,
-                  key_hint: "sk-…" + String(body.key || "").slice(-4),
+                  key_hint: hintPrefix + rawKey.slice(-4),
                   enabled: body.enabled,
                 });
+              }
               return r.fulfill({ json: { id } });
             }
             if (r.request().method() === "DELETE") {
@@ -989,7 +1034,7 @@ function inspect() {
           return r.fulfill({ json: fixtures[key] ?? [] });
         }
         const file = u.pathname.slice(1) || "index.html";
-        if (!["index.html", "style.css", "app.js"].includes(file))
+        if (!["index.html", "style.css", "app.js", "favicon.svg"].includes(file))
           return r.fulfill({ status: 204 });
         return r.fulfill({
           path: path.join(__dirname, "../console", file),
@@ -1036,6 +1081,24 @@ function inspect() {
       }
       await p.goto("https://mock.invalid");
       await p.locator("#login").waitFor();
+      // Official AgenTeam brand mark and favicon replace the old "A" square.
+      assert.equal(
+        await p.locator('link[rel="icon"]').getAttribute("href"),
+        "/favicon.svg",
+      );
+      const faviconText = await p.evaluate(() =>
+        fetch("/favicon.svg").then((r) => (r.ok ? r.text() : "")),
+      );
+      assert.ok(faviconText.includes('viewBox="0 0 32 32"'));
+      assert.ok(faviconText.includes("#E3876A"));
+      assert.ok(faviconText.includes("prefers-color-scheme: dark"));
+      const loginMark = p.locator(".login-brand .brand-mark");
+      assert.equal((await loginMark.innerText()).trim(), "");
+      assert.equal(await loginMark.locator("svg.brand-mark-svg").count(), 1);
+      assert.equal(
+        await loginMark.locator("svg rect").first().getAttribute("fill"),
+        "#E3876A",
+      );
       await snap("login");
       await p.keyboard.press("Tab");
       assert.ok(
@@ -1054,6 +1117,29 @@ function inspect() {
       await p.fill("[name=password]", "mock");
       await p.click("#login button[type=submit],#login .btn-primary");
       await p.locator(".org-link").waitFor();
+      const sidebarMark = p.locator(".rail-brand .brand-mark");
+      assert.equal((await sidebarMark.innerText()).trim(), "");
+      assert.equal(
+        await sidebarMark.locator('svg[data-icon="AgenTeam"]').count(),
+        1,
+      );
+      assert.equal(
+        await sidebarMark.locator("svg rect").first().getAttribute("fill"),
+        "#E3876A",
+      );
+      assert.equal(await sidebarMark.locator("rect.brand-eye").count(), 4);
+      assert.equal(
+        await sidebarMark
+          .locator("rect.brand-eye")
+          .first()
+          .evaluate((e) => getComputedStyle(e).fill),
+        colorScheme === "dark" ? "rgb(21, 24, 28)" : "rgb(255, 255, 255)",
+      );
+      const sidebarSvgBox = await sidebarMark.locator("svg").boundingBox();
+      assert.ok(
+        sidebarSvgBox.width >= 28 && sidebarSvgBox.height >= 28,
+        "sidebar logo is not cropped or collapsed",
+      );
       const brandEmblem = p.locator(".org-link .org-emblem.agenteam");
       assert.equal(await brandEmblem.count(), 1);
       assert.equal(
@@ -1173,6 +1259,17 @@ function inspect() {
         message("失败", "error");
       });
       check((await p.locator(".toast").count()) === 2, "stack");
+      // Toasts are anchored to the bottom edge so they never cover tab labels.
+      const toastStackBox = await p.locator(".toast-stack").boundingBox();
+      const vpSize = p.viewportSize();
+      check(
+        toastStackBox.y > vpSize.height / 2,
+        "toast stack anchored near bottom",
+      );
+      check(
+        vpSize.height - (toastStackBox.y + toastStackBox.height) <= 40,
+        "toast stack bottom inset",
+      );
       if (await p.locator(".toast button").count()) {
         assert.equal(
           await p
@@ -1578,6 +1675,73 @@ function inspect() {
         .allTextContents();
       assert.equal(primaryOpts.length, 4);
       assert.ok(primaryOpts.some((x) => x.includes("openrouter")));
+      // Two independent pool columns, checkbox aligned with its label text,
+      // and the footer note has breathing room below the pools.
+      const poolEls = ht.locator(".ht-pool");
+      assert.equal(await poolEls.count(), 2);
+      assert.deepEqual(
+        await poolEls.locator("strong").allTextContents(),
+        ["海外模型池", "国内模型池"],
+      );
+      const overseasPoolBox = await poolEls.nth(0).boundingBox();
+      const domesticPoolBox = await poolEls.nth(1).boundingBox();
+      assert.ok(
+        domesticPoolBox.x >= overseasPoolBox.x + overseasPoolBox.width,
+        "overseas and domestic pools sit side by side",
+      );
+      assert.ok(
+        Math.abs(domesticPoolBox.y - overseasPoolBox.y) < 2,
+        "pool columns share a top edge",
+      );
+      const domesticPool = poolEls.nth(1);
+      const domesticDeepSeek = domesticPool
+        .locator("label")
+        .filter({ hasText: "DeepSeek V3.2" });
+      await domesticDeepSeek.waitFor();
+      assert.ok(await domesticDeepSeek.locator("input").isChecked());
+      const checkAlign = await domesticDeepSeek.evaluate((l) => {
+        const cb = l.querySelector("input").getBoundingClientRect();
+        const textNode = [...l.childNodes].find(
+          (n) => n.nodeType === 3 && n.textContent.trim(),
+        );
+        const range = document.createRange();
+        range.selectNodeContents(textNode);
+        const t = range.getBoundingClientRect();
+        const r = l.getBoundingClientRect();
+        return {
+          cb: { l: cb.left, t: cb.top, r: cb.right, b: cb.bottom, w: cb.width },
+          t: { l: t.left, t: t.top, r: t.right, b: t.bottom },
+          l: { l: r.left, t: r.top, r: r.right, b: r.bottom },
+        };
+      });
+      assert.ok(checkAlign.cb.w >= 14, "checkbox hit area");
+      assert.ok(
+        checkAlign.cb.l >= checkAlign.l.l &&
+          checkAlign.cb.t >= checkAlign.l.t &&
+          checkAlign.cb.b <= checkAlign.l.b,
+        "checkbox stays inside its row",
+      );
+      assert.ok(
+        checkAlign.t.l >= checkAlign.cb.r,
+        "label text sits beside the checkbox",
+      );
+      assert.ok(
+        Math.abs(checkAlign.t.t - checkAlign.cb.t) <= 8,
+        "checkbox top aligns with text",
+      );
+      assert.ok(
+        checkAlign.t.r <= checkAlign.l.r && checkAlign.t.b <= checkAlign.l.b,
+        "label text stays inside its row",
+      );
+      assert.ok(
+        !(await domesticPool.innerText()).includes("¥0.00"),
+        "domestic pool has no fake zero prices",
+      );
+      // Toggling the domestic pool checkbox updates the saved template state.
+      await domesticDeepSeek.locator("input").uncheck();
+      assert.equal(await domesticDeepSeek.locator("input").isChecked(), false);
+      await domesticDeepSeek.locator("input").check();
+      assert.equal(await domesticDeepSeek.locator("input").isChecked(), true);
       await ht.locator("select").nth(1).selectOption("route-or");
       await ht
         .locator(".ht-pool")
@@ -1585,14 +1749,49 @@ function inspect() {
         .locator("label")
         .filter({ hasText: "Claude Opus 4.6" })
         .waitFor();
+      assert.ok(await domesticDeepSeek.locator("input").isChecked());
+      const overseasLabels = ht.locator(".ht-pool").nth(0).locator("label");
+      assert.equal(await overseasLabels.count(), 3);
+      const overseasBoxes = [];
+      for (let i = 0; i < 3; i++)
+        overseasBoxes.push(await overseasLabels.nth(i).boundingBox());
+      for (let i = 0; i < overseasBoxes.length; i++)
+        for (let j = i + 1; j < overseasBoxes.length; j++) {
+          const a = overseasBoxes[i],
+            b = overseasBoxes[j];
+          assert.ok(
+            !(
+              a.x < b.x + b.width - 1 &&
+              b.x < a.x + a.width - 1 &&
+              a.y < b.y + b.height - 1 &&
+              b.y < a.y + a.height - 1
+            ),
+            "overseas pool rows do not overlap",
+          );
+        }
+      for (const box of overseasBoxes) {
+        assert.ok(
+          box.x >= overseasPoolBox.x - 1 &&
+            box.x + box.width <=
+              overseasPoolBox.x + overseasPoolBox.width + 1,
+          "overseas pool rows stay inside the left column",
+        );
+      }
+      const htNote = ht.locator(".ht-note");
+      assert.equal(
+        await htNote.innerText(),
+        "保存后可在组织详情或新建组织时一键应用",
+      );
+      const poolsBox = await ht.locator(".ht-pools").boundingBox();
+      const noteBox = await htNote.boundingBox();
       assert.ok(
-        await ht
-          .locator(".ht-pool")
-          .nth(1)
-          .locator("label")
-          .filter({ hasText: "DeepSeek V3.2" })
-          .locator("input")
-          .isChecked(),
+        noteBox.y >= poolsBox.y + poolsBox.height + 8,
+        "template note has breathing room below the pools",
+      );
+      assert.ok(
+        noteBox.x >= poolsBox.x - 1 &&
+          noteBox.x + noteBox.width <= poolsBox.x + poolsBox.width + 1,
+        "template note stays inside the card",
       );
       await ht.locator("select").nth(3).selectOption("failover_to_backup");
       await button("保存全局模板").click();
@@ -1613,35 +1812,95 @@ function inspect() {
       const sf = p.locator(".sf-section");
       await sf.getByText("硅基流动官方模型目录", { exact: true }).waitFor();
       assert.ok((await sf.locator(".sf-status").innerText()).includes("实时目录"));
-      assert.equal(await sf.locator(".sf-vendor").count(), 4);
-      assert.equal(await sf.locator(".sf-row").count(), 4);
+      assert.equal(await sf.locator(".sf-vendor").count(), 5);
+      assert.equal(await sf.locator(".sf-row").count(), 6);
+      // Non-chat models (OCR, embeddings, rerankers, speech, image/video) are
+      // filtered out of the chat catalog.
+      assert.equal(
+        await sf.locator(".sf-row").filter({ hasText: /ocr/i }).count(),
+        0,
+      );
+      const allSfText = (await sf.locator(".sf-row").allInnerTexts()).join(
+        "\n",
+      );
+      assert.ok(!allSfText.includes("¥0.00"), "no fake zero price");
+      assert.ok(!/上下文 0\b/.test(allSfText), "no fake zero context");
+      assert.ok(!/输出 0\b/.test(allSfText), "no fake zero output");
+      // Pro and standard DeepSeek-V3.2 are distinct rows, ids, and badges.
+      const proDs = sf
+        .locator(".sf-row")
+        .filter({ hasText: "上游 Pro/deepseek-ai/DeepSeek-V3.2" });
+      const stdDs = sf
+        .locator(".sf-row")
+        .filter({ hasText: "上游 deepseek-ai/DeepSeek-V3.2" });
+      assert.equal(await proDs.count(), 1);
+      assert.equal(await stdDs.count(), 1);
+      assert.equal(await proDs.locator(".sf-pro").innerText(), "Pro");
+      assert.equal(await stdDs.locator(".sf-pro").count(), 0);
+      assert.equal(await proDs.locator(".sf-id").innerText(), "pro-deepseek-v3.2");
+      assert.equal(await stdDs.locator(".sf-id").innerText(), "deepseek-v3.2");
+      for (const row of [proDs, stdDs]) {
+        const text = await row.innerText();
+        for (const part of ["¥4.00 / ¥6.00", "CNY · 百万 Token"])
+          assert.ok(text.includes(part), part);
+      }
+      // Unknown-pricing models never render fake zeros and cannot be enabled.
+      const unknownRow = sf.locator(".sf-row.sf-row-unknown");
+      assert.equal(await unknownRow.count(), 1);
+      const unknownText = await unknownRow.innerText();
+      for (const part of [
+        "Future Mystery 9B",
+        "future-mystery-9b",
+        "待填定价",
+        "官方未公布",
+        "上下文 —",
+        "输出 —",
+      ])
+        assert.ok(unknownText.includes(part), part);
+      const writesBeforeUnknown = pickerWrites.length;
+      await unknownRow.locator("input").click();
+      const unknownToast = p.locator(".toast-error", {
+        hasText: "该模型暂无官方公布定价，请先在「模型目录与定价」手动填写价格后再启用",
+      });
+      await unknownToast.waitFor();
+      const tabsBox = await p.locator(".picker-tabs").boundingBox();
+      const unknownToastBox = await unknownToast.boundingBox();
+      assert.ok(
+        unknownToastBox.y >= tabsBox.y + tabsBox.height,
+        "toast does not cover picker tabs",
+      );
+      assert.equal(await unknownRow.locator("input").isChecked(), false);
+      assert.equal(pickerWrites.length, writesBeforeUnknown);
+      await unknownToast.locator(".toast-close").click();
+      await unknownToast.waitFor({ state: "detached" });
       const qwen = sf.locator(".sf-row").filter({ hasText: "Qwen3 235B A22B" });
       const qwenText = await qwen.innerText();
       for (const part of [
-        "qwen3-235b",
+        "qwen3-235b-a22b-instruct-2507",
         "上游 Qwen/Qwen3-235B-A22B-Instruct-2507",
-        "¥1.50 / ¥6.00",
+        "¥2.50 / ¥10.00",
         "CNY · 百万 Token",
       ])
         assert.ok(qwenText.includes(part), part);
+      assert.ok(!qwenText.includes("上下文 0"));
       assert.equal(await sf.locator(".sf-vendor").nth(1).locator("summary").innerText().then((x) => x.includes("通义千问 Qwen")), true);
       await qwen.locator("input").check();
       await p.waitForFunction(() => !document.querySelector(".sf-row input:disabled"));
       assert.deepEqual(pickerWrites.at(-1), {
         resource: "models",
         body: {
-          public_model_id: "qwen3-235b",
+          public_model_id: "qwen3-235b-a22b-instruct-2507",
           upstream_model_id: "Qwen/Qwen3-235B-A22B-Instruct-2507",
           display_name: "Qwen3 235B A22B",
           supports_thinking: true,
           group_key: "siliconflow",
-          context_window: 128000,
+          context_window: 262144,
           max_output_tokens: 8192,
           cost_version: 1,
           billing_version: 1,
           currency: "CNY",
-          cost_rates: [1500000, 0, 0, 6000000],
-          billing_rates: [1500000, 0, 0, 6000000],
+          cost_rates: [2500000, 0, 0, 10000000],
+          billing_rates: [2500000, 0, 0, 10000000],
           enabled: true,
         },
       });
@@ -1654,13 +1913,85 @@ function inspect() {
         },
       });
       assert.ok(await qwen.locator("input").isChecked());
+      const postsAfterQwen = pickerPosts.length;
+      // Enabling the Pro and standard variants registers separate models and
+      // binds each without overwriting the other.
+      await proDs.locator("input").check();
+      await p.waitForFunction(() => !document.querySelector(".sf-row input:disabled"));
+      assert.deepEqual(pickerWrites.at(-1), {
+        resource: "bindings",
+        body: {
+          team_id: "one",
+          route_id: "route-sf",
+          model: "reg-3",
+          group_key: "siliconflow",
+          enabled: true,
+        },
+      });
+      assert.equal(pickerPosts.length, postsAfterQwen);
+      const postsAfterPro = pickerPosts.length;
+      const proReg = registry.find((m) => m.id === "reg-3");
+      assert.equal(proReg.public_model_id, "pro-deepseek-v3.2");
+      assert.equal(proReg.upstream_model_id, "Pro/deepseek-ai/DeepSeek-V3.2");
+      assert.equal(proReg.display_name, "DeepSeek V3.2 · Pro");
+      await stdDs.locator("input").check();
+      await p.waitForFunction(() => !document.querySelector(".sf-row input:disabled"));
+      assert.deepEqual(pickerWrites.at(-1), {
+        resource: "bindings",
+        body: {
+          team_id: "one",
+          route_id: "route-sf",
+          model: "reg-sf",
+          group_key: "siliconflow",
+          enabled: true,
+        },
+      });
+      assert.ok(await proDs.locator("input").isChecked());
+      assert.ok(await stdDs.locator("input").isChecked());
+      assert.equal(pickerPosts.length, postsAfterPro);
+      assert.notEqual(
+        registry.find((m) => m.id === "reg-3").public_model_id,
+        registry.find((m) => m.id === "reg-sf").public_model_id,
+      );
       await sf.locator(".sf-filters input[type=search]").fill("qwen");
       assert.equal(await sf.locator(".sf-row").count(), 1);
       await sf.locator(".sf-filters input[type=search]").fill("");
       await sf.locator(".sf-only input").check();
-      assert.equal(await sf.locator(".sf-row").count(), 1);
+      assert.equal(await sf.locator(".sf-row").count(), 3);
       await sf.locator(".sf-only input").uncheck();
-      assert.equal(await sf.locator(".sf-row").count(), 4);
+      assert.equal(await sf.locator(".sf-row").count(), 6);
+      // Refreshing the live directory and the built-in fallback keep real
+      // prices and never fabricate zeros.
+      const hitsBeforeRefresh = sfCatalogHits;
+      await button("刷新硅基流动目录").click();
+      const refreshToast = p.locator(".toast-success", {
+        hasText: "硅基流动目录已刷新",
+      });
+      await refreshToast.waitFor();
+      assert.ok(sfCatalogHits > hitsBeforeRefresh);
+      const refreshTabsBox = await p.locator(".picker-tabs").boundingBox();
+      const refreshToastBox = await refreshToast.boundingBox();
+      assert.ok(
+        refreshToastBox.y >= refreshTabsBox.y + refreshTabsBox.height,
+        "refresh toast does not cover picker tabs",
+      );
+      await refreshToast.locator(".toast-close").click();
+      await refreshToast.waitFor({ state: "detached" });
+      sfCatalogMode = "fallback";
+      await button("刷新硅基流动目录").click();
+      await sf
+        .locator(".sf-status")
+        .getByText("内置后备目录", { exact: true })
+        .waitFor();
+      assert.equal(await sf.locator(".sf-row").count(), 2);
+      const fallbackRowsText = (
+        await sf.locator(".sf-row").allInnerTexts()
+      ).join("\n");
+      assert.ok(!fallbackRowsText.includes("¥0.00"));
+      assert.ok(fallbackRowsText.includes("¥4.00 / ¥6.00"));
+      await sf.getByText("上游暂不可用，当前显示内置后备目录", { exact: true }).waitFor();
+      await p.locator(".toast").first().waitFor({ state: "hidden", timeout: 6000 });
+      sfCatalogMode = "live";
       // OpenRouter official catalog picker with USD + live CNY one-click import.
       await p
         .getByRole("tab", { name: "OpenRouter", exact: true })
@@ -1717,7 +2048,7 @@ function inspect() {
         team: "one",
         body: {
           route_id: "route-or",
-          model_ids: ["reg-3"],
+          model_ids: ["reg-4"],
           bind_all_enabled_models: false,
         },
       });
@@ -1731,7 +2062,7 @@ function inspect() {
         body: {
           team_id: "one",
           route_id: "route-or",
-          model: "reg-3",
+          model: "reg-4",
           group_key: "openrouter",
           enabled: false,
         },
@@ -1901,6 +2232,62 @@ function inspect() {
         enabled: true,
         id: "ep-new-1",
       });
+      // SiliconFlow channel with a pk- key: the non-reversible hint keeps the
+      // prefix and the plaintext key never reaches the DOM.
+      await button("新建渠道").click();
+      const sfChannelDlg = p.locator("dialog[open]");
+      await sfChannelDlg.waitFor();
+      await sfChannelDlg.locator(".channel-presets button").nth(2).click();
+      const sfPlainKey = "pk-sf-live-secret-9f2a";
+      await sfChannelDlg.locator("input").nth(4).fill(sfPlainKey);
+      await sfChannelDlg.getByRole("button", { name: "创建渠道" }).click();
+      await sfChannelDlg.waitFor({ state: "hidden" });
+      assert.deepEqual(channelWrites.slice(-3), [
+        {
+          resource: "endpoints",
+          body: {
+            vendor: "siliconflow",
+            base_url: "https://api.siliconflow.cn",
+            region: "cn",
+            compliance: "approved",
+            protocol: "anthropic_messages",
+            enabled: true,
+          },
+        },
+        {
+          resource: "credentials",
+          body: { endpoint_id: "ep-new-4", key: sfPlainKey, enabled: true },
+        },
+        {
+          resource: "routes",
+          body: {
+            endpoint_id: "ep-new-4",
+            credential_id: "cred-new-5",
+            group_key: "siliconflow",
+            enabled: true,
+          },
+        },
+      ]);
+      const pkCard = p
+        .locator(".card")
+        .filter({ hasText: "https://api.siliconflow.cn" })
+        .filter({ hasText: "pk-…9f2a" });
+      assert.equal(await pkCard.count(), 1);
+      await pkCard.locator("summary").click();
+      await pkCard
+        .locator("table")
+        .first()
+        .locator("tr")
+        .filter({ hasText: "pk-…9f2a" })
+        .waitFor();
+      assert.ok(
+        !(await p.locator("body").innerText()).includes(sfPlainKey),
+        "plaintext key leaked into the UI",
+      );
+      assert.ok(
+        !(await p.locator("body").innerHTML()).includes(sfPlainKey),
+        "plaintext key leaked into the DOM",
+      );
       // Credential connectivity probe: loading state, inline success/failure,
       // and an explicit conflict when deleting a route-referenced key.
       const sfCard = p
@@ -1979,10 +2366,10 @@ function inspect() {
       await snap("models-grouped");
       const filterBtns = p.locator(".upstream-filter-bar .upstream-filter");
       assert.deepEqual(await filterBtns.allTextContents(), [
-        "全部上游 (7)",
+        "全部上游 (8)",
         "anthropic (2)",
         "openrouter (2)",
-        "siliconflow (2)",
+        "siliconflow (3)",
         "zenmux (2)",
         "未绑定上游 (1)",
       ]);
@@ -2015,18 +2402,29 @@ function inspect() {
       // Filter to a single upstream and verify shortcut prefill.
       await p
         .locator(".upstream-filter-bar")
-        .getByRole("button", { name: "siliconflow (2)", exact: true })
+        .getByRole("button", { name: "siliconflow (3)", exact: true })
         .click();
       assert.equal(await p.locator(".upstream-card").count(), 1);
       assert.equal(
         await p.locator(".upstream-card h2.card-title").innerText(),
         "siliconflow",
       );
-      assert.ok(
-        (await p.locator(".upstream-card").innerText()).includes(
-          "https://api.siliconflow.cn",
-        ),
-      );
+      const sfSectionText = await p.locator(".upstream-card").innerText();
+      assert.ok(sfSectionText.includes("https://api.siliconflow.cn"));
+      // Models enabled from the SiliconFlow picker are synced into the model
+      // directory with their real CNY prices and Pro/standard rows intact.
+      for (const part of [
+        "Qwen3 235B A22B",
+        "qwen3-235b-a22b-instruct-2507",
+        "2.5 / 0 / 0 / 10",
+        "DeepSeek V3.2 · Pro",
+        "pro-deepseek-v3.2",
+        "DeepSeek V3.2",
+        "3 个模型",
+      ])
+        assert.ok(sfSectionText.includes(part), part);
+      assert.ok(sfSectionText.includes("4 / 0.4 / 0 / 6"));
+      assert.ok(!sfSectionText.includes("待填定价"));
       await p
         .locator(".upstream-card")
         .getByRole("button", { name: "在此上游新增模型", exact: true })
@@ -2066,12 +2464,12 @@ function inspect() {
         .click();
       await p
         .locator(".upstream-filter-bar")
-        .getByRole("button", { name: "全部上游 (6)", exact: true })
+        .getByRole("button", { name: "全部上游 (7)", exact: true })
         .waitFor();
       assert.equal(
         await p
           .locator(".upstream-filter-bar")
-          .getByRole("button", { name: "全部上游 (6)", exact: true })
+          .getByRole("button", { name: "全部上游 (7)", exact: true })
           .getAttribute("aria-pressed"),
         "true",
       );
@@ -2113,12 +2511,12 @@ function inspect() {
       await nav(2).click();
       await p.locator(".upstream-filter-bar").waitFor();
       assert.deepEqual(await filterBtns.allTextContents(), [
-        "全部上游 (6)",
+        "全部上游 (7)",
         "anthropic (2)",
         "bailian (0)",
         "deepseek (0)",
         "openrouter (2)",
-        "siliconflow (2)",
+        "siliconflow (3)",
         "zenmux (2)",
       ]);
       assert.deepEqual(

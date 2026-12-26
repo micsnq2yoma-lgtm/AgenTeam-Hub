@@ -15,6 +15,8 @@
   --ink-secondary: light-dark(#3d3d3d, #ffffff91);
   --ink-muted: light-dark(#666, #9c9c9c);
   --ink-subtle: var(--ink-muted);
+  --brand-ink: light-dark(#0c151d, #e8eaed);
+  --brand-eye: light-dark(#fff, #15181c);
   --primary: light-dark(#191919, #efefef);
   --primary-hover: light-dark(#3d3d3d, #ddd);
   --accent: light-dark(#b8593a, #d97757);
@@ -123,17 +125,23 @@ textarea {
 .brand-mark {
   width: 32px;
   height: 32px;
-  border-radius: 8px;
-  background: var(--primary);
-  color: var(--paper);
-  font-weight: 800;
-  font-size: 14px;
+  flex: none;
+  color: var(--brand-ink);
   display: inline-flex;
   align-items: center;
   justify-content: center;
 }
-.brand-mark .t {
-  color: var(--paper);
+.brand-mark-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.brand-mark-svg .brand-eye {
+  fill: var(--brand-eye);
+}
+.login-brand .brand-mark {
+  width: 30px;
+  height: 30px;
 }
 .login-title {
   font-size: 18px;
@@ -682,7 +690,7 @@ td.right > .row {
 
 .two-col-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 16px;
 }
 .preset-grid-10 {
@@ -750,8 +758,35 @@ td.right > .row {
   padding-top: 12px;
   border-top: 1px solid var(--line);
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
   gap: 8px;
+}
+.model-check-grid > label {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.model-check-grid > label:hover {
+  background: var(--hover-bg);
+}
+.model-check-grid > label:has(input:checked) {
+  background: var(--bg-card);
+  border-color: var(--ink-muted);
+}
+.model-check-grid > label > input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  flex: none;
 }
 .model-check-item {
   padding: 8px 11px;
@@ -873,7 +908,7 @@ td.right > .row {
 
 .toast-stack {
   position: fixed;
-  inset: 64px 12px auto;
+  inset: auto 12px 24px;
   display: grid;
   justify-items: center;
   gap: 8px;
@@ -1429,6 +1464,29 @@ input::placeholder {
 }
 .sf-name {
   overflow-wrap: anywhere;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.sf-pro {
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.4;
+  color: var(--ink);
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+}
+.sf-row-unknown .sf-name {
+  color: var(--ink-secondary);
+}
+.sf-cny-unknown {
+  color: var(--warning);
+}
+.sf-price .muted {
+  line-height: 1.4;
 }
 .sf-id {
   font-size: 12px;
@@ -1458,11 +1516,37 @@ input::placeholder {
 .ht-section {
   margin-top: 16px;
 }
+.ht-section .card-pad {
+  padding-bottom: 20px;
+}
 .ht-pools {
   align-items: start;
+  gap: 14px;
+}
+.ht-pool {
+  min-width: 0;
+  gap: 4px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg-subtle);
 }
 .ht-pool > strong {
   font-size: 13px;
+}
+.ht-pool > .muted {
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.ht-pool .model-check-grid {
+  margin-top: 8px;
+  padding-top: 10px;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+}
+.ht-note {
+  color: var(--ink-muted);
+  line-height: 1.5;
+  padding-top: 2px;
 }
 /* Unified model picker and routing page */
 .picker-tabs {

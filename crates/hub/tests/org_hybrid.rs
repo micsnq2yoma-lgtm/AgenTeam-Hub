@@ -1297,10 +1297,17 @@ async fn console_siliconflow_catalog_fallback_and_live() -> anyhow::Result<()> {
     let error = catalog["error"].as_str().expect("fallback error");
     assert!(!error.is_empty());
     let models = catalog["models"].as_array().unwrap();
-    assert_eq!(models.len(), 8);
+    assert_eq!(models.len(), 11);
     assert!(models.iter().all(|m| m["currency"] == "CNY"
         && !m["public_model_id"].as_str().unwrap().contains('/')
-        && m["cost_cny_per_1m"] == json!([0, 0, 0, 0])));
+        && m["pricing_known"] == json!(true)
+        && m["cost_cny_per_1m"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_i64().unwrap() > 0)
+        && m["context_window"].as_i64().unwrap() > 0
+        && m["max_output_tokens"].as_i64().unwrap() > 0));
     let families: Vec<&str> = catalog["families"]
         .as_array()
         .unwrap()
@@ -1310,14 +1317,25 @@ async fn console_siliconflow_catalog_fallback_and_live() -> anyhow::Result<()> {
     assert_eq!(families, vec!["deepseek", "qwen", "glm", "kimi", "minimax"]);
     let ds = models
         .iter()
-        .find(|m| m["public_model_id"] == "deepseek-v3.2")
-        .expect("deepseek fallback");
+        .find(|m| m["public_model_id"] == "pro-deepseek-v3.2")
+        .expect("pro deepseek fallback");
     assert_eq!(ds["upstream_model_id"], "Pro/deepseek-ai/DeepSeek-V3.2");
     assert_eq!(ds["display_name"], "DeepSeek V3.2");
     assert_eq!(ds["family"], "deepseek");
+    assert_eq!(ds["is_pro"], json!(true));
     assert_eq!(ds["supports_thinking"], json!(true));
-    assert_eq!(ds["context_window"], 128000);
+    assert_eq!(ds["context_window"], 163840);
     assert_eq!(ds["max_output_tokens"], 8192);
+    assert_eq!(
+        ds["cost_cny_per_1m"],
+        json!([4_000_000, 400_000, 0, 6_000_000])
+    );
+    let std_ds = models
+        .iter()
+        .find(|m| m["public_model_id"] == "deepseek-v3.2")
+        .expect("standard deepseek fallback");
+    assert_eq!(std_ds["upstream_model_id"], "deepseek-ai/DeepSeek-V3.2");
+    assert_eq!(std_ds["is_pro"], json!(false));
     assert_eq!(mock.hits.load(Ordering::SeqCst), 0);
 
     // Configure a SiliconFlow credential; live catalog splits clean public ids
@@ -1369,11 +1387,19 @@ async fn console_siliconflow_catalog_fallback_and_live() -> anyhow::Result<()> {
                 "max_tokens": 8192
             },
             {
+                "id": "deepseek-ai/DeepSeek-V3.2",
+                "display_name": "DeepSeek V3.2"
+            },
+            {
+                "id": "deepseek-ai/DeepSeek-OCR"
+            },
+            {
                 "id": "Qwen/Qwen3-235B-A22B-Instruct-2507",
                 "capabilities": {"reasoning": true}
             },
             {"id": "zai-org/GLM-4.6", "reasoning": true},
             {"id": "moonshotai/Kimi-K2-Instruct"},
+            {"id": "acme/Future-Mystery-9B"},
             {"id": "Pro/deepseek-ai/DeepSeek-V3.2"}
         ]
     })
@@ -1385,24 +1411,48 @@ async fn console_siliconflow_catalog_fallback_and_live() -> anyhow::Result<()> {
     assert!(catalog["error"].is_null());
     assert_eq!(catalog["group_key"], "siliconflow");
     let models = catalog["models"].as_array().unwrap();
-    assert_eq!(models.len(), 4, "duplicate upstream id is skipped");
+    assert_eq!(
+        models.len(),
+        6,
+        "duplicate upstream id and OCR model are skipped"
+    );
+    assert!(models
+        .iter()
+        .all(|m| m["upstream_model_id"] != "deepseek-ai/DeepSeek-OCR"));
     let families: Vec<&str> = catalog["families"]
         .as_array()
         .unwrap()
         .iter()
         .map(|f| f["family"].as_str().unwrap())
         .collect();
-    assert_eq!(families, vec!["deepseek", "qwen", "glm", "kimi"]);
+    assert_eq!(families, vec!["deepseek", "qwen", "glm", "kimi", "other"]);
     let ds = models
         .iter()
         .find(|m| m["upstream_model_id"] == "Pro/deepseek-ai/DeepSeek-V3.2")
         .expect("deepseek live");
-    assert_eq!(ds["public_model_id"], "deepseek-v3.2");
+    assert_eq!(ds["public_model_id"], "pro-deepseek-v3.2");
+    assert_eq!(ds["is_pro"], json!(true));
     assert_eq!(ds["family"], "deepseek");
     assert_eq!(ds["currency"], "CNY");
     assert_eq!(ds["supports_thinking"], json!(true));
     assert_eq!(ds["context_window"], 128000);
     assert_eq!(ds["max_output_tokens"], 8192);
+    assert_eq!(ds["pricing_known"], json!(true));
+    assert_eq!(
+        ds["cost_cny_per_1m"],
+        json!([4_000_000, 400_000, 0, 6_000_000])
+    );
+    let std_ds = models
+        .iter()
+        .find(|m| m["upstream_model_id"] == "deepseek-ai/DeepSeek-V3.2")
+        .expect("standard deepseek live");
+    assert_eq!(std_ds["public_model_id"], "deepseek-v3.2");
+    assert_eq!(std_ds["is_pro"], json!(false));
+    assert_eq!(std_ds["context_window"], 163840);
+    assert_eq!(
+        std_ds["cost_cny_per_1m"],
+        json!([4_000_000, 400_000, 0, 6_000_000])
+    );
     let qwen = models
         .iter()
         .find(|m| m["family"] == "qwen")
@@ -1413,12 +1463,30 @@ async fn console_siliconflow_catalog_fallback_and_live() -> anyhow::Result<()> {
         "Qwen/Qwen3-235B-A22B-Instruct-2507"
     );
     assert_eq!(qwen["supports_thinking"], json!(true));
+    assert_eq!(qwen["context_window"], 262144);
+    assert_eq!(qwen["pricing_known"], json!(true));
+    assert_eq!(
+        qwen["cost_cny_per_1m"],
+        json!([2_500_000, 0, 0, 10_000_000])
+    );
     let kimi = models
         .iter()
         .find(|m| m["family"] == "kimi")
         .expect("kimi live");
     assert_eq!(kimi["public_model_id"], "kimi-k2-instruct");
     assert_eq!(kimi["supports_thinking"], json!(false));
+    assert_eq!(kimi["pricing_known"], json!(true));
+    assert_eq!(kimi["context_window"], 131072);
+    // Models outside the official metadata table report unknown pricing and
+    // never fabricate a zero price or zero context.
+    let unknown = models
+        .iter()
+        .find(|m| m["upstream_model_id"] == "acme/Future-Mystery-9B")
+        .expect("unknown live");
+    assert_eq!(unknown["pricing_known"], json!(false));
+    assert_eq!(unknown["cost_cny_per_1m"], json!([0, 0, 0, 0]));
+    assert_eq!(unknown["context_window"], 0);
+    assert_eq!(unknown["max_output_tokens"], 0);
     assert_eq!(mock.hits.load(Ordering::SeqCst), 1);
     assert_eq!(
         mock.seen_auth.lock().unwrap().as_slice(),
@@ -1433,7 +1501,7 @@ async fn console_siliconflow_catalog_fallback_and_live() -> anyhow::Result<()> {
     assert_eq!(catalog["source"], "fallback");
     let error = catalog["error"].as_str().expect("error on failure");
     assert!(error.contains("500"), "{error}");
-    assert_eq!(catalog["models"].as_array().unwrap().len(), 8);
+    assert_eq!(catalog["models"].as_array().unwrap().len(), 11);
     assert_eq!(mock.hits.load(Ordering::SeqCst), 2);
 
     // Authentication failures explain the likely causes without echoing the key.
@@ -1446,7 +1514,7 @@ async fn console_siliconflow_catalog_fallback_and_live() -> anyhow::Result<()> {
     assert!(error.contains("HTTP 401"), "{error}");
     assert!(error.contains("请检查 API Key"), "{error}");
     assert!(!error.contains("sk-test-sf-secret"), "{error}");
-    assert_eq!(catalog["models"].as_array().unwrap().len(), 8);
+    assert_eq!(catalog["models"].as_array().unwrap().len(), 11);
     assert_eq!(mock.hits.load(Ordering::SeqCst), 3);
 
     drop_schema(&root, &schema).await;

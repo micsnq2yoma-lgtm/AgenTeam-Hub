@@ -17,22 +17,38 @@ const DEFAULT_BASE_URL: &str = "https://api.siliconflow.cn";
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 const MAX_BODY: usize = 16 * 1024 * 1024;
 
-/// Keywords that identify obviously non-chat models in an unfiltered
-/// `/v1/models` response.
-const NON_CHAT_KEYWORDS: [&str; 13] = [
+/// Keywords that identify non-chat models (OCR, embeddings, rerankers,
+/// speech/audio, image/video generation, safety classifiers, …) in a
+/// `/v1/models` response. Applied to both the chat-filtered and the
+/// unfiltered endpoint so non-chat models never reach the chat catalog.
+const NON_CHAT_KEYWORDS: [&str; 27] = [
     "embedding",
+    "embed",
     "reranker",
+    "rerank",
+    "bge-",
     "whisper",
+    "sensevoice",
+    "cosyvoice",
+    "fish-speech",
+    "indextts",
     "tts",
+    "speech",
+    "audio",
+    "asr",
+    "music",
     "flux",
     "stable-diffusion",
     "kolors",
-    "speech",
-    "audio",
-    "video",
     "image",
+    "video",
     "t2v",
     "i2v",
+    "wan2",
+    "wan-ai",
+    "ocr",
+    "moderation",
+    "guard",
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -41,12 +57,183 @@ pub struct SiliconFlowModel {
     pub upstream_model_id: String,
     pub display_name: String,
     pub family: String,
+    /// Whether this is a `Pro/...` upstream model (dedicated provisioning).
+    pub is_pro: bool,
     pub supports_thinking: bool,
     pub context_window: i64,
     pub max_output_tokens: i64,
     pub currency: &'static str,
     /// Micro-CNY per 1M tokens: `[input, cache_read, cache_write, output]`.
+    /// Only meaningful when `pricing_known` is true.
     pub cost_cny_per_1m: [i64; 4],
+    /// False when SiliconFlow has not published a price for this model (or it
+    /// is not in the built-in official metadata table). The console must show
+    /// "待填定价" instead of a fake `¥0.00`.
+    pub pricing_known: bool,
+}
+
+/// Built-in official SiliconFlow (CNY) metadata, keyed by the lowercase last
+/// path segment of the upstream model id. Prices are in micro-CNY per 1M
+/// tokens: `[input, cache_read, cache_write, output]`. `None` means SiliconFlow
+/// has not published a flat price (e.g. tiered or time-of-day billing).
+#[derive(Debug, Clone, Copy)]
+struct OfficialMeta {
+    tail: &'static str,
+    context_window: i64,
+    max_output_tokens: i64,
+    cost_cny_per_1m: Option<[i64; 4]>,
+}
+
+const M: i64 = 1_000_000;
+
+const OFFICIAL_METADATA: &[OfficialMeta] = &[
+    // ---- DeepSeek ----
+    OfficialMeta {
+        tail: "deepseek-v3.2",
+        context_window: 163_840,
+        max_output_tokens: 8_192,
+        cost_cny_per_1m: Some([4 * M, 400_000, 0, 6 * M]),
+    },
+    OfficialMeta {
+        tail: "deepseek-v3.1-terminus",
+        context_window: 163_840,
+        max_output_tokens: 8_192,
+        cost_cny_per_1m: Some([4 * M, 400_000, 0, 12 * M]),
+    },
+    OfficialMeta {
+        tail: "deepseek-v3.1",
+        context_window: 163_840,
+        max_output_tokens: 8_192,
+        cost_cny_per_1m: Some([4 * M, 400_000, 0, 12 * M]),
+    },
+    OfficialMeta {
+        tail: "deepseek-v3",
+        context_window: 65_536,
+        max_output_tokens: 8_192,
+        cost_cny_per_1m: Some([2 * M, 0, 0, 8 * M]),
+    },
+    OfficialMeta {
+        tail: "deepseek-r1",
+        context_window: 163_840,
+        max_output_tokens: 8_192,
+        cost_cny_per_1m: Some([4 * M, 0, 0, 16 * M]),
+    },
+    OfficialMeta {
+        tail: "deepseek-v4-pro",
+        context_window: 1_049_000,
+        max_output_tokens: 8_192,
+        cost_cny_per_1m: Some([12 * M, M, 0, 24 * M]),
+    },
+    // ---- Qwen ----
+    OfficialMeta {
+        tail: "qwen3-235b-a22b-instruct-2507",
+        context_window: 262_144,
+        max_output_tokens: 8_192,
+        cost_cny_per_1m: Some([2_500_000, 0, 0, 10 * M]),
+    },
+    OfficialMeta {
+        tail: "qwen3-235b-a22b-thinking-2507",
+        context_window: 262_144,
+        max_output_tokens: 8_192,
+        cost_cny_per_1m: Some([2_500_000, 0, 0, 10 * M]),
+    },
+    OfficialMeta {
+        tail: "qwen3-32b",
+        context_window: 131_072,
+        max_output_tokens: 8_192,
+        cost_cny_per_1m: Some([M, 0, 0, 4 * M]),
+    },
+    OfficialMeta {
+        tail: "qwen3-8b",
+        context_window: 131_072,
+        max_output_tokens: 8_192,
+        cost_cny_per_1m: Some([0, 0, 0, 0]),
+    },
+    OfficialMeta {
+        tail: "qwen3-coder-480b-a35b-instruct",
+        context_window: 262_144,
+        max_output_tokens: 8_192,
+        cost_cny_per_1m: Some([4 * M, 0, 0, 16 * M]),
+    },
+    OfficialMeta {
+        tail: "qwen3.5-4b",
+        context_window: 262_144,
+        max_output_tokens: 8_192,
+        cost_cny_per_1m: Some([0, 0, 0, 0]),
+    },
+    // ---- GLM ----
+    OfficialMeta {
+        tail: "glm-4.7",
+        context_window: 204_800,
+        max_output_tokens: 8_192,
+        cost_cny_per_1m: Some([3 * M, 600_000, 0, 14 * M]),
+    },
+    OfficialMeta {
+        tail: "glm-4.6",
+        context_window: 204_800,
+        max_output_tokens: 8_192,
+        cost_cny_per_1m: Some([4 * M, 0, 0, 16 * M]),
+    },
+    OfficialMeta {
+        tail: "glm-4.5-air",
+        context_window: 131_072,
+        max_output_tokens: 8_192,
+        cost_cny_per_1m: Some([M, 0, 0, 6 * M]),
+    },
+    OfficialMeta {
+        tail: "glm-5",
+        context_window: 204_800,
+        max_output_tokens: 8_192,
+        cost_cny_per_1m: Some([4 * M, 0, 0, 18 * M]),
+    },
+    OfficialMeta {
+        tail: "glm-z1-9b-0414",
+        context_window: 131_072,
+        max_output_tokens: 8_192,
+        cost_cny_per_1m: Some([0, 0, 0, 0]),
+    },
+    // ---- Kimi ----
+    OfficialMeta {
+        tail: "kimi-k2-instruct",
+        context_window: 131_072,
+        max_output_tokens: 8_192,
+        cost_cny_per_1m: Some([4 * M, 0, 0, 16 * M]),
+    },
+    OfficialMeta {
+        tail: "kimi-k2.5",
+        context_window: 262_144,
+        max_output_tokens: 8_192,
+        cost_cny_per_1m: Some([4 * M, 700_000, 0, 21 * M]),
+    },
+    OfficialMeta {
+        tail: "kimi-k2.6",
+        context_window: 262_144,
+        max_output_tokens: 8_192,
+        cost_cny_per_1m: Some([6_500_000, 1_100_000, 0, 27 * M]),
+    },
+    OfficialMeta {
+        tail: "kimi-k2.7-code",
+        context_window: 262_144,
+        max_output_tokens: 8_192,
+        cost_cny_per_1m: Some([6_500_000, 1_300_000, 0, 27 * M]),
+    },
+    // ---- MiniMax ----
+    OfficialMeta {
+        tail: "minimax-m2.5",
+        context_window: 204_800,
+        max_output_tokens: 8_192,
+        cost_cny_per_1m: Some([2_100_000, 0, 0, 8_400_000]),
+    },
+];
+
+fn official_meta(upstream: &str) -> Option<&'static OfficialMeta> {
+    let tail = upstream
+        .rsplit('/')
+        .next()
+        .unwrap_or(upstream)
+        .trim()
+        .to_ascii_lowercase();
+    OFFICIAL_METADATA.iter().find(|m| m.tail == tail)
 }
 
 fn family_label(family: &str) -> &'static str {
@@ -69,7 +256,14 @@ fn family_of(id: &str, name: &str) -> String {
     }
 }
 
+fn is_pro_upstream(upstream: &str) -> bool {
+    upstream.trim().to_ascii_lowercase().starts_with("pro/")
+}
+
 /// Derive a clean, URL-safe public model id from the upstream provider id.
+/// `Pro/...` upstreams get a `pro-` prefix so they never collide with the
+/// standard model of the same name (e.g. `pro-deepseek-r1` vs
+/// `deepseek-r1`).
 fn clean_public_id(upstream: &str) -> String {
     let last = upstream.rsplit('/').next().unwrap_or(upstream).trim();
     let mut out = String::with_capacity(last.len());
@@ -81,10 +275,15 @@ fn clean_public_id(upstream: &str) -> String {
         }
     }
     let trimmed = out.trim_matches('-').to_string();
-    if trimmed.is_empty() {
-        "model".into()
+    let base = if trimmed.is_empty() {
+        "model".to_string()
     } else {
         trimmed
+    };
+    if is_pro_upstream(upstream) {
+        format!("pro-{base}")
+    } else {
+        base
     }
 }
 
@@ -121,81 +320,52 @@ fn non_negative(v: Option<&Value>) -> i64 {
     v.and_then(Value::as_i64).unwrap_or(0).max(0)
 }
 
-/// Built-in fallback catalog of hot domestic flagship models.
+/// Built-in fallback catalog of hot domestic flagship models, enriched with
+/// official SiliconFlow pricing and context metadata. Both `Pro/...` and
+/// standard upstreams are listed so their distinct public ids stay visible.
 fn fallback_models() -> Vec<SiliconFlowModel> {
-    let rows: [(&str, &str, &str, bool, i64, i64); 8] = [
+    let rows: [(&str, &str, bool); 11] = [
+        ("Pro/deepseek-ai/DeepSeek-V3.2", "DeepSeek V3.2", true),
+        ("deepseek-ai/DeepSeek-V3.2", "DeepSeek V3.2", true),
+        ("Pro/deepseek-ai/DeepSeek-R1", "DeepSeek R1", true),
+        ("deepseek-ai/DeepSeek-R1", "DeepSeek R1", true),
         (
-            "deepseek-v3.2",
-            "Pro/deepseek-ai/DeepSeek-V3.2",
-            "DeepSeek V3.2",
-            true,
-            128_000,
-            8_192,
-        ),
-        (
-            "deepseek-r1",
-            "Pro/deepseek-ai/DeepSeek-R1",
-            "DeepSeek R1",
-            true,
-            128_000,
-            8_192,
-        ),
-        (
-            "qwen3-235b",
             "Qwen/Qwen3-235B-A22B-Instruct-2507",
             "Qwen3 235B A22B",
             true,
-            128_000,
-            8_192,
         ),
         (
-            "qwen3-coder",
             "Qwen/Qwen3-Coder-480B-A35B-Instruct",
             "Qwen3 Coder 480B A35B",
             false,
-            256_000,
-            8_192,
         ),
-        (
-            "glm-4.7",
-            "zai-org/GLM-4.7",
-            "GLM-4.7",
-            true,
-            200_000,
-            8_192,
-        ),
-        ("glm-5", "zai-org/GLM-5", "GLM-5", true, 200_000, 8_192),
-        (
-            "kimi-k2.5",
-            "moonshotai/Kimi-K2.5",
-            "Kimi K2.5",
-            true,
-            256_000,
-            8_192,
-        ),
-        (
-            "minimax-m2.5",
-            "MiniMaxAI/MiniMax-M2.5",
-            "MiniMax M2.5",
-            true,
-            204_800,
-            8_192,
-        ),
+        ("zai-org/GLM-4.7", "GLM-4.7", true),
+        ("zai-org/GLM-5", "GLM-5", true),
+        ("moonshotai/Kimi-K2.5", "Kimi K2.5", true),
+        ("moonshotai/Kimi-K2-Instruct", "Kimi K2 Instruct", false),
+        ("MiniMaxAI/MiniMax-M2.5", "MiniMax M2.5", true),
     ];
     rows.iter()
-        .map(
-            |(public, upstream, display, thinking, ctx, max_out)| SiliconFlowModel {
-                public_model_id: (*public).into(),
+        .map(|(upstream, display, thinking)| {
+            let meta = official_meta(upstream);
+            let (cost, pricing_known) = meta
+                .and_then(|m| m.cost_cny_per_1m)
+                .map(|cost| (cost, true))
+                .unwrap_or(([0; 4], false));
+            SiliconFlowModel {
+                public_model_id: clean_public_id(upstream),
                 upstream_model_id: (*upstream).into(),
                 display_name: (*display).into(),
                 family: family_of(upstream, display),
+                is_pro: is_pro_upstream(upstream),
                 supports_thinking: *thinking,
-                context_window: *ctx,
-                max_output_tokens: *max_out,
+                context_window: meta.map(|m| m.context_window).unwrap_or(0),
+                max_output_tokens: meta.map(|m| m.max_output_tokens).unwrap_or(0),
                 currency: "CNY",
-                cost_cny_per_1m: [0; 4],
-            },
-        )
+                cost_cny_per_1m: cost,
+                pricing_known,
+            }
+        })
         .collect()
 }
 
@@ -204,10 +374,7 @@ fn is_non_chat_model(upstream: &str, display: &str) -> bool {
     NON_CHAT_KEYWORDS.iter().any(|needle| hay.contains(needle))
 }
 
-fn parse_live_filtered(
-    body: &[u8],
-    filter_non_chat: bool,
-) -> anyhow::Result<Vec<SiliconFlowModel>> {
+fn parse_live_filtered(body: &[u8]) -> anyhow::Result<Vec<SiliconFlowModel>> {
     let root: Value = serde_json::from_slice(body)?;
     let data = root
         .get("data")
@@ -242,7 +409,7 @@ fn parse_live_filtered(
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| clean_display_name(&upstream));
-        if filter_non_chat && is_non_chat_model(&upstream, &display) {
+        if is_non_chat_model(&upstream, &display) {
             continue;
         }
         let family = family_of(&upstream, &display);
@@ -257,17 +424,33 @@ fn parse_live_filtered(
             .or_else(|| obj.get("reasoning").and_then(Value::as_bool));
         let supports_thinking =
             thinking_flag.unwrap_or_else(|| looks_thinking(&format!("{upstream} {display}")));
-        let context_window = non_negative(
+        let api_context = non_negative(
             obj.get("context_length")
                 .or_else(|| obj.get("context_window"))
                 .or_else(|| obj.get("max_context_length")),
         );
-        let max_output_tokens = non_negative(
+        let api_max_output = non_negative(
             obj.get("max_tokens")
                 .or_else(|| obj.get("max_output_tokens")),
         );
+        let meta = official_meta(&upstream);
+        let context_window = if api_context > 0 {
+            api_context
+        } else {
+            meta.map(|m| m.context_window).unwrap_or(0)
+        };
+        let max_output_tokens = if api_max_output > 0 {
+            api_max_output
+        } else {
+            meta.map(|m| m.max_output_tokens).unwrap_or(0)
+        };
+        let (cost_cny_per_1m, pricing_known) = meta
+            .and_then(|m| m.cost_cny_per_1m)
+            .map(|cost| (cost, true))
+            .unwrap_or(([0; 4], false));
         out.push(SiliconFlowModel {
             public_model_id: clean_public_id(&upstream),
+            is_pro: is_pro_upstream(&upstream),
             upstream_model_id: upstream,
             display_name: display,
             family,
@@ -275,7 +458,8 @@ fn parse_live_filtered(
             context_window,
             max_output_tokens,
             currency: "CNY",
-            cost_cny_per_1m: [0; 4],
+            cost_cny_per_1m,
+            pricing_known,
         });
     }
     Ok(out)
@@ -442,10 +626,9 @@ async fn request_models_body(
 async fn probe_catalog(
     url: &str,
     api_key: &str,
-    filter_non_chat: bool,
 ) -> std::result::Result<Vec<SiliconFlowModel>, CatalogProbeError> {
     let bytes = request_models_body(url, api_key).await?;
-    parse_live_filtered(&bytes, filter_non_chat).map_err(|err| {
+    parse_live_filtered(&bytes).map_err(|err| {
         CatalogProbeError::Fatal(format!(
             "解析硅基流动官方目录失败（{err}），已使用内置兜底目录"
         ))
@@ -499,7 +682,7 @@ async fn fetch_live(c: &C) -> std::result::Result<Vec<SiliconFlowModel>, String>
         .map_err(|_| "硅基流动凭据解密失败，已使用内置兜底目录".to_string())?;
     let env_override = std::env::var("HUB_SILICONFLOW_CATALOG_URL").ok();
     let (primary_url, fallback_url) = catalog_endpoints(env_override.as_deref(), &base_url);
-    let primary_error = match probe_catalog(&primary_url, api_key.as_str(), false).await {
+    let primary_error = match probe_catalog(&primary_url, api_key.as_str()).await {
         Ok(models) if !models.is_empty() => return Ok(models),
         Ok(_) => "硅基流动官方目录为空，已使用内置兜底目录".to_string(),
         Err(CatalogProbeError::Fatal(err)) => return Err(err),
@@ -510,8 +693,8 @@ async fn fetch_live(c: &C) -> std::result::Result<Vec<SiliconFlowModel>, String>
         return Err(primary_error);
     }
     // The chat-filtered request was rejected or returned nothing: retry once
-    // against the unfiltered endpoint and drop obvious non-chat models.
-    match probe_catalog(&fallback_url, api_key.as_str(), true).await {
+    // against the unfiltered endpoint and drop non-chat models.
+    match probe_catalog(&fallback_url, api_key.as_str()).await {
         Ok(models) if !models.is_empty() => Ok(models),
         Ok(_) => Err(primary_error),
         Err(CatalogProbeError::Fatal(err)) => Err(err),
@@ -535,25 +718,87 @@ mod tests {
     fn parses_live_ids_into_clean_public_ids_and_families() {
         let body = br#"{"data":[
             {"id":"Pro/deepseek-ai/DeepSeek-V3.2","owned_by":"deepseek-ai"},
+            {"id":"deepseek-ai/DeepSeek-V3.2","owned_by":"deepseek-ai"},
+            {"id":"Pro/deepseek-ai/DeepSeek-R1","owned_by":"deepseek-ai"},
+            {"id":"deepseek-ai/DeepSeek-R1","owned_by":"deepseek-ai"},
+            {"id":"deepseek-ai/DeepSeek-OCR","owned_by":"deepseek-ai"},
             {"id":"Qwen/Qwen3-235B-A22B-Instruct-2507","owned_by":"Qwen"},
+            {"id":"Qwen/Qwen3-Embedding-8B","owned_by":"Qwen"},
             {"id":"zai-org/GLM-4.6","display_name":"GLM-4.6"},
-            {"id":"moonshotai/Kimi-K2-Instruct"}
+            {"id":"moonshotai/Kimi-K2-Instruct"},
+            {"id":"acme/Future-Mystery-9B"}
         ]}"#;
-        let models = parse_live_filtered(body, false).unwrap();
-        assert_eq!(models.len(), 4);
-        let ds = models
+        let models = parse_live_filtered(body).unwrap();
+        assert_eq!(models.len(), 8, "OCR and embedding models are excluded");
+        assert!(models
             .iter()
-            .find(|m| m.family == "deepseek")
-            .expect("deepseek");
-        assert_eq!(ds.public_model_id, "deepseek-v3.2");
-        assert_eq!(ds.upstream_model_id, "Pro/deepseek-ai/DeepSeek-V3.2");
-        assert_eq!(ds.currency, "CNY");
-        assert!(ds.supports_thinking);
+            .all(|m| !m.upstream_model_id.contains("OCR")
+                && !m.upstream_model_id.contains("Embedding")));
+        let pro_v32 = models
+            .iter()
+            .find(|m| m.upstream_model_id == "Pro/deepseek-ai/DeepSeek-V3.2")
+            .expect("pro deepseek");
+        let std_v32 = models
+            .iter()
+            .find(|m| m.upstream_model_id == "deepseek-ai/DeepSeek-V3.2")
+            .expect("standard deepseek");
+        assert_eq!(pro_v32.public_model_id, "pro-deepseek-v3.2");
+        assert_eq!(std_v32.public_model_id, "deepseek-v3.2");
+        assert_ne!(pro_v32.public_model_id, std_v32.public_model_id);
+        assert!(pro_v32.is_pro);
+        assert!(!std_v32.is_pro);
+        assert_eq!(pro_v32.currency, "CNY");
+        assert!(pro_v32.supports_thinking);
+        assert_eq!(pro_v32.context_window, 163_840);
+        assert_eq!(pro_v32.max_output_tokens, 8_192);
+        assert!(pro_v32.pricing_known);
+        assert_eq!(pro_v32.cost_cny_per_1m, [4_000_000, 400_000, 0, 6_000_000]);
+        let pro_r1 = models
+            .iter()
+            .find(|m| m.upstream_model_id == "Pro/deepseek-ai/DeepSeek-R1")
+            .unwrap();
+        let std_r1 = models
+            .iter()
+            .find(|m| m.upstream_model_id == "deepseek-ai/DeepSeek-R1")
+            .unwrap();
+        assert_eq!(pro_r1.public_model_id, "pro-deepseek-r1");
+        assert_eq!(std_r1.public_model_id, "deepseek-r1");
+        assert!(pro_r1.is_pro);
+        assert!(!std_r1.is_pro);
         let qwen = models.iter().find(|m| m.family == "qwen").unwrap();
         assert_eq!(qwen.public_model_id, "qwen3-235b-a22b-instruct-2507");
         assert_eq!(qwen.upstream_model_id, "Qwen/Qwen3-235B-A22B-Instruct-2507");
-        assert!(models.iter().any(|m| m.family == "glm"));
+        assert_eq!(qwen.context_window, 262_144);
+        assert_eq!(qwen.cost_cny_per_1m, [2_500_000, 0, 0, 10_000_000]);
+        assert!(qwen.pricing_known);
+        let glm = models.iter().find(|m| m.family == "glm").unwrap();
+        assert!(glm.pricing_known);
+        assert_eq!(glm.context_window, 204_800);
+        assert_eq!(glm.cost_cny_per_1m, [4_000_000, 0, 0, 16_000_000]);
         assert!(models.iter().any(|m| m.family == "kimi"));
+        // Unknown models never fabricate a zero price or metadata.
+        let unknown = models
+            .iter()
+            .find(|m| m.upstream_model_id == "acme/Future-Mystery-9B")
+            .expect("unknown model kept");
+        assert!(!unknown.pricing_known);
+        assert_eq!(unknown.cost_cny_per_1m, [0; 4]);
+        assert_eq!(unknown.context_window, 0);
+        assert_eq!(unknown.max_output_tokens, 0);
+    }
+
+    #[test]
+    fn api_metadata_wins_over_builtin_metadata_when_positive() {
+        let body = br#"{"data":[{
+            "id":"zai-org/GLM-4.7",
+            "context_length": 4096,
+            "max_tokens": 1024
+        }]}"#;
+        let models = parse_live_filtered(body).unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].context_window, 4096);
+        assert_eq!(models[0].max_output_tokens, 1024);
+        assert!(models[0].pricing_known);
     }
 
     #[test]
@@ -565,20 +810,36 @@ mod tests {
         }
         let ids: Vec<&str> = models.iter().map(|m| m.public_model_id.as_str()).collect();
         for expected in [
+            "pro-deepseek-v3.2",
             "deepseek-v3.2",
+            "pro-deepseek-r1",
             "deepseek-r1",
-            "qwen3-235b",
-            "qwen3-coder",
+            "qwen3-235b-a22b-instruct-2507",
+            "qwen3-coder-480b-a35b-instruct",
             "glm-4.7",
             "glm-5",
             "kimi-k2.5",
+            "kimi-k2-instruct",
             "minimax-m2.5",
         ] {
             assert!(ids.contains(&expected), "{expected}");
         }
+        assert_eq!(
+            ids.iter().collect::<std::collections::BTreeSet<_>>().len(),
+            ids.len(),
+            "public model ids must be unique"
+        );
         assert!(models
             .iter()
             .all(|m| m.currency == "CNY" && !m.public_model_id.contains('/')));
+        assert!(models.iter().all(|m| m.pricing_known
+            && m.context_window > 0
+            && m.max_output_tokens > 0
+            && m.cost_cny_per_1m.iter().any(|v| *v > 0)));
+        assert!(models
+            .iter()
+            .filter(|m| m.is_pro)
+            .all(|m| m.public_model_id.starts_with("pro-")));
     }
 
     #[test]
@@ -649,6 +910,7 @@ mod tests {
     fn filters_obviously_non_chat_models_from_unfiltered_catalog() {
         let body = br#"{"data":[
             {"id":"Pro/deepseek-ai/DeepSeek-V3.2"},
+            {"id":"deepseek-ai/DeepSeek-OCR"},
             {"id":"Qwen/Qwen3-Embedding-8B"},
             {"id":"BAAI/bge-reranker-v2-m3"},
             {"id":"FunAudioLLM/SenseVoiceSmall"},
@@ -663,7 +925,7 @@ mod tests {
             {"id":"moonshotai/Kimi-K2.5"},
             {"id":"MiniMaxAI/MiniMax-M2.5"}
         ]}"#;
-        let filtered = parse_live_filtered(body, true).unwrap();
+        let filtered = parse_live_filtered(body).unwrap();
         let ids: Vec<&str> = filtered
             .iter()
             .map(|m| m.upstream_model_id.as_str())
@@ -678,8 +940,9 @@ mod tests {
             ]
         );
         assert!(filtered.iter().any(|m| m.family == "minimax"));
-        // Filtering is opt-in: the direct chat endpoint keeps its full payload.
-        assert_eq!(parse_live_filtered(body, false).unwrap().len(), 14);
+        assert!(filtered
+            .iter()
+            .all(|m| !m.upstream_model_id.contains("OCR")));
     }
 
     #[tokio::test]
@@ -701,6 +964,7 @@ mod tests {
                     StatusCode::OK,
                     axum::Json(json!({"data": [
                         {"id": "Pro/deepseek-ai/DeepSeek-V3.2"},
+                        {"id": "deepseek-ai/DeepSeek-OCR"},
                         {"id": "Qwen/Qwen3-Embedding-8B"},
                         {"id": "zai-org/GLM-5"}
                     ]})),
@@ -726,12 +990,11 @@ mod tests {
         let empty = probe_catalog(
             &format!("{base}/v1/models?sub_type=chat"),
             "sk-secret-value-9f2a",
-            false,
         )
         .await
         .expect("empty chat list is not a transport error");
         assert!(empty.is_empty());
-        let models = probe_catalog(&format!("{base}/v1/models"), "sk-secret-value-9f2a", true)
+        let models = probe_catalog(&format!("{base}/v1/models"), "sk-secret-value-9f2a")
             .await
             .unwrap();
         let ids: Vec<&str> = models
@@ -741,7 +1004,7 @@ mod tests {
         assert_eq!(ids, vec!["Pro/deepseek-ai/DeepSeek-V3.2", "zai-org/GLM-5"]);
 
         // 4xx other than 401/403 asks the caller to retry the unfiltered URL.
-        match probe_catalog(&format!("{base}/bad/v1/models"), "sk-x", false).await {
+        match probe_catalog(&format!("{base}/bad/v1/models"), "sk-x").await {
             Err(CatalogProbeError::ClientError(400)) => {}
             Err(CatalogProbeError::ClientError(code)) => panic!("unexpected status {code}"),
             Err(CatalogProbeError::Fatal(err)) => panic!("unexpected fatal: {err}"),
@@ -749,13 +1012,7 @@ mod tests {
         }
 
         // 401/403 explanations name the likely causes and never echo the key.
-        match probe_catalog(
-            &format!("{base}/auth/v1/models"),
-            "sk-secret-value-9f2a",
-            false,
-        )
-        .await
-        {
+        match probe_catalog(&format!("{base}/auth/v1/models"), "sk-secret-value-9f2a").await {
             Err(CatalogProbeError::Fatal(err)) => {
                 assert!(err.contains("HTTP 401"), "{err}");
                 assert!(err.contains("请检查 API Key"), "{err}");
@@ -767,7 +1024,7 @@ mod tests {
         }
 
         // Server errors degrade immediately without a second request.
-        match probe_catalog(&format!("{base}/down/v1/models"), "sk-x", false).await {
+        match probe_catalog(&format!("{base}/down/v1/models"), "sk-x").await {
             Err(CatalogProbeError::Fatal(err)) => {
                 assert!(err.contains("HTTP 500"), "{err}");
                 assert!(err.contains("已使用内置兜底目录"), "{err}");

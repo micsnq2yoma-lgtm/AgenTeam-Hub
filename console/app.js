@@ -233,7 +233,7 @@ const tabs = [
 const brand = () =>
   box(
     "rail-brand",
-    n("span", "brand-mark", "A"),
+    box("brand-mark", icon("AgenTeam")),
     stack(
       box("rail-brand-title", "AgenTeam"),
       box("rail-brand-host", "机构管理平台"),
@@ -1177,11 +1177,15 @@ const failoverLabel = (v) =>
   failoverModes.find(([k]) => k === v)?.[1] || "严格单线隔离（不切换备用）";
 const group = (g) => (Object.hasOwn(groups, g) ? groups[g] : g);
 function routeName(r) {
-  return [
-    cache.endpoints.find((e) => e.id === r.endpoint_id)?.vendor,
-    group(r.group_key),
-    cache.credentials.find((c) => c.id === r.credential_id)?.key_hint,
-  ].join(" · ");
+  return (
+    [
+      cache.endpoints.find((e) => e.id === r.endpoint_id)?.vendor,
+      r.group_key ? group(r.group_key) : null,
+      cache.credentials.find((c) => c.id === r.credential_id)?.key_hint,
+    ]
+      .filter(Boolean)
+      .join(" · ") || r.id
+  );
 }
 const modelsFor = (r) =>
   cache.models.filter((m) => m.enabled && m.group_key === r.group_key);
@@ -2177,7 +2181,7 @@ function models() {
       ["cost_rates", "采购"],
       ["billing_rates", "结算"],
     ]) {
-      rates[k] = units.map((_, i) => amount(m?.[k][i]));
+      rates[k] = units.map((_, i) => amount(m?.[k]?.[i]));
       body.append(
         title + "价 · 原币 / 百万 Token",
         box(
@@ -2198,7 +2202,11 @@ function models() {
       return put("models", v);
     });
   }
-  const price = (a) => a.map((x) => x / 1e6).join(" / ");
+  const price = (a) => {
+    if (!Array.isArray(a) || a.length !== 4) return "待填定价";
+    if (a.every((x) => !(Number(x) > 0))) return "待填定价";
+    return a.map((x) => Number(x) / 1e6).join(" / ");
+  };
   const allModels = Array.isArray(cache.models) ? cache.models : [];
   const { sections, modelVendors } = resolveModelUpstreamSections(
     allModels,
@@ -2700,13 +2708,22 @@ function zenmuxPicker() {
     cb.className = "zx-check";
     cb.checked = isPicked(m, route);
     cb.setAttribute("aria-label", m.name || m.id);
-    const cost = Array.isArray(m.cost_usd_per_1m) ? m.cost_usd_per_1m : [];
-    const pick = (i) => Number(cost[i]) || 0;
-    const usd = zxUsd(pick(0)) + " / " + zxUsd(pick(3));
+    const cost =
+      Array.isArray(m.cost_usd_per_1m) && m.cost_usd_per_1m.length === 4
+        ? m.cost_usd_per_1m
+        : null;
+    const pick = (i) => Number(cost?.[i]) || 0;
+    const free = cost != null && cost.every((x) => !(Number(x) > 0));
+    const usd =
+      cost == null ? "待填定价" : free ? "免费" : zxUsd(pick(0)) + " / " + zxUsd(pick(3));
     const cny =
-      rate == null
+      cost == null
         ? "—"
-        : zxCny(pick(0), rate) + " / " + zxCny(pick(3), rate);
+        : free
+          ? "免费"
+          : rate == null
+            ? "—"
+            : zxCny(pick(0), rate) + " / " + zxCny(pick(3), rate);
     const rowEl = n(
       "label",
       "zx-row",
@@ -2718,8 +2735,8 @@ function zenmuxPicker() {
       ),
       box(
         "zx-limits",
-        muted("上下文 " + zxTokens(m.context_window)),
-        muted("输出 " + zxTokens(m.max_output_tokens)),
+        muted(tokenLimitText("上下文", m.context_window)),
+        muted(tokenLimitText("输出", m.max_output_tokens)),
       ),
       m.supports_thinking
         ? n("span", "tag zx-tag", "推理")
@@ -2727,13 +2744,23 @@ function zenmuxPicker() {
       box(
         "zx-price",
         n("strong", "zx-usd", usd),
-        muted(rate == null ? "暂无汇率" : "≈ " + cny),
+        muted(
+          cost == null
+            ? "官方未公布"
+            : free
+              ? "USD · 百万 Token"
+              : rate == null
+                ? "暂无汇率"
+                : "≈ " + cny,
+        ),
       ),
     );
     rowEl.title =
-      "每百万 Token 输入 / 输出：" +
-      usd +
-      (rate == null ? "" : "（折合 " + cny + "）");
+      cost == null
+        ? "该模型暂无官方公开定价 · 模型 " + m.id
+        : "每百万 Token 输入 / 输出：" +
+          usd +
+          (rate == null || free ? "" : "（折合 " + cny + "）");
     cb.addEventListener("change", () => toggleModel(m, route, cb));
     return rowEl;
   }
@@ -3038,6 +3065,26 @@ const sfCny = (micro) =>
     minimumFractionDigits: 2,
     maximumFractionDigits: 4,
   });
+const sfIsPro = (m) =>
+  m?.is_pro === true ||
+  /^pro\//i.test(String(m?.upstream_model_id || "")) ||
+  String(m?.public_model_id || "").startsWith("pro-");
+const sfRates = (m) => {
+  const raw = Array.isArray(m?.cost_cny_per_1m) ? m.cost_cny_per_1m : [];
+  return [0, 1, 2, 3].map((i) =>
+    Math.max(0, Math.round(Number(raw[i]) || 0)),
+  );
+};
+// A zero price is only treated as known when the backend explicitly says so
+// (free models) or when at least one rate is positive (legacy payloads).
+const sfPriceKnown = (m) =>
+  m?.pricing_known === true ||
+  (m?.pricing_known !== false && sfRates(m).some((v) => v > 0));
+const sfDisplayName = (m) =>
+  (m.display_name || m.public_model_id) + (sfIsPro(m) ? " · Pro" : "");
+const sfLimitText = (label, v) =>
+  label + " " + (Number(v) > 0 ? zxTokens(v) : "—");
+const tokenLimitText = sfLimitText;
 const sfCatalog = (res) => ({
   source: res?.source === "live" ? "live" : "fallback",
   error: typeof res?.error === "string" ? res.error : "",
@@ -3147,35 +3194,48 @@ function siliconflowPicker() {
     const cb = input("checkbox", "", false);
     cb.className = "sf-check";
     cb.checked = isPicked(m, route);
-    cb.setAttribute("aria-label", m.display_name || m.public_model_id);
-    const rates = Array.isArray(m.cost_cny_per_1m) ? m.cost_cny_per_1m : [];
-    const price = sfCny(rates[0]) + " / " + sfCny(rates[3]);
+    cb.setAttribute("aria-label", sfDisplayName(m));
+    const pro = sfIsPro(m);
+    const rates = sfRates(m);
+    const known = sfPriceKnown(m);
+    const free = known && rates.every((v) => v === 0);
+    const price = !known ? "待填定价" : free ? "免费" : sfCny(rates[0]) + " / " + sfCny(rates[3]);
     const rowEl = n(
       "label",
-      "sf-row",
+      "sf-row" + (known ? "" : " sf-row-unknown"),
       cb,
       box(
         "sf-main",
-        n("strong", "sf-name", m.display_name || m.public_model_id),
+        n(
+          "strong",
+          "sf-name",
+          m.display_name || m.public_model_id,
+          pro ? n("span", "tag sf-pro", "Pro") : null,
+        ),
         n("code", "sf-id", m.public_model_id),
         muted("上游 " + m.upstream_model_id),
       ),
       box(
         "sf-limits",
-        muted("上下文 " + zxTokens(m.context_window)),
-        muted("输出 " + zxTokens(m.max_output_tokens)),
+        muted(sfLimitText("上下文", m.context_window)),
+        muted(sfLimitText("输出", m.max_output_tokens)),
       ),
       m.supports_thinking
         ? n("span", "tag sf-tag", "推理")
         : n("span", "sf-no-tag", ""),
       box(
         "sf-price",
-        n("strong", "sf-cny", price),
-        muted("CNY · 百万 Token"),
+        n("strong", "sf-cny" + (known ? "" : " sf-cny-unknown"), price),
+        muted(known ? "CNY · 百万 Token" : "官方未公布"),
       ),
     );
-    rowEl.title =
-      "每百万 Token 输入 / 输出：" + price + " CNY · 上游模型 " + m.upstream_model_id;
+    rowEl.title = known
+      ? "每百万 Token 输入 / 输出：" +
+        price +
+        " CNY · 上游模型 " +
+        m.upstream_model_id
+      : "该模型暂无官方公开定价，请先在「模型目录与定价」手动填写价格 · 上游模型 " +
+        m.upstream_model_id;
     cb.addEventListener("change", () => toggleModel(m, route, cb));
     return rowEl;
   }
@@ -3187,14 +3247,16 @@ function siliconflowPicker() {
       const reg = registryFor(m, route);
       let target = reg;
       if (want) {
-        if (!target) {
-          const rates = [0, 1, 2, 3].map((i) =>
-            Math.max(0, Math.round(Number(m.cost_cny_per_1m?.[i]) || 0)),
+        if (!sfPriceKnown(m))
+          throw Error(
+            "该模型暂无官方公布定价，请先在「模型目录与定价」手动填写价格后再启用",
           );
+        if (!target) {
+          const rates = sfRates(m);
           const payload = {
             public_model_id: m.public_model_id,
             upstream_model_id: m.upstream_model_id,
-            display_name: m.display_name || m.public_model_id,
+            display_name: sfDisplayName(m),
             supports_thinking: !!m.supports_thinking,
             group_key: route.group_key || catalog.group_key || "siliconflow",
             context_window:
@@ -3514,7 +3576,11 @@ function hybridTemplateCard() {
         return box(
           "stack ht-pool",
           n("strong", "", title),
-          muted(routes.map((r) => group(r.group_key)).join(" / ")),
+          muted(
+            routes.length
+              ? routes.map((r) => group(r.group_key)).join(" / ")
+              : "未选择线路",
+          ),
           items,
         );
       }
@@ -3597,7 +3663,7 @@ function hybridTemplateCard() {
             field("默认主备切换模式", modeSel),
           ),
           pools,
-          muted("保存后可在组织详情或新建组织时一键应用"),
+          n("small", "muted ht-note", "保存后可在组织详情或新建组织时一键应用"),
         ),
       );
     } catch (e) {
@@ -3839,18 +3905,27 @@ function openrouterPicker() {
     cb.className = "or-check";
     cb.checked = isPicked(m, route);
     cb.setAttribute("aria-label", m.name || m.id);
-    const cost = Array.isArray(m.cost_usd_per_1m) ? m.cost_usd_per_1m : [];
-    const pick = (i) => Number(cost[i]) || 0;
-    const usd = zxUsd(pick(0)) + " / " + zxUsd(pick(3));
-    const cnyRates = validRates(m.cost_cny_per_1m)
-      ? m.cost_cny_per_1m
-      : rate == null
+    const cost = validRates(m.cost_usd_per_1m) ? m.cost_usd_per_1m : null;
+    const pick = (i) => Number(cost?.[i]) || 0;
+    const free = cost != null && cost.every((x) => !(Number(x) > 0));
+    const usd =
+      cost == null ? "待填定价" : free ? "免费" : zxUsd(pick(0)) + " / " + zxUsd(pick(3));
+    const cnyRates =
+      cost == null || free
         ? null
-        : [0, 1, 2, 3].map((i) => Math.round(pick(i) * rate));
+        : validRates(m.cost_cny_per_1m)
+          ? m.cost_cny_per_1m
+          : rate == null
+            ? null
+            : [0, 1, 2, 3].map((i) => Math.round(pick(i) * rate));
     const cny =
-      cnyRates == null
+      cost == null
         ? "—"
-        : orCny(cnyRates[0]) + " / " + orCny(cnyRates[3]);
+        : free
+          ? "免费"
+          : cnyRates == null
+            ? "—"
+            : orCny(cnyRates[0]) + " / " + orCny(cnyRates[3]);
     const tags = [];
     if (m.supports_thinking)
       tags.push(n("span", "tag or-tag", "推理"));
@@ -3866,8 +3941,8 @@ function openrouterPicker() {
       ),
       box(
         "or-limits",
-        muted("上下文 " + zxTokens(m.context_window)),
-        muted("输出 " + zxTokens(m.max_output_tokens)),
+        muted(tokenLimitText("上下文", m.context_window)),
+        muted(tokenLimitText("输出", m.max_output_tokens)),
       ),
       box(
         "or-tags",
@@ -3876,13 +3951,23 @@ function openrouterPicker() {
       box(
         "or-price",
         n("strong", "or-usd", usd),
-        muted(cnyRates == null ? "暂无汇率" : "≈ " + cny),
+        muted(
+          cost == null
+            ? "官方未公布"
+            : free
+              ? "USD · 百万 Token"
+              : cnyRates == null
+                ? "暂无汇率"
+                : "≈ " + cny,
+        ),
       ),
     );
     rowEl.title =
-      "每百万 Token 输入 / 输出：" +
-      usd +
-      (cnyRates == null ? "" : "（折合 " + cny + "）");
+      cost == null
+        ? "该模型暂无官方公开定价 · 模型 " + m.id
+        : "每百万 Token 输入 / 输出：" +
+          usd +
+          (cnyRates == null ? "" : "（折合 " + cny + "）");
     cb.addEventListener("change", () => toggleModel(m, route, cb));
     return rowEl;
   }
