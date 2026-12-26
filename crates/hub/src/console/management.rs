@@ -2,6 +2,7 @@
 use super::*;
 use crate::{identity::Identifier, teams::*};
 use axum::routing::{delete, patch};
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
 #[path = "deletion.rs"]
@@ -159,6 +160,7 @@ async fn codes(State(c): State<C>, Path(t): Path<Uuid>) -> List {
 struct CodeInput {
     max_uses: Option<i32>,
     expires_in_hours: Option<i32>,
+    expires_at: Option<DateTime<Utc>>,
     note: Option<String>,
     #[serde(default)]
     rotate: bool,
@@ -173,7 +175,10 @@ async fn issue(
     let Some(pepper) = c.pepper.as_deref().filter(|p| p.len() >= 32) else {
         return Ok((S::SERVICE_UNAVAILABLE, "team_code_pepper_unavailable").into_response());
     };
-    if v.expires_in_hours.is_some_and(|h| h <= 0) {
+    if v.expires_in_hours.is_some_and(|h| h <= 0)
+        || (v.expires_in_hours.is_some() && v.expires_at.is_some())
+        || v.expires_at.is_some_and(|t| t <= Utc::now())
+    {
         return Err(S::BAD_REQUEST);
     }
     let code = generate_team_code();
@@ -191,8 +196,8 @@ async fn issue(
         .map_err(db)?;
     }
     let mut row:Value=sqlx::query_scalar("WITH x AS (INSERT INTO team_join_codes(id,team_id,code_prefix,code_hash,max_uses,note,expires_at)
- VALUES($1,$2,$3,$4,$5,$6,now()+make_interval(hours=>$7)) RETURNING id,team_id,code_prefix,max_uses,uses_count,note,expires_at,created_at,revoked_at) SELECT to_jsonb(x) FROM x")
- .bind(id).bind(t).bind(team_code_prefix(&normalized)).bind(hash_team_code(pepper,&normalized)).bind(v.max_uses).bind(v.note).bind(v.expires_in_hours).fetch_one(&mut *tx).await.map_err(write_error)?;
+ VALUES($1,$2,$3,$4,$5,$6,coalesce($7::timestamptz,now()+make_interval(hours=>$8))) RETURNING id,team_id,code_prefix,max_uses,uses_count,note,expires_at,created_at,revoked_at) SELECT to_jsonb(x) FROM x")
+ .bind(id).bind(t).bind(team_code_prefix(&normalized)).bind(hash_team_code(pepper,&normalized)).bind(v.max_uses).bind(v.note).bind(v.expires_at).bind(v.expires_in_hours).fetch_one(&mut *tx).await.map_err(write_error)?;
     let _ = finish(
         tx,
         a,

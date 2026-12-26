@@ -194,10 +194,29 @@ function inspect() {
         viewport: { width: 1440, height: 900 },
       });
       p.setDefaultTimeout(4000);
+      await p.addInitScript(() => {
+        Object.defineProperty(navigator, "clipboard", {
+          configurable: true,
+          value: {
+            writeText: async (value) => {
+              window.__copied = String(value);
+            },
+          },
+        });
+      });
       let deleted = false,
         mode = "normal",
         posts = 0,
         previews = 0;
+      let codes = [
+        {
+          id: "sample",
+          code_prefix: "demo",
+          uses_count: 1,
+          max_uses: 3,
+        },
+      ];
+      const invitePosts = [];
       let picker = false,
         catalogHits = 0,
         orCatalogHits = 0,
@@ -1046,18 +1065,43 @@ function inspect() {
           if (resource === "grants")
             return r.fulfill({ json: pickerGrants });
         }
+        if (u.pathname.match(/^\/api\/admin\/teams\/[^/]+\/codes$/)) {
+          const req = r.request();
+          if (req.method() === "POST") {
+            assert.equal(req.headers()["x-console-csrf"], "mock");
+            const body = req.postDataJSON();
+            invitePosts.push(body);
+            const seq = invitePosts.length;
+            const code = "AGT-" + String(seq).padStart(4, "0");
+            const row = {
+              id: "issued-" + seq,
+              team_id: u.pathname.split("/")[4],
+              code_prefix: "mock" + seq,
+              uses_count: 0,
+              max_uses: body.max_uses ?? null,
+              expires_at:
+                body.expires_at ??
+                (body.expires_in_hours != null
+                  ? new Date(
+                      Date.now() + body.expires_in_hours * 3600e3,
+                    ).toISOString()
+                  : null),
+              note: body.note ?? "",
+              revoked_at: null,
+            };
+            codes = [row, ...codes];
+            return r.fulfill({ json: { ...row, code } });
+          }
+          return r.fulfill({ json: codes });
+        }
+        if (u.pathname === "/api/admin/publisher-tokens") {
+          const req = r.request();
+          if (req.method() === "POST") {
+            assert.equal(req.headers()["x-console-csrf"], "mock");
+            return r.fulfill({ json: { token: "pub_secret_token_123" } });
+          }
+        }
         if (u.pathname.startsWith("/api/")) {
-          if (u.pathname.endsWith("/codes"))
-            return r.fulfill({
-              json: [
-                {
-                  id: "sample",
-                  code_prefix: "demo",
-                  uses_count: 1,
-                  max_uses: 3,
-                },
-              ],
-            });
           const key = u.pathname
             .replace(/^\/api\/(admin\/)?/, "")
             .split("/")[0];
@@ -3000,6 +3044,340 @@ function inspect() {
         await p.waitForLoadState("networkidle");
         assert.equal(await openDelete.count(), 0);
       }
+      await p
+        .locator(".subtab-btn")
+        .filter({ hasText: "成员与邀请码" })
+        .click();
+      const fmtLocal = (iso) => {
+        const d = new Date(iso),
+          z = (v) => String(v).padStart(2, "0");
+        return (
+          d.getFullYear() +
+          "/" +
+          z(d.getMonth() + 1) +
+          "/" +
+          z(d.getDate()) +
+          " " +
+          z(d.getHours()) +
+          ":" +
+          z(d.getMinutes())
+        );
+      };
+      await button("签发邀请码").click();
+      const dlg = p.locator("dialog[open]");
+      await dlg.getByRole("heading", { name: "签发邀请码" }).waitFor();
+      const expiryEl = dlg.locator(".expiry-preview");
+      const pill = (name) =>
+        dlg.getByRole("button", { name, exact: true });
+      const expiryPreview = async () => (await expiryEl.innerText()).trim();
+      const checkDelta = (label, text, hours) => {
+        const m = text.match(
+          /^有效期至 (\d{4})\/(\d{2})\/(\d{2}) (\d{2}):(\d{2})$/,
+        );
+        assert.ok(m, label + " " + text);
+        const at = new Date(
+          +m[1],
+          +m[2] - 1,
+          +m[3],
+          +m[4],
+          +m[5],
+        ).getTime();
+        assert.ok(
+          Math.abs(at - (Date.now() + hours * 3600e3)) < 120000,
+          label + " " + text,
+        );
+      };
+      for (const label of [
+        "1 小时",
+        "24 小时",
+        "7 天",
+        "30 天",
+        "90 天",
+        "永久有效",
+        "自定义",
+      ])
+        assert.equal(await pill(label).count(), 1, label);
+      assert.equal(await pill("7 天").getAttribute("aria-pressed"), "true");
+      checkDelta("default", await expiryPreview(), 168);
+      assert.equal(await dlg.locator(".expiry-custom").isHidden(), true);
+      await snap("invite-drawer");
+      for (const [label, hours] of [
+        ["1 小时", 1],
+        ["24 小时", 24],
+        ["7 天", 168],
+        ["30 天", 720],
+        ["90 天", 2160],
+      ]) {
+        await pill(label).click();
+        assert.equal(await pill(label).getAttribute("aria-pressed"), "true");
+        checkDelta(label, await expiryPreview(), hours);
+      }
+      await pill("永久有效").click();
+      assert.equal(await expiryPreview(), "长期有效");
+      assert.equal(await dlg.locator(".expiry-custom").isHidden(), true);
+      await pill("7 天").click();
+      const usesInput = dlg.locator('[aria-label="使用上限"]');
+      assert.equal(await usesInput.inputValue(), "1");
+      const unlimited = dlg.getByText("不限次数", { exact: true });
+      await unlimited.click();
+      assert.equal(await usesInput.isDisabled(), true);
+      await unlimited.click();
+      assert.equal(await usesInput.isDisabled(), false);
+      await pill("自定义").click();
+      assert.equal(await dlg.locator(".expiry-custom").isVisible(), true);
+      const durationInput = dlg.locator('[aria-label="自定义时长"]');
+      const unitSelect = dlg.locator('[aria-label="时长单位"]');
+      assert.equal(await durationInput.inputValue(), "7");
+      assert.equal(await unitSelect.inputValue(), "24");
+      checkDelta("custom default", await expiryPreview(), 168);
+      await durationInput.fill("2");
+      await unitSelect.selectOption("168");
+      checkDelta("custom weeks", await expiryPreview(), 336);
+      await durationInput.fill("1");
+      await unitSelect.selectOption("720");
+      checkDelta("custom months", await expiryPreview(), 720);
+      await durationInput.fill("3");
+      await unitSelect.selectOption("24");
+      checkDelta("custom days", await expiryPreview(), 72);
+      await dlg.locator('input[type="text"]').fill("自定义三天");
+      await snap("invite-custom");
+      await dlg.locator(".drawer-foot .btn-primary").click();
+      await dlg.getByRole("heading", { name: "邀请码已签发" }).waitFor();
+      assert.equal(await dlg.locator(".secret-code").innerText(), "AGT-0001");
+      assert.deepEqual(invitePosts[0], {
+        max_uses: 1,
+        note: "自定义三天",
+        rotate: false,
+        expires_in_hours: 72,
+      });
+      const msg = dlg.locator(".invite-message");
+      const issuedText = await msg.inputValue();
+      assert.ok(issuedText.includes("示例组织"), issuedText);
+      assert.ok(issuedText.includes("邀请码：AGT-0001"), issuedText);
+      assert.ok(
+        issuedText.includes("有效期至 " + fmtLocal(codes[0].expires_at)),
+        issuedText,
+      );
+      assert.ok(issuedText.includes("使用上限：限用 1 次"), issuedText);
+      assert.ok(
+        issuedText.includes("https://download.agenteamhub.com"),
+        issuedText,
+      );
+      assert.ok(issuedText.includes("左下角「账号」"), issuedText);
+      assert.ok(issuedText.includes("输入邀请码，加入组织"), issuedText);
+      assert.ok(!issuedText.includes("自定义三天"), issuedText);
+      await dlg
+        .getByText("关闭后无法再次查看明文邀请码", { exact: true })
+        .waitFor();
+      await snap("invite-issued");
+      await dlg.getByRole("button", { name: "复制邀请码", exact: true }).click();
+      await dlg.getByText("已复制", { exact: true }).waitFor();
+      assert.equal(await p.evaluate(() => window.__copied), "AGT-0001");
+      await dlg
+        .getByRole("button", { name: "复制邀请码", exact: true })
+        .waitFor({ timeout: 4000 });
+      const edited = issuedText + "\n请尽快加入。";
+      await msg.fill(edited);
+      await dlg.locator(".drawer-foot .btn-primary").click();
+      await p.waitForFunction(
+        () =>
+          document.querySelector("dialog[open] .drawer-foot .btn-primary")
+            ?.textContent === "已复制",
+      );
+      assert.equal(await p.evaluate(() => window.__copied), edited);
+      await msg.fill(edited + "！");
+      assert.equal(
+        await dlg.locator(".drawer-foot .btn-primary").innerText(),
+        "复制邀请消息",
+      );
+      await dlg.getByRole("button", { name: "关闭", exact: true }).click();
+      await dlg.waitFor({ state: "hidden" });
+      let tableText = await p.locator("table").last().innerText();
+      assert.ok(tableText.includes("mock1"), tableText);
+      assert.ok(tableText.includes("0 / 1"), tableText);
+      assert.ok(tableText.includes(fmtLocal(codes[0].expires_at)), tableText);
+      assert.ok(tableText.includes("自定义三天"), tableText);
+      await button("签发邀请码").click();
+      const dlg2 = p.locator("dialog[open]");
+      await dlg2.getByRole("heading", { name: "签发邀请码" }).waitFor();
+      await dlg2
+        .getByRole("button", { name: "永久有效", exact: true })
+        .click();
+      assert.equal(
+        (await dlg2.locator(".expiry-preview").innerText()).trim(),
+        "长期有效",
+      );
+      await dlg2.getByText("不限次数", { exact: true }).click();
+      await dlg2.locator('input[type="text"]').fill("永久不限");
+      await dlg2.locator(".drawer-foot .btn-primary").click();
+      await dlg2.getByRole("heading", { name: "邀请码已签发" }).waitFor();
+      assert.equal(await dlg2.locator(".secret-code").innerText(), "AGT-0002");
+      assert.deepEqual(invitePosts[1], {
+        max_uses: null,
+        note: "永久不限",
+        rotate: false,
+      });
+      const msg2 = await dlg2.locator(".invite-message").inputValue();
+      assert.ok(msg2.includes("邀请码：AGT-0002"), msg2);
+      assert.ok(msg2.includes("有效期：长期有效"), msg2);
+      assert.ok(msg2.includes("使用上限：不限次数"), msg2);
+      assert.ok(!msg2.includes("永久不限"), msg2);
+      await dlg2.getByRole("button", { name: "关闭", exact: true }).click();
+      await dlg2.waitFor({ state: "hidden" });
+      tableText = await p.locator("table").last().innerText();
+      assert.ok(tableText.includes("mock2"), tableText);
+      assert.ok(tableText.includes("0 / 不限"), tableText);
+      assert.ok(tableText.includes("长期有效"), tableText);
+      await button("签发邀请码").click();
+      const dlg3 = p.locator("dialog[open]");
+      await dlg3.getByRole("heading", { name: "签发邀请码" }).waitFor();
+      await dlg3.getByRole("button", { name: "自定义", exact: true }).click();
+      await dlg3
+        .getByRole("button", { name: "指定截止时间", exact: true })
+        .click();
+      const cutoff = dlg3.locator('[aria-label="截止日期时间"]');
+      assert.ok(await cutoff.inputValue(), "default cutoff");
+      await cutoff.fill("2020-01-01T00:00");
+      assert.equal(
+        (await dlg3.locator(".expiry-preview").innerText()).trim(),
+        "截止时间必须晚于当前时间",
+      );
+      assert.equal(
+        await dlg3
+          .locator(".expiry-preview")
+          .evaluate((e) => e.classList.contains("invalid")),
+        true,
+      );
+      await dlg3.locator(".drawer-foot .btn-primary").click();
+      await p.waitForFunction(
+        () =>
+          document.querySelector("dialog[open] output")?.textContent ===
+          "截止时间必须晚于当前时间",
+      );
+      assert.equal(invitePosts.length, 2);
+      const future = new Date(Date.now() + 10 * 86400e3);
+      future.setSeconds(0, 0);
+      const z = (v) => String(v).padStart(2, "0");
+      const futureLocal =
+        future.getFullYear() +
+        "-" +
+        z(future.getMonth() + 1) +
+        "-" +
+        z(future.getDate()) +
+        "T" +
+        z(future.getHours()) +
+        ":" +
+        z(future.getMinutes());
+      const futureText = fmtLocal(future.toISOString());
+      await cutoff.fill(futureLocal);
+      assert.equal(
+        (await dlg3.locator(".expiry-preview").innerText()).trim(),
+        "有效期至 " + futureText,
+      );
+      await dlg3.locator('[aria-label="使用上限"]').fill("5");
+      await dlg3.locator(".drawer-foot .btn-primary").click();
+      await dlg3.getByRole("heading", { name: "邀请码已签发" }).waitFor();
+      assert.equal(await dlg3.locator(".secret-code").innerText(), "AGT-0003");
+      assert.deepEqual(invitePosts[2], {
+        max_uses: 5,
+        note: "",
+        rotate: false,
+        expires_at: future.toISOString(),
+      });
+      const msg3 = await dlg3.locator(".invite-message").inputValue();
+      assert.ok(msg3.includes("邀请码：AGT-0003"), msg3);
+      assert.ok(msg3.includes("有效期至 " + futureText), msg3);
+      assert.ok(msg3.includes("使用上限：限用 5 次"), msg3);
+      await dlg3.getByRole("button", { name: "关闭", exact: true }).click();
+      await dlg3.waitFor({ state: "hidden" });
+      tableText = await p.locator("table").last().innerText();
+      assert.ok(tableText.includes("mock3"), tableText);
+      assert.ok(tableText.includes("0 / 5"), tableText);
+      assert.ok(tableText.includes(futureText), tableText);
+      // Invalid hidden custom-duration input must not block submission via native validation.
+      await button("签发邀请码").click();
+      const dlg4 = p.locator("dialog[open]");
+      await dlg4.getByRole("heading", { name: "签发邀请码" }).waitFor();
+      const d4Duration = dlg4.locator('[aria-label="自定义时长"]');
+      const d4Cutoff = dlg4.locator('[aria-label="截止日期时间"]');
+      assert.equal(await d4Duration.isDisabled(), true);
+      assert.equal(await d4Cutoff.isDisabled(), true);
+      await dlg4.getByRole("button", { name: "自定义", exact: true }).click();
+      assert.equal(await d4Duration.isDisabled(), false);
+      assert.equal(await d4Cutoff.isDisabled(), true);
+      await d4Duration.fill("0");
+      await dlg4.getByRole("button", { name: "7 天", exact: true }).click();
+      assert.equal(await d4Duration.isDisabled(), true);
+      await dlg4.locator(".drawer-foot .btn-primary").click();
+      await dlg4.getByRole("heading", { name: "邀请码已签发" }).waitFor();
+      assert.equal(await dlg4.locator(".secret-code").innerText(), "AGT-0004");
+      assert.deepEqual(invitePosts[3], {
+        max_uses: 1,
+        note: "",
+        rotate: false,
+        expires_in_hours: 168,
+      });
+      await dlg4.getByRole("button", { name: "关闭", exact: true }).click();
+      await dlg4.waitFor({ state: "hidden" });
+      // Empty custom duration switched to an exact cutoff must also submit cleanly.
+      await button("签发邀请码").click();
+      const dlg5 = p.locator("dialog[open]");
+      await dlg5.getByRole("heading", { name: "签发邀请码" }).waitFor();
+      const d5Duration = dlg5.locator('[aria-label="自定义时长"]');
+      const d5Cutoff = dlg5.locator('[aria-label="截止日期时间"]');
+      await dlg5.getByRole("button", { name: "自定义", exact: true }).click();
+      await d5Duration.fill("");
+      await dlg5
+        .getByRole("button", { name: "指定截止时间", exact: true })
+        .click();
+      assert.equal(await d5Duration.isDisabled(), true);
+      assert.equal(await d5Cutoff.isDisabled(), false);
+      assert.ok(await d5Cutoff.inputValue(), "default cutoff");
+      await dlg5.locator(".drawer-foot .btn-primary").click();
+      await dlg5.getByRole("heading", { name: "邀请码已签发" }).waitFor();
+      assert.equal(await dlg5.locator(".secret-code").innerText(), "AGT-0005");
+      assert.deepEqual(Object.keys(invitePosts[4]).sort(), [
+        "expires_at",
+        "max_uses",
+        "note",
+        "rotate",
+      ]);
+      assert.equal(invitePosts[4].max_uses, 1);
+      await dlg5.getByRole("button", { name: "关闭", exact: true }).click();
+      await dlg5.waitFor({ state: "hidden" });
+      // Publisher tokens still use the generic one-time secret dialog, never the invite message.
+      await nav(4).click();
+      await button("签发令牌").click();
+      const tokDlg = p.locator("dialog[open]");
+      await tokDlg.getByRole("heading", { name: "签发发布令牌" }).waitFor();
+      await tokDlg.locator('input[type="text"]').fill("CI 发布");
+      await tokDlg.locator(".drawer-foot .btn-primary").click();
+      await tokDlg.getByRole("heading", { name: "仅显示一次" }).waitFor();
+      assert.equal(
+        await tokDlg.locator(".secret-code").innerText(),
+        "pub_secret_token_123",
+      );
+      assert.equal(await tokDlg.locator(".invite-message").count(), 0);
+      assert.equal(await tokDlg.getByText("邀请码已签发").count(), 0);
+      assert.equal(await tokDlg.getByText("邀请消息（可直接转发）").count(), 0);
+      assert.equal(
+        await tokDlg.getByRole("button", { name: "复制邀请消息" }).count(),
+        0,
+      );
+      await tokDlg.getByRole("button", { name: "复制", exact: true }).click();
+      await p.waitForFunction(
+        () =>
+          document.querySelector("dialog[open] output")?.textContent === "已复制",
+      );
+      assert.equal(
+        await p.evaluate(() => window.__copied),
+        "pub_secret_token_123",
+      );
+      await tokDlg.getByRole("button", { name: "关闭", exact: true }).click();
+      await tokDlg.waitFor({ state: "hidden" });
+      await nav(0).click();
+      await p.click(".org-link");
+      await p.locator(".subtab-btn").first().waitFor();
       const toggle = p.locator(".theme-toggle");
       if (await toggle.count()) {
         await toggle.click();

@@ -1298,6 +1298,70 @@ input::placeholder {
   border-color: var(--control-line);
   color: var(--paper);
 }
+
+.field-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+.expiry-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.expiry-custom {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--bg-card);
+}
+.expiry-custom .row {
+  flex-wrap: nowrap;
+}
+.expiry-custom .row > .input,
+.expiry-custom .row > .select {
+  width: 112px;
+}
+.expiry-custom .row > input[type="datetime-local"] {
+  width: 220px;
+}
+.expiry-preview {
+  padding: 8px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--bg-card);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.45;
+}
+.expiry-preview.invalid {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+.uses-row {
+  flex-wrap: nowrap;
+}
+.uses-row > .input {
+  width: 112px;
+}
+.form-field .secret-reveal {
+  margin-bottom: 0;
+}
+.secret-reveal .btn {
+  border-color: var(--ink-secondary);
+}
+.invite-message {
+  height: auto;
+  min-height: 214px;
+  padding: 11px 12px;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.65;
+  resize: vertical;
+}
 .upstream-filter-bar {
   gap: 8px;
 }

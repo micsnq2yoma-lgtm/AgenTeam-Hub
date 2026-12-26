@@ -791,6 +791,65 @@ async fn management(
     sqlx::query("INSERT INTO llm_usage_daily(team_id,user_id,usage_day,model_id,cost_micro_cny) VALUES($1,$2,current_date,'demo',42)").bind(team_id).bind(other).execute(p).await?;
     req!("DELETE", format!("{members}/{other}"), null, 204);
     assert!(stream.token().is_cancelled());
+    // Expiry selection: explicit expires_at, validation, permanent codes, and redemption.
+    let future = chrono::Utc::now() + chrono::Duration::hours(24);
+    req!("POST",&codes,{"expires_in_hours":1,"expires_at":future.to_rfc3339()},400);
+    req!("POST",&codes,{"expires_at":"2001-01-01T00:00:00Z"},400);
+    let timed =
+        req!("POST",&codes,{"max_uses":1,"expires_at":future.to_rfc3339(),"note":"timed"},200);
+    let stored: chrono::DateTime<chrono::Utc> = timed["expires_at"].as_str().unwrap().parse()?;
+    assert!((stored - future).num_seconds().abs() <= 1);
+    let permanent = req!("POST",&codes,{"max_uses":null,"note":"forever"},200);
+    assert!(permanent["expires_at"].is_null());
+    let hash_of = |code: &str| {
+        let normalized = hub::teams::normalize_team_code(code).unwrap();
+        hub::teams::hash_team_code(&[14; 32], &normalized)
+    };
+    h.invite("join-timed@example.com").await;
+    let jg = h.email_login("join-timed@example.com").await;
+    let joiner = jg["user"]["id"].as_str().unwrap().parse::<Uuid>()?;
+    assert!(matches!(
+        h.store
+            .join_team_by_code(
+                joiner,
+                &hash_of(timed["code"].as_str().unwrap()),
+                chrono::Utc::now()
+            )
+            .await?,
+        hub::store::JoinTeamOutcome::Joined(_)
+    ));
+    h.invite("join-permanent@example.com").await;
+    let pg2 = h.email_login("join-permanent@example.com").await;
+    let joiner2 = pg2["user"]["id"].as_str().unwrap().parse::<Uuid>()?;
+    assert!(matches!(
+        h.store
+            .join_team_by_code(
+                joiner2,
+                &hash_of(permanent["code"].as_str().unwrap()),
+                chrono::Utc::now()
+            )
+            .await?,
+        hub::store::JoinTeamOutcome::Joined(_)
+    ));
+    let expired = req!("POST",&codes,{"expires_in_hours":1,"note":"expires"},200);
+    let expired_id: Uuid = expired["id"].as_str().unwrap().parse()?;
+    sqlx::query("UPDATE team_join_codes SET expires_at=now()-interval '1 minute' WHERE id=$1")
+        .bind(expired_id)
+        .execute(p)
+        .await?;
+    h.invite("join-expired@example.com").await;
+    let eg = h.email_login("join-expired@example.com").await;
+    let expired_user = eg["user"]["id"].as_str().unwrap().parse::<Uuid>()?;
+    assert!(matches!(
+        h.store
+            .join_team_by_code(
+                expired_user,
+                &hash_of(expired["code"].as_str().unwrap()),
+                chrono::Utc::now()
+            )
+            .await?,
+        hub::store::JoinTeamOutcome::InvalidCode
+    ));
     assert_eq!(
         sqlx::query_scalar::<_, i64>(
             "SELECT cost_micro_cny FROM llm_usage_daily WHERE team_id=$1 AND user_id=$2"
