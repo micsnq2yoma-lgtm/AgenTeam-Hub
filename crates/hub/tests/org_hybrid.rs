@@ -1582,6 +1582,67 @@ async fn console_siliconflow_catalog_fallback_and_live() -> anyhow::Result<()> {
     assert_eq!(catalog["models"].as_array().unwrap().len(), 11);
     assert_eq!(mock.hits.load(Ordering::SeqCst), 3);
 
+    // Explicit `?route_id=` selects that route's credential (supports multi-route
+    // switching in the console), and an unknown route_id degrades cleanly.
+    let cred2 = Uuid::new_v4();
+    let route2 = Uuid::new_v4();
+    let sealed2 = key.seal_route(
+        cred2,
+        endpoint,
+        "https://api.siliconflow.cn",
+        "sk-test-sf-route2-secret",
+    )?;
+    sqlx::query(
+        "INSERT INTO llm_credentials(id,endpoint_id,key_version,key_nonce,encrypted_api_key,enabled)
+         VALUES($1,$2,$3,$4,$5,true)",
+    )
+    .bind(cred2)
+    .bind(endpoint)
+    .bind(sealed2.key_version)
+    .bind(sealed2.nonce.as_slice())
+    .bind(sealed2.ciphertext)
+    .execute(db.pool())
+    .await?;
+    sqlx::query(
+        "INSERT INTO llm_routes(id,endpoint_id,credential_id,group_key,enabled)
+         VALUES($1,$2,$3,'siliconflow',true)",
+    )
+    .bind(route2)
+    .bind(endpoint)
+    .bind(cred2)
+    .execute(db.pool())
+    .await?;
+    mock.status.store(200, Ordering::SeqCst);
+    let route2_path = format!("{path}?route_id={route2}");
+    let response = call(&app, "GET", &route2_path, &cookie, &csrf, Value::Null).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let catalog = body(response).await;
+    assert_eq!(catalog["source"], "live");
+    assert!(catalog["endpoint_hint"]
+        .as_str()
+        .is_some_and(|s| s.starts_with("http://")));
+    assert_eq!(
+        mock.seen_auth.lock().unwrap().last().map(String::as_str),
+        Some("Bearer sk-test-sf-route2-secret")
+    );
+
+    let missing_route_path = format!("{path}?route_id={}", Uuid::new_v4());
+    let response = call(
+        &app,
+        "GET",
+        &missing_route_path,
+        &cookie,
+        &csrf,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let catalog = body(response).await;
+    assert_eq!(catalog["source"], "fallback");
+    let err = catalog["error"].as_str().expect("missing route error");
+    assert!(err.contains("所选硅基流动线路未配置已启用凭据"), "{err}");
+    assert!(!err.contains("sk-test-sf"), "{err}");
+
     drop_schema(&root, &schema).await;
     Ok(())
 }
