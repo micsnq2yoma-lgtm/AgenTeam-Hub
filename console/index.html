@@ -4,13 +4,39 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <title>AgenTeam · 机构管理平台</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="stylesheet" href="/style.css" />
     <script defer src="/app.js"></script>
   </head>
   <body>
     <section class="login-screen" hidden>
       <form id="login" class="login-card stack">
-        <div class="login-brand"><span class="brand-mark">A</span>AgenTeam</div>
+        <div class="login-brand">
+          <span class="brand-mark" aria-hidden="true"
+            ><svg
+              class="brand-mark-svg"
+              viewBox="0 0 32 32"
+              width="32"
+              height="32"
+              fill="none"
+            >
+              <g stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+                <line x1="16" y1="9" x2="7.5" y2="23.5" />
+                <line x1="16" y1="9" x2="24.5" y2="23.5" />
+                <line x1="7.5" y1="23.5" x2="24.5" y2="23.5" />
+              </g>
+              <rect x="11" y="3.5" width="10" height="10" rx="3" fill="#E3876A" />
+              <rect x="2.5" y="18.5" width="10" height="10" rx="3" fill="currentColor" />
+              <rect x="19.5" y="18.5" width="10" height="10" rx="3" fill="currentColor" />
+              <rect x="13.6" y="7" width="1.6" height="3" rx="0.5" fill="#FFFFFF" />
+              <rect x="16.8" y="7" width="1.6" height="3" rx="0.5" fill="#FFFFFF" />
+              <rect class="brand-eye" x="5.1" y="22" width="1.6" height="3" rx="0.5" />
+              <rect class="brand-eye" x="8.3" y="22" width="1.6" height="3" rx="0.5" />
+              <rect class="brand-eye" x="22.1" y="22" width="1.6" height="3" rx="0.5" />
+              <rect class="brand-eye" x="25.3" y="22" width="1.6" height="3" rx="0.5" />
+            </svg></span
+          >AgenTeam
+        </div>
         <h1 class="login-title">机构管理平台</h1>
         <label class="form-field"
           >账号<input
@@ -41,6 +67,7 @@
     <template id="icons"
       ><svg
         data-icon="AgenTeam"
+        class="brand-mark-svg"
         aria-hidden="true"
         width="18"
         height="18"
@@ -57,10 +84,10 @@
         <rect x="19.5" y="18.5" width="10" height="10" rx="3" fill="currentColor" />
         <rect x="13.6" y="7" width="1.6" height="3" rx="0.5" fill="#FFFFFF" />
         <rect x="16.8" y="7" width="1.6" height="3" rx="0.5" fill="#FFFFFF" />
-        <rect x="5.1" y="22" width="1.6" height="3" rx="0.5" fill="#FFFFFF" />
-        <rect x="8.3" y="22" width="1.6" height="3" rx="0.5" fill="#FFFFFF" />
-        <rect x="22.1" y="22" width="1.6" height="3" rx="0.5" fill="#FFFFFF" />
-        <rect x="25.3" y="22" width="1.6" height="3" rx="0.5" fill="#FFFFFF" />
+        <rect class="brand-eye" x="5.1" y="22" width="1.6" height="3" rx="0.5" />
+        <rect class="brand-eye" x="8.3" y="22" width="1.6" height="3" rx="0.5" />
+        <rect class="brand-eye" x="22.1" y="22" width="1.6" height="3" rx="0.5" />
+        <rect class="brand-eye" x="25.3" y="22" width="1.6" height="3" rx="0.5" />
       </svg>
       <svg
         data-icon="Building2"

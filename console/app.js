@@ -13,6 +13,7 @@ let session,
   tab = 0,
   orgFilter = "0",
   modelUpstreamFilter = "all";
+const policyDrafts = new Map();
 function n(tag, cls, ...children) {
   const e = document.createElement(tag);
   if (cls) e.className = cls;
@@ -233,7 +234,7 @@ const tabs = [
 const brand = () =>
   box(
     "rail-brand",
-    n("span", "brand-mark", "A"),
+    box("brand-mark", icon("AgenTeam")),
     stack(
       box("rail-brand-title", "AgenTeam"),
       box("rail-brand-host", "机构管理平台"),
@@ -856,29 +857,65 @@ async function loadOrgPolicy(t, ticket, zone) {
     );
   }
 }
-function drawOrgPolicy(t, ticket, zone, policy) {
-  const savedAllowed = Array.isArray(policy.allowed_reasoning_efforts)
-    ? policy.allowed_reasoning_efforts
+function policySnapshot(src) {
+  const allowed = Array.isArray(src.allowed_reasoning_efforts)
+    ? src.allowed_reasoning_efforts.map((x) => String(x).toLowerCase())
     : [];
-  const allowed = new Set(savedAllowed.map((x) => String(x).toLowerCase()));
-  let mode = failoverModes.some(
-    ([k]) => k === policy.hybrid_failover_mode,
-  )
-    ? policy.hybrid_failover_mode
-    : "strict_single";
+  return {
+    hide_reasoning_effort: !!src.hide_reasoning_effort,
+    allowed_reasoning_efforts: effortLevels
+      .map(([key]) => key)
+      .filter((key) => allowed.includes(key)),
+    default_reasoning_effort: effortLevels.some(
+      ([key]) => key === src.default_reasoning_effort,
+    )
+      ? src.default_reasoning_effort
+      : "",
+    hybrid_failover_mode: failoverModes.some(
+      ([key]) => key === src.hybrid_failover_mode,
+    )
+      ? src.hybrid_failover_mode
+      : "strict_single",
+  };
+}
+function samePolicy(a, b) {
+  return (
+    a.hide_reasoning_effort === b.hide_reasoning_effort &&
+    a.default_reasoning_effort === b.default_reasoning_effort &&
+    a.hybrid_failover_mode === b.hybrid_failover_mode &&
+    a.allowed_reasoning_efforts.length ===
+      b.allowed_reasoning_efforts.length &&
+    a.allowed_reasoning_efforts.every(
+      (x, i) => x === b.allowed_reasoning_efforts[i],
+    )
+  );
+}
+window.addEventListener("beforeunload", (e) => {
+  if (!policyDrafts.size) return;
+  e.preventDefault();
+  e.returnValue = "";
+});
+function drawOrgPolicy(t, ticket, zone, policy) {
+  const saved = policySnapshot(policy);
+  let draft = policyDrafts.get(t.id);
+  if (draft && samePolicy(policySnapshot(draft), saved)) {
+    policyDrafts.delete(t.id);
+    draft = null;
+  }
+  const initial = policySnapshot(draft || saved);
   const hide = check(
     "对组织内用户隐藏思考强度",
-    !!policy.hide_reasoning_effort,
+    initial.hide_reasoning_effort,
   );
-  const allowedInputs = effortLevels.map(([key, label]) => {
-    const l = check(label, allowed.has(key));
-    return [key, l];
-  });
+  const allowedInputs = effortLevels.map(([key, label]) => [
+    key,
+    check(label, initial.allowed_reasoning_efforts.includes(key)),
+  ]);
   const defaultSel = select(
     [["", "跟随模型默认"], ...effortLevels],
-    policy.default_reasoning_effort || "",
+    initial.default_reasoning_effort,
   );
-  if (!effortLevels.some(([k]) => k === defaultSel.value)) defaultSel.value = "";
+  let mode = initial.hybrid_failover_mode;
   const modeBox = box("seg-control");
   const modeButtons = failoverModes.map(([key, label]) => {
     const b = n("button", key === mode ? "active" : "", label);
@@ -890,10 +927,22 @@ function drawOrgPolicy(t, ticket, zone, policy) {
         x.classList.toggle("active", k === mode);
       for (const [k, x] of modeButtons)
         x.setAttribute("aria-pressed", String(k === mode));
+      syncDirty();
     });
     return [key, b];
   });
   modeBox.append(...modeButtons.map(([, b]) => b));
+  const dirtyBadge = n("span", "badge badge-warn", "有未保存更改");
+  dirtyBadge.setAttribute("role", "status");
+  const draftOfForm = () =>
+    policySnapshot({
+      hide_reasoning_effort: checked(hide),
+      allowed_reasoning_efforts: allowedInputs
+        .filter(([, l]) => checked(l))
+        .map(([key]) => key),
+      default_reasoning_effort: defaultSel.value,
+      hybrid_failover_mode: mode,
+    });
   const applyHybrid = btn(
     "一键应用混合路由（按全局模板）",
     async () => {
@@ -909,6 +958,14 @@ function drawOrgPolicy(t, ticket, zone, policy) {
     "btn btn-sm",
     "Route",
   );
+  const discard = btn(
+    "放弃更改",
+    () => {
+      policyDrafts.delete(t.id);
+      loadOrgPolicy(t, ticket, zone);
+    },
+    "btn btn-sm",
+  );
   const save = btn(
     "保存策略",
     async () => {
@@ -920,32 +977,49 @@ function drawOrgPolicy(t, ticket, zone, policy) {
         default_reasoning_effort: defaultSel.value || null,
         hybrid_failover_mode: mode,
       };
-      const saved = await admin("teams/" + t.id + "/llm-policy", "PUT", body);
+      const response = await admin("teams/" + t.id + "/llm-policy", "PUT", body);
+      policyDrafts.delete(t.id);
       if (ticket !== seq || !zone.isConnected) return;
       drawOrgPolicy(
         t,
         ticket,
         zone,
-        saved && !Array.isArray(saved) ? saved : body,
+        response && !Array.isArray(response) ? response : body,
       );
       message("思考强度与切换策略已保存");
     },
     "btn btn-sm",
     "Check",
   );
+  function syncDirty() {
+    const draft = draftOfForm();
+    const dirty = !samePolicy(draft, saved);
+    if (dirty) policyDrafts.set(t.id, draft);
+    else policyDrafts.delete(t.id);
+    dirtyBadge.hidden = !dirty;
+    discard.hidden = !dirty;
+    save.classList.toggle("btn-primary", dirty);
+    return dirty;
+  }
+  hide.firstChild.addEventListener("change", syncDirty);
+  for (const [, l] of allowedInputs)
+    l.firstChild.addEventListener("change", syncDirty);
+  defaultSel.addEventListener("change", syncDirty);
+  syncDirty();
   zone.replaceChildren(
     panel(
       "思考强度管控",
-      row(applyHybrid, save),
+      row(dirtyBadge, discard, applyHybrid, save),
       row(hide, muted("勾选后用户端不显示思考强度选项，按下方默认强度执行")),
       field(
         "允许的强度等级（留空为不限制）",
         box(
-          "model-check-grid",
+          "effort-pills",
           allowedInputs.map(([, l]) => l),
         ),
       ),
-      pair(
+      box(
+        "two-col-grid policy-fields",
         field("默认 / 锁定强度", defaultSel),
         field("国内模型故障切换模式", modeBox),
       ),
@@ -1177,11 +1251,15 @@ const failoverLabel = (v) =>
   failoverModes.find(([k]) => k === v)?.[1] || "严格单线隔离（不切换备用）";
 const group = (g) => (Object.hasOwn(groups, g) ? groups[g] : g);
 function routeName(r) {
-  return [
-    cache.endpoints.find((e) => e.id === r.endpoint_id)?.vendor,
-    group(r.group_key),
-    cache.credentials.find((c) => c.id === r.credential_id)?.key_hint,
-  ].join(" · ");
+  return (
+    [
+      cache.endpoints.find((e) => e.id === r.endpoint_id)?.vendor,
+      r.group_key ? group(r.group_key) : null,
+      cache.credentials.find((c) => c.id === r.credential_id)?.key_hint,
+    ]
+      .filter(Boolean)
+      .join(" · ") || r.id
+  );
 }
 const modelsFor = (r) =>
   cache.models.filter((m) => m.enabled && m.group_key === r.group_key);
@@ -2177,7 +2255,7 @@ function models() {
       ["cost_rates", "采购"],
       ["billing_rates", "结算"],
     ]) {
-      rates[k] = units.map((_, i) => amount(m?.[k][i]));
+      rates[k] = units.map((_, i) => amount(m?.[k]?.[i]));
       body.append(
         title + "价 · 原币 / 百万 Token",
         box(
@@ -2198,7 +2276,11 @@ function models() {
       return put("models", v);
     });
   }
-  const price = (a) => a.map((x) => x / 1e6).join(" / ");
+  const price = (a) => {
+    if (!Array.isArray(a) || a.length !== 4) return "待填定价";
+    if (a.every((x) => !(Number(x) > 0))) return "待填定价";
+    return a.map((x) => Number(x) / 1e6).join(" / ");
+  };
   const allModels = Array.isArray(cache.models) ? cache.models : [];
   const { sections, modelVendors } = resolveModelUpstreamSections(
     allModels,
@@ -2700,13 +2782,22 @@ function zenmuxPicker() {
     cb.className = "zx-check";
     cb.checked = isPicked(m, route);
     cb.setAttribute("aria-label", m.name || m.id);
-    const cost = Array.isArray(m.cost_usd_per_1m) ? m.cost_usd_per_1m : [];
-    const pick = (i) => Number(cost[i]) || 0;
-    const usd = zxUsd(pick(0)) + " / " + zxUsd(pick(3));
+    const cost =
+      Array.isArray(m.cost_usd_per_1m) && m.cost_usd_per_1m.length === 4
+        ? m.cost_usd_per_1m
+        : null;
+    const pick = (i) => Number(cost?.[i]) || 0;
+    const free = cost != null && cost.every((x) => !(Number(x) > 0));
+    const usd =
+      cost == null ? "待填定价" : free ? "免费" : zxUsd(pick(0)) + " / " + zxUsd(pick(3));
     const cny =
-      rate == null
+      cost == null
         ? "—"
-        : zxCny(pick(0), rate) + " / " + zxCny(pick(3), rate);
+        : free
+          ? "免费"
+          : rate == null
+            ? "—"
+            : zxCny(pick(0), rate) + " / " + zxCny(pick(3), rate);
     const rowEl = n(
       "label",
       "zx-row",
@@ -2718,8 +2809,8 @@ function zenmuxPicker() {
       ),
       box(
         "zx-limits",
-        muted("上下文 " + zxTokens(m.context_window)),
-        muted("输出 " + zxTokens(m.max_output_tokens)),
+        muted(tokenLimitText("上下文", m.context_window)),
+        muted(tokenLimitText("输出", m.max_output_tokens)),
       ),
       m.supports_thinking
         ? n("span", "tag zx-tag", "推理")
@@ -2727,13 +2818,23 @@ function zenmuxPicker() {
       box(
         "zx-price",
         n("strong", "zx-usd", usd),
-        muted(rate == null ? "暂无汇率" : "≈ " + cny),
+        muted(
+          cost == null
+            ? "官方未公布"
+            : free
+              ? "USD · 百万 Token"
+              : rate == null
+                ? "暂无汇率"
+                : "≈ " + cny,
+        ),
       ),
     );
     rowEl.title =
-      "每百万 Token 输入 / 输出：" +
-      usd +
-      (rate == null ? "" : "（折合 " + cny + "）");
+      cost == null
+        ? "该模型暂无官方公开定价 · 模型 " + m.id
+        : "每百万 Token 输入 / 输出：" +
+          usd +
+          (rate == null || free ? "" : "（折合 " + cny + "）");
     cb.addEventListener("change", () => toggleModel(m, route, cb));
     return rowEl;
   }
@@ -3038,6 +3139,26 @@ const sfCny = (micro) =>
     minimumFractionDigits: 2,
     maximumFractionDigits: 4,
   });
+const sfIsPro = (m) =>
+  m?.is_pro === true ||
+  /^pro\//i.test(String(m?.upstream_model_id || "")) ||
+  String(m?.public_model_id || "").startsWith("pro-");
+const sfRates = (m) => {
+  const raw = Array.isArray(m?.cost_cny_per_1m) ? m.cost_cny_per_1m : [];
+  return [0, 1, 2, 3].map((i) =>
+    Math.max(0, Math.round(Number(raw[i]) || 0)),
+  );
+};
+// A zero price is only treated as known when the backend explicitly says so
+// (free models) or when at least one rate is positive (legacy payloads).
+const sfPriceKnown = (m) =>
+  m?.pricing_known === true ||
+  (m?.pricing_known !== false && sfRates(m).some((v) => v > 0));
+const sfDisplayName = (m) =>
+  (m.display_name || m.public_model_id) + (sfIsPro(m) ? " · Pro" : "");
+const sfLimitText = (label, v) =>
+  label + " " + (Number(v) > 0 ? zxTokens(v) : "—");
+const tokenLimitText = sfLimitText;
 const sfCatalog = (res) => ({
   source: res?.source === "live" ? "live" : "fallback",
   error: typeof res?.error === "string" ? res.error : "",
@@ -3147,35 +3268,48 @@ function siliconflowPicker() {
     const cb = input("checkbox", "", false);
     cb.className = "sf-check";
     cb.checked = isPicked(m, route);
-    cb.setAttribute("aria-label", m.display_name || m.public_model_id);
-    const rates = Array.isArray(m.cost_cny_per_1m) ? m.cost_cny_per_1m : [];
-    const price = sfCny(rates[0]) + " / " + sfCny(rates[3]);
+    cb.setAttribute("aria-label", sfDisplayName(m));
+    const pro = sfIsPro(m);
+    const rates = sfRates(m);
+    const known = sfPriceKnown(m);
+    const free = known && rates.every((v) => v === 0);
+    const price = !known ? "待填定价" : free ? "免费" : sfCny(rates[0]) + " / " + sfCny(rates[3]);
     const rowEl = n(
       "label",
-      "sf-row",
+      "sf-row" + (known ? "" : " sf-row-unknown"),
       cb,
       box(
         "sf-main",
-        n("strong", "sf-name", m.display_name || m.public_model_id),
+        n(
+          "strong",
+          "sf-name",
+          m.display_name || m.public_model_id,
+          pro ? n("span", "tag sf-pro", "Pro") : null,
+        ),
         n("code", "sf-id", m.public_model_id),
         muted("上游 " + m.upstream_model_id),
       ),
       box(
         "sf-limits",
-        muted("上下文 " + zxTokens(m.context_window)),
-        muted("输出 " + zxTokens(m.max_output_tokens)),
+        muted(sfLimitText("上下文", m.context_window)),
+        muted(sfLimitText("输出", m.max_output_tokens)),
       ),
       m.supports_thinking
         ? n("span", "tag sf-tag", "推理")
         : n("span", "sf-no-tag", ""),
       box(
         "sf-price",
-        n("strong", "sf-cny", price),
-        muted("CNY · 百万 Token"),
+        n("strong", "sf-cny" + (known ? "" : " sf-cny-unknown"), price),
+        muted(known ? "CNY · 百万 Token" : "官方未公布"),
       ),
     );
-    rowEl.title =
-      "每百万 Token 输入 / 输出：" + price + " CNY · 上游模型 " + m.upstream_model_id;
+    rowEl.title = known
+      ? "每百万 Token 输入 / 输出：" +
+        price +
+        " CNY · 上游模型 " +
+        m.upstream_model_id
+      : "该模型暂无官方公开定价，请先在「模型目录与定价」手动填写价格 · 上游模型 " +
+        m.upstream_model_id;
     cb.addEventListener("change", () => toggleModel(m, route, cb));
     return rowEl;
   }
@@ -3187,14 +3321,16 @@ function siliconflowPicker() {
       const reg = registryFor(m, route);
       let target = reg;
       if (want) {
-        if (!target) {
-          const rates = [0, 1, 2, 3].map((i) =>
-            Math.max(0, Math.round(Number(m.cost_cny_per_1m?.[i]) || 0)),
+        if (!sfPriceKnown(m))
+          throw Error(
+            "该模型暂无官方公布定价，请先在「模型目录与定价」手动填写价格后再启用",
           );
+        if (!target) {
+          const rates = sfRates(m);
           const payload = {
             public_model_id: m.public_model_id,
             upstream_model_id: m.upstream_model_id,
-            display_name: m.display_name || m.public_model_id,
+            display_name: sfDisplayName(m),
             supports_thinking: !!m.supports_thinking,
             group_key: route.group_key || catalog.group_key || "siliconflow",
             context_window:
@@ -3514,7 +3650,11 @@ function hybridTemplateCard() {
         return box(
           "stack ht-pool",
           n("strong", "", title),
-          muted(routes.map((r) => group(r.group_key)).join(" / ")),
+          muted(
+            routes.length
+              ? routes.map((r) => group(r.group_key)).join(" / ")
+              : "未选择线路",
+          ),
           items,
         );
       }
@@ -3597,7 +3737,7 @@ function hybridTemplateCard() {
             field("默认主备切换模式", modeSel),
           ),
           pools,
-          muted("保存后可在组织详情或新建组织时一键应用"),
+          n("small", "muted ht-note", "保存后可在组织详情或新建组织时一键应用"),
         ),
       );
     } catch (e) {
@@ -3839,18 +3979,27 @@ function openrouterPicker() {
     cb.className = "or-check";
     cb.checked = isPicked(m, route);
     cb.setAttribute("aria-label", m.name || m.id);
-    const cost = Array.isArray(m.cost_usd_per_1m) ? m.cost_usd_per_1m : [];
-    const pick = (i) => Number(cost[i]) || 0;
-    const usd = zxUsd(pick(0)) + " / " + zxUsd(pick(3));
-    const cnyRates = validRates(m.cost_cny_per_1m)
-      ? m.cost_cny_per_1m
-      : rate == null
+    const cost = validRates(m.cost_usd_per_1m) ? m.cost_usd_per_1m : null;
+    const pick = (i) => Number(cost?.[i]) || 0;
+    const free = cost != null && cost.every((x) => !(Number(x) > 0));
+    const usd =
+      cost == null ? "待填定价" : free ? "免费" : zxUsd(pick(0)) + " / " + zxUsd(pick(3));
+    const cnyRates =
+      cost == null || free
         ? null
-        : [0, 1, 2, 3].map((i) => Math.round(pick(i) * rate));
+        : validRates(m.cost_cny_per_1m)
+          ? m.cost_cny_per_1m
+          : rate == null
+            ? null
+            : [0, 1, 2, 3].map((i) => Math.round(pick(i) * rate));
     const cny =
-      cnyRates == null
+      cost == null
         ? "—"
-        : orCny(cnyRates[0]) + " / " + orCny(cnyRates[3]);
+        : free
+          ? "免费"
+          : cnyRates == null
+            ? "—"
+            : orCny(cnyRates[0]) + " / " + orCny(cnyRates[3]);
     const tags = [];
     if (m.supports_thinking)
       tags.push(n("span", "tag or-tag", "推理"));
@@ -3866,8 +4015,8 @@ function openrouterPicker() {
       ),
       box(
         "or-limits",
-        muted("上下文 " + zxTokens(m.context_window)),
-        muted("输出 " + zxTokens(m.max_output_tokens)),
+        muted(tokenLimitText("上下文", m.context_window)),
+        muted(tokenLimitText("输出", m.max_output_tokens)),
       ),
       box(
         "or-tags",
@@ -3876,13 +4025,23 @@ function openrouterPicker() {
       box(
         "or-price",
         n("strong", "or-usd", usd),
-        muted(cnyRates == null ? "暂无汇率" : "≈ " + cny),
+        muted(
+          cost == null
+            ? "官方未公布"
+            : free
+              ? "USD · 百万 Token"
+              : cnyRates == null
+                ? "暂无汇率"
+                : "≈ " + cny,
+        ),
       ),
     );
     rowEl.title =
-      "每百万 Token 输入 / 输出：" +
-      usd +
-      (cnyRates == null ? "" : "（折合 " + cny + "）");
+      cost == null
+        ? "该模型暂无官方公开定价 · 模型 " + m.id
+        : "每百万 Token 输入 / 输出：" +
+          usd +
+          (cnyRates == null ? "" : "（折合 " + cny + "）");
     cb.addEventListener("change", () => toggleModel(m, route, cb));
     return rowEl;
   }

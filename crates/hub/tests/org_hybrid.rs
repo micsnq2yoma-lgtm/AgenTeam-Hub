@@ -476,7 +476,18 @@ async fn console_policy_template_and_apply_are_atomic() -> anyhow::Result<()> {
     );
     assert!(saved["updated_at"].as_str().is_some());
     let response = call(&app, "GET", template_path, &cookie, &csrf, Value::Null).await;
-    assert_eq!(body(response).await["failover_mode"], "failover_to_backup");
+    let persisted_template = body(response).await;
+    assert_eq!(persisted_template["overseas_route_id"], json!(route_zm));
+    assert_eq!(persisted_template["domestic_route_id"], json!(route_sf));
+    assert_eq!(persisted_template["failover_mode"], "failover_to_backup");
+    assert_eq!(
+        persisted_template["overseas_model_ids"],
+        json!(["claude-sonnet-4.5", "deepseek-v3.2"])
+    );
+    assert_eq!(
+        persisted_template["domestic_model_ids"],
+        json!(["deepseek-v3.2", "qwen3-235b"])
+    );
     assert_eq!(audit_count(&db, "write.hybrid_routing_template").await?, 1);
 
     // Policy defaults for a team with no persisted policy row.
@@ -535,6 +546,24 @@ async fn console_policy_template_and_apply_are_atomic() -> anyhow::Result<()> {
     );
     assert_eq!(policy["default_reasoning_effort"], "high");
     assert_eq!(policy["hybrid_failover_mode"], "failover_to_backup");
+    // The policy row is persisted in Postgres, not just echoed in the response.
+    let stored_policy: (bool, Option<Vec<String>>, Option<String>, String) = sqlx::query_as(
+        "SELECT hide_reasoning_effort, allowed_reasoning_efforts, default_reasoning_effort,
+                hybrid_failover_mode
+         FROM team_llm_policies WHERE team_id=$1",
+    )
+    .bind(team_a)
+    .fetch_one(db.pool())
+    .await?;
+    assert_eq!(
+        stored_policy,
+        (
+            true,
+            Some(vec!["low".into(), "high".into(), "max".into()]),
+            Some("high".into()),
+            "failover_to_backup".into(),
+        )
+    );
 
     // Partial updates leave untouched fields intact.
     let response = call(
@@ -588,6 +617,33 @@ async fn console_policy_template_and_apply_are_atomic() -> anyhow::Result<()> {
     assert_eq!(body(response).await, policy);
     assert_eq!(audit_count(&db, "write.llm_policy").await?, 4);
 
+    // One-click hybrid apply must not wipe the saved effort policy.
+    let response = call(
+        &app,
+        "PUT",
+        &policy_a,
+        &cookie,
+        &csrf,
+        json!({
+            "hide_reasoning_effort": true,
+            "allowed_reasoning_efforts": ["low", "medium"],
+            "default_reasoning_effort": "medium",
+            "hybrid_failover_mode": "failover_to_backup",
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = call(&app, "GET", &policy_a, &cookie, &csrf, Value::Null).await;
+    let before_apply = body(response).await;
+    assert_eq!(before_apply["hide_reasoning_effort"], json!(true));
+    assert_eq!(
+        before_apply["allowed_reasoning_efforts"],
+        json!(["low", "medium"])
+    );
+    assert_eq!(before_apply["default_reasoning_effort"], "medium");
+    assert_eq!(before_apply["hybrid_failover_mode"], "failover_to_backup");
+    assert_eq!(audit_count(&db, "write.llm_policy").await?, 5);
+
     // Apply in template failover mode: domestic primary + overseas backup.
     let response = call(&app, "POST", &apply_a, &cookie, &csrf, json!({})).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -639,6 +695,15 @@ async fn console_policy_template_and_apply_are_atomic() -> anyhow::Result<()> {
             .fetch_one(db.pool())
             .await?;
     assert_eq!(mode, "failover_to_backup");
+    let response = call(&app, "GET", &policy_a, &cookie, &csrf, Value::Null).await;
+    let after_apply = body(response).await;
+    assert_eq!(after_apply["hide_reasoning_effort"], json!(true));
+    assert_eq!(
+        after_apply["allowed_reasoning_efforts"],
+        json!(["low", "medium"])
+    );
+    assert_eq!(after_apply["default_reasoning_effort"], "medium");
+    assert_eq!(after_apply["hybrid_failover_mode"], "failover_to_backup");
 
     // Re-apply in strict single mode: redundant overseas binding is deleted.
     let response = call(
@@ -1297,10 +1362,17 @@ async fn console_siliconflow_catalog_fallback_and_live() -> anyhow::Result<()> {
     let error = catalog["error"].as_str().expect("fallback error");
     assert!(!error.is_empty());
     let models = catalog["models"].as_array().unwrap();
-    assert_eq!(models.len(), 8);
+    assert_eq!(models.len(), 11);
     assert!(models.iter().all(|m| m["currency"] == "CNY"
         && !m["public_model_id"].as_str().unwrap().contains('/')
-        && m["cost_cny_per_1m"] == json!([0, 0, 0, 0])));
+        && m["pricing_known"] == json!(true)
+        && m["cost_cny_per_1m"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_i64().unwrap() > 0)
+        && m["context_window"].as_i64().unwrap() > 0
+        && m["max_output_tokens"].as_i64().unwrap() > 0));
     let families: Vec<&str> = catalog["families"]
         .as_array()
         .unwrap()
@@ -1310,14 +1382,25 @@ async fn console_siliconflow_catalog_fallback_and_live() -> anyhow::Result<()> {
     assert_eq!(families, vec!["deepseek", "qwen", "glm", "kimi", "minimax"]);
     let ds = models
         .iter()
-        .find(|m| m["public_model_id"] == "deepseek-v3.2")
-        .expect("deepseek fallback");
+        .find(|m| m["public_model_id"] == "pro-deepseek-v3.2")
+        .expect("pro deepseek fallback");
     assert_eq!(ds["upstream_model_id"], "Pro/deepseek-ai/DeepSeek-V3.2");
     assert_eq!(ds["display_name"], "DeepSeek V3.2");
     assert_eq!(ds["family"], "deepseek");
+    assert_eq!(ds["is_pro"], json!(true));
     assert_eq!(ds["supports_thinking"], json!(true));
-    assert_eq!(ds["context_window"], 128000);
+    assert_eq!(ds["context_window"], 163840);
     assert_eq!(ds["max_output_tokens"], 8192);
+    assert_eq!(
+        ds["cost_cny_per_1m"],
+        json!([4_000_000, 400_000, 0, 6_000_000])
+    );
+    let std_ds = models
+        .iter()
+        .find(|m| m["public_model_id"] == "deepseek-v3.2")
+        .expect("standard deepseek fallback");
+    assert_eq!(std_ds["upstream_model_id"], "deepseek-ai/DeepSeek-V3.2");
+    assert_eq!(std_ds["is_pro"], json!(false));
     assert_eq!(mock.hits.load(Ordering::SeqCst), 0);
 
     // Configure a SiliconFlow credential; live catalog splits clean public ids
@@ -1369,11 +1452,19 @@ async fn console_siliconflow_catalog_fallback_and_live() -> anyhow::Result<()> {
                 "max_tokens": 8192
             },
             {
+                "id": "deepseek-ai/DeepSeek-V3.2",
+                "display_name": "DeepSeek V3.2"
+            },
+            {
+                "id": "deepseek-ai/DeepSeek-OCR"
+            },
+            {
                 "id": "Qwen/Qwen3-235B-A22B-Instruct-2507",
                 "capabilities": {"reasoning": true}
             },
             {"id": "zai-org/GLM-4.6", "reasoning": true},
             {"id": "moonshotai/Kimi-K2-Instruct"},
+            {"id": "acme/Future-Mystery-9B"},
             {"id": "Pro/deepseek-ai/DeepSeek-V3.2"}
         ]
     })
@@ -1385,24 +1476,48 @@ async fn console_siliconflow_catalog_fallback_and_live() -> anyhow::Result<()> {
     assert!(catalog["error"].is_null());
     assert_eq!(catalog["group_key"], "siliconflow");
     let models = catalog["models"].as_array().unwrap();
-    assert_eq!(models.len(), 4, "duplicate upstream id is skipped");
+    assert_eq!(
+        models.len(),
+        6,
+        "duplicate upstream id and OCR model are skipped"
+    );
+    assert!(models
+        .iter()
+        .all(|m| m["upstream_model_id"] != "deepseek-ai/DeepSeek-OCR"));
     let families: Vec<&str> = catalog["families"]
         .as_array()
         .unwrap()
         .iter()
         .map(|f| f["family"].as_str().unwrap())
         .collect();
-    assert_eq!(families, vec!["deepseek", "qwen", "glm", "kimi"]);
+    assert_eq!(families, vec!["deepseek", "qwen", "glm", "kimi", "other"]);
     let ds = models
         .iter()
         .find(|m| m["upstream_model_id"] == "Pro/deepseek-ai/DeepSeek-V3.2")
         .expect("deepseek live");
-    assert_eq!(ds["public_model_id"], "deepseek-v3.2");
+    assert_eq!(ds["public_model_id"], "pro-deepseek-v3.2");
+    assert_eq!(ds["is_pro"], json!(true));
     assert_eq!(ds["family"], "deepseek");
     assert_eq!(ds["currency"], "CNY");
     assert_eq!(ds["supports_thinking"], json!(true));
     assert_eq!(ds["context_window"], 128000);
     assert_eq!(ds["max_output_tokens"], 8192);
+    assert_eq!(ds["pricing_known"], json!(true));
+    assert_eq!(
+        ds["cost_cny_per_1m"],
+        json!([4_000_000, 400_000, 0, 6_000_000])
+    );
+    let std_ds = models
+        .iter()
+        .find(|m| m["upstream_model_id"] == "deepseek-ai/DeepSeek-V3.2")
+        .expect("standard deepseek live");
+    assert_eq!(std_ds["public_model_id"], "deepseek-v3.2");
+    assert_eq!(std_ds["is_pro"], json!(false));
+    assert_eq!(std_ds["context_window"], 163840);
+    assert_eq!(
+        std_ds["cost_cny_per_1m"],
+        json!([4_000_000, 400_000, 0, 6_000_000])
+    );
     let qwen = models
         .iter()
         .find(|m| m["family"] == "qwen")
@@ -1413,12 +1528,30 @@ async fn console_siliconflow_catalog_fallback_and_live() -> anyhow::Result<()> {
         "Qwen/Qwen3-235B-A22B-Instruct-2507"
     );
     assert_eq!(qwen["supports_thinking"], json!(true));
+    assert_eq!(qwen["context_window"], 262144);
+    assert_eq!(qwen["pricing_known"], json!(true));
+    assert_eq!(
+        qwen["cost_cny_per_1m"],
+        json!([2_500_000, 0, 0, 10_000_000])
+    );
     let kimi = models
         .iter()
         .find(|m| m["family"] == "kimi")
         .expect("kimi live");
     assert_eq!(kimi["public_model_id"], "kimi-k2-instruct");
     assert_eq!(kimi["supports_thinking"], json!(false));
+    assert_eq!(kimi["pricing_known"], json!(true));
+    assert_eq!(kimi["context_window"], 131072);
+    // Models outside the official metadata table report unknown pricing and
+    // never fabricate a zero price or zero context.
+    let unknown = models
+        .iter()
+        .find(|m| m["upstream_model_id"] == "acme/Future-Mystery-9B")
+        .expect("unknown live");
+    assert_eq!(unknown["pricing_known"], json!(false));
+    assert_eq!(unknown["cost_cny_per_1m"], json!([0, 0, 0, 0]));
+    assert_eq!(unknown["context_window"], 0);
+    assert_eq!(unknown["max_output_tokens"], 0);
     assert_eq!(mock.hits.load(Ordering::SeqCst), 1);
     assert_eq!(
         mock.seen_auth.lock().unwrap().as_slice(),
@@ -1433,7 +1566,7 @@ async fn console_siliconflow_catalog_fallback_and_live() -> anyhow::Result<()> {
     assert_eq!(catalog["source"], "fallback");
     let error = catalog["error"].as_str().expect("error on failure");
     assert!(error.contains("500"), "{error}");
-    assert_eq!(catalog["models"].as_array().unwrap().len(), 8);
+    assert_eq!(catalog["models"].as_array().unwrap().len(), 11);
     assert_eq!(mock.hits.load(Ordering::SeqCst), 2);
 
     // Authentication failures explain the likely causes without echoing the key.
@@ -1446,7 +1579,7 @@ async fn console_siliconflow_catalog_fallback_and_live() -> anyhow::Result<()> {
     assert!(error.contains("HTTP 401"), "{error}");
     assert!(error.contains("请检查 API Key"), "{error}");
     assert!(!error.contains("sk-test-sf-secret"), "{error}");
-    assert_eq!(catalog["models"].as_array().unwrap().len(), 8);
+    assert_eq!(catalog["models"].as_array().unwrap().len(), 11);
     assert_eq!(mock.hits.load(Ordering::SeqCst), 3);
 
     drop_schema(&root, &schema).await;
