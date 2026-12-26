@@ -406,6 +406,27 @@ function check(t, v = false) {
 }
 const checked = (l) => l.firstChild.checked;
 const date = (s) => (s ? new Date(s).toLocaleString("zh-CN") : "—");
+const pad2 = (v) => String(v).padStart(2, "0");
+const fmtDateTime = (d) =>
+  d.getFullYear() +
+  "/" +
+  pad2(d.getMonth() + 1) +
+  "/" +
+  pad2(d.getDate()) +
+  " " +
+  pad2(d.getHours()) +
+  ":" +
+  pad2(d.getMinutes());
+const toLocalInput = (d) =>
+  d.getFullYear() +
+  "-" +
+  pad2(d.getMonth() + 1) +
+  "-" +
+  pad2(d.getDate()) +
+  "T" +
+  pad2(d.getHours()) +
+  ":" +
+  pad2(d.getMinutes());
 const teamName = (id) => cache.teams.find((t) => t.id === id)?.name || "平台";
 const member = (m) =>
   m.member_note || m.display_name || m.identifier || "未备注成员";
@@ -436,7 +457,7 @@ function drawer(title, body, save, label = "保存", afterSave = render) {
       const result = await save();
       if (result === false) return;
       dialog.close();
-      if (result?.secret) reveal(result.secret);
+      if (result?.secret) reveal(result.secret, result.invite);
       await afterSave();
     } finally {
       submit.disabled = close.disabled = false;
@@ -451,22 +472,77 @@ dialog.addEventListener("close", () => {
     editor.onsubmit = null;
   }
 });
-function reveal(s) {
+function inviteText(code, info = {}) {
+  const org = info.orgName || teamName(team);
+  const expiry = info.expires_at
+    ? "有效期至 " + fmtDateTime(new Date(info.expires_at))
+    : "有效期：长期有效";
+  const uses =
+    info.max_uses == null ? "不限次数" : "限用 " + info.max_uses + " 次";
+  return [
+    "你已被邀请加入「" + org + "」。",
+    "",
+    "邀请码：" + code,
+    expiry,
+    "使用上限：" + uses,
+    "",
+    "加入方式：",
+    "1. 下载或打开 AgenTeam 客户端：https://download.agenteamhub.com",
+    "2. 点击左下角「账号」并登录",
+    "3. 在客户端输入邀请码，加入组织",
+  ].join("\n");
+}
+function reveal(code, info = {}) {
+  const text = n("textarea", "input invite-message");
+  text.rows = 10;
+  text.value = inviteText(code, info);
+  text.setAttribute("aria-label", "邀请消息");
+  const copiedCode = n("span", "", "复制邀请码");
+  const copyCode = n("button", "btn", icon("Copy"), copiedCode);
+  copyCode.type = "button";
+  let codeTimer;
+  copyCode.addEventListener("click", async () => {
+    await navigator.clipboard.writeText(code);
+    copiedCode.textContent = "已复制";
+    clearTimeout(codeTimer);
+    codeTimer = setTimeout(() => (copiedCode.textContent = "复制邀请码"), 2000);
+  });
+  const copyMessage = "复制邀请消息";
+  let messageTimer;
+  text.addEventListener("input", () => {
+    clearTimeout(messageTimer);
+    const primary = editor.querySelector(".drawer-foot .btn-primary");
+    if (primary) primary.textContent = copyMessage;
+  });
   drawer(
-    "仅显示一次",
-    box(
-      "secret-reveal stack",
-      box("secret-code", s),
-      btn(
-        "复制",
-        async () => {
-          await navigator.clipboard.writeText(s);
-          message("已复制");
-        },
-        "btn",
-        "Copy",
+    "邀请码已签发",
+    stack(
+      box(
+        "form-field",
+        n("span", "field-label", "邀请码明文（仅展示一次）"),
+        box("secret-reveal", n("span", "secret-code", code), copyCode),
+      ),
+      box(
+        "form-field",
+        n("span", "field-label", "邀请消息（可直接转发）"),
+        text,
+        muted("关闭后无法再次查看明文邀请码"),
       ),
     ),
+    async () => {
+      await navigator.clipboard.writeText(text.value);
+      const primary = editor.querySelector(".drawer-foot .btn-primary");
+      if (primary) {
+        primary.textContent = "已复制";
+        clearTimeout(messageTimer);
+        messageTimer = setTimeout(
+          () => (primary.textContent = copyMessage),
+          2000,
+        );
+      }
+      return false;
+    },
+    copyMessage,
   );
 }
 function action(t, k, v, method = "PATCH", question) {
@@ -1411,12 +1487,19 @@ function editOrg(t) {
             throw Error("请先在「模型选配与路由」页配置并保存全局混合路由模板");
           }
         step = "邀请码";
-        if (checked(invite))
+        if (checked(invite)) {
+          const row = await admin("teams/" + id + "/codes", "POST", {
+            rotate: false,
+          });
           return {
-            secret: (
-              await admin("teams/" + id + "/codes", "POST", { rotate: false })
-            ).code,
+            secret: row.code,
+            invite: {
+              orgName: v.name,
+              expires_at: row.expires_at,
+              max_uses: row.max_uses,
+            },
           };
+        }
       } catch (e) {
         dialog.close();
         await render();
@@ -1594,33 +1677,194 @@ function members() {
     code = base + "/codes",
     path = base + "/members";
   function issue() {
-    const uses = num(1),
-      hours = num(24),
-      note = input("text", "", false),
+    const org = cache.teams.find((t) => t.id === team);
+    const presets = [
+      ["1h", "1 小时", 1, 1, "1"],
+      ["24h", "24 小时", 24, 24, "1"],
+      ["7d", "7 天", 168, 7, "24"],
+      ["30d", "30 天", 720, 30, "24"],
+      ["90d", "90 天", 2160, 90, "24"],
+      ["forever", "永久有效", null, 7, "24"],
+      ["custom", "自定义", null, 7, "24"],
+    ];
+    let preset = "7d",
+      customMode = "duration";
+    const uses = num(1);
+    uses.setAttribute("aria-label", "使用上限");
+    const unlimited = check("不限次数");
+    unlimited.firstChild.addEventListener("change", () => {
+      uses.disabled = checked(unlimited);
+    });
+    const note = input("text", "", false),
       rotate = check("同时吊销全部旧码");
-    uses.min = hours.min = 1;
+    const duration = num(7);
+    duration.min = 1;
+    duration.setAttribute("aria-label", "自定义时长");
+    const units = select(
+      [
+        ["1", "小时"],
+        ["24", "天"],
+        ["168", "周"],
+        ["720", "月"],
+      ],
+      "24",
+    );
+    units.setAttribute("aria-label", "时长单位");
+    const dt = input("datetime-local", "", false);
+    dt.setAttribute("aria-label", "截止日期时间");
+    const preview = box("expiry-preview");
+    preview.setAttribute("role", "status");
+    preview.setAttribute("aria-live", "polite");
+    const presetButtons = presets.map(([key, label]) => {
+      const b = btn(
+        label,
+        () => {
+          const prev = presets.find((x) => x[0] === preset);
+          if (key === "custom") {
+            duration.value = String(prev[3]);
+            units.value = prev[4];
+          }
+          preset = key;
+          sync();
+        },
+        "btn btn-sm version-filter",
+      );
+      b.setAttribute("aria-pressed", String(key === preset));
+      return [key, b];
+    });
+    const modeBtns = [
+      ["duration", "按时长"],
+      ["datetime", "指定截止时间"],
+    ].map(([key, label]) => {
+      const b = n("button", "", label);
+      b.type = "button";
+      b.dataset.mode = key;
+      b.addEventListener("click", () => {
+        customMode = key;
+        if (key === "datetime" && !dt.value)
+          dt.value = toLocalInput(new Date(Date.now() + 168 * 3600e3));
+        sync();
+      });
+      return b;
+    });
+    const durationRow = box("row", duration, units);
+    const datetimeRow = box("row", dt);
+    const customBox = box(
+      "expiry-custom",
+      box("seg-control", ...modeBtns),
+      durationRow,
+      datetimeRow,
+    );
+    function compute() {
+      if (preset === "custom") {
+        if (customMode === "datetime") {
+          const d = new Date(dt.value);
+          if (!dt.value || Number.isNaN(d.getTime()))
+            return { error: "请选择截止日期时间" };
+          return d.getTime() > Date.now()
+            ? { at: d }
+            : { error: "截止时间必须晚于当前时间" };
+        }
+        const v = Number(duration.value);
+        if (!Number.isInteger(v) || v < 1)
+          return { error: "请输入大于 0 的整数时长" };
+        const hours = v * Number(units.value);
+        if (hours > 2147483647) return { error: "有效期过长" };
+        return { hours };
+      }
+      const hours = presets.find((x) => x[0] === preset)[2];
+      return hours == null ? null : { hours };
+    }
+    function updatePreview() {
+      const v = compute();
+      preview.classList.toggle("invalid", Boolean(v?.error));
+      preview.textContent = v?.error
+        ? v.error
+        : v
+          ? "有效期至 " +
+            fmtDateTime(v.at || new Date(Date.now() + v.hours * 3600e3))
+          : "长期有效";
+    }
+    function sync() {
+      for (const [key, b] of presetButtons)
+        b.setAttribute("aria-pressed", String(key === preset));
+      for (const b of modeBtns) {
+        const on = b.dataset.mode === customMode;
+        b.classList.toggle("active", on);
+        b.setAttribute("aria-pressed", String(on));
+      }
+      customBox.hidden = preset !== "custom";
+      durationRow.hidden = customMode !== "duration";
+      datetimeRow.hidden = customMode !== "datetime";
+      updatePreview();
+    }
+    duration.addEventListener("input", updatePreview);
+    units.addEventListener("change", updatePreview);
+    dt.addEventListener("input", updatePreview);
+    dt.addEventListener("change", updatePreview);
+    sync();
     drawer(
       "签发邀请码",
       stack(
-        pair(field("使用上限", uses), field("有效小时", hours)),
+        field("使用上限", box("row uses-row", uses, unlimited)),
+        n(
+          "div",
+          "form-field expiry-field",
+          n("span", "field-label", "有效期"),
+          box(
+            "expiry-presets",
+            presetButtons.map(([, b]) => b),
+          ),
+          customBox,
+          preview,
+        ),
         field("备注", note),
         rotate,
       ),
       async () => {
         if (checked(rotate) && !confirm("确认吊销全部旧码？")) return false;
+        const expiry = compute();
+        if (expiry?.error) throw Error(expiry.error);
+        let maxUses = null;
+        if (!checked(unlimited)) {
+          const raw = uses.value.trim();
+          if (raw !== "") {
+            const v = Number(raw);
+            if (!Number.isInteger(v) || v < 1)
+              throw Error("使用上限须为大于 0 的整数");
+            maxUses = v;
+          }
+        }
+        const body = {
+          max_uses: maxUses,
+          note: note.value,
+          rotate: checked(rotate),
+        };
+        if (expiry) {
+          if (expiry.at) body.expires_at = expiry.at.toISOString();
+          else body.expires_in_hours = expiry.hours;
+        }
+        const row = await admin(code, "POST", body);
         return {
-          secret: (
-            await admin(code, "POST", {
-              max_uses: +uses.value,
-              expires_in_hours: +hours.value,
-              note: note.value,
-              rotate: checked(rotate),
-            })
-          ).code,
+          secret: row.code,
+          invite: {
+            orgName: org?.name,
+            expires_at: row.expires_at,
+            max_uses: row.max_uses,
+          },
         };
       },
       "签发",
     );
+  }
+  function codeStatus(c) {
+    if (c.revoked_at) return badge(false, "有效", "已吊销");
+    const expired =
+      c.expires_at && new Date(c.expires_at).getTime() <= Date.now();
+    const exhausted = c.max_uses != null && c.uses_count >= c.max_uses;
+    return expired || exhausted
+      ? badge(false, "有效", expired ? "已过期" : "已用完")
+      : badge(true, "有效", "已吊销");
   }
   const roles = { member: "成员", admin: "管理员", owner: "所有者" };
   function edit(m) {
@@ -1704,9 +1948,9 @@ function members() {
         cache.codes.map((c) => [
           c.code_prefix,
           c.uses_count + " / " + (c.max_uses ?? "不限"),
-          date(c.expires_at),
+          c.expires_at ? fmtDateTime(new Date(c.expires_at)) : "长期有效",
           c.note,
-          badge(!c.revoked_at, "有效", "已吊销"),
+          codeStatus(c),
           c.revoked_at
             ? null
             : action(
