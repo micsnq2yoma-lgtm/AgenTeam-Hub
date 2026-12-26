@@ -1064,6 +1064,13 @@ function inspect() {
           }
           return r.fulfill({ json: codes });
         }
+        if (u.pathname === "/api/admin/publisher-tokens") {
+          const req = r.request();
+          if (req.method() === "POST") {
+            assert.equal(req.headers()["x-console-csrf"], "mock");
+            return r.fulfill({ json: { token: "pub_secret_token_123" } });
+          }
+        }
         if (u.pathname.startsWith("/api/")) {
           const key = u.pathname
             .replace(/^\/api\/(admin\/)?/, "")
@@ -3146,6 +3153,90 @@ function inspect() {
       assert.ok(tableText.includes("mock3"), tableText);
       assert.ok(tableText.includes("0 / 5"), tableText);
       assert.ok(tableText.includes(futureText), tableText);
+      // Invalid hidden custom-duration input must not block submission via native validation.
+      await button("签发邀请码").click();
+      const dlg4 = p.locator("dialog[open]");
+      await dlg4.getByRole("heading", { name: "签发邀请码" }).waitFor();
+      const d4Duration = dlg4.locator('[aria-label="自定义时长"]');
+      const d4Cutoff = dlg4.locator('[aria-label="截止日期时间"]');
+      assert.equal(await d4Duration.isDisabled(), true);
+      assert.equal(await d4Cutoff.isDisabled(), true);
+      await dlg4.getByRole("button", { name: "自定义", exact: true }).click();
+      assert.equal(await d4Duration.isDisabled(), false);
+      assert.equal(await d4Cutoff.isDisabled(), true);
+      await d4Duration.fill("0");
+      await dlg4.getByRole("button", { name: "7 天", exact: true }).click();
+      assert.equal(await d4Duration.isDisabled(), true);
+      await dlg4.locator(".drawer-foot .btn-primary").click();
+      await dlg4.getByRole("heading", { name: "邀请码已签发" }).waitFor();
+      assert.equal(await dlg4.locator(".secret-code").innerText(), "AGT-0004");
+      assert.deepEqual(invitePosts[3], {
+        max_uses: 1,
+        note: "",
+        rotate: false,
+        expires_in_hours: 168,
+      });
+      await dlg4.getByRole("button", { name: "关闭", exact: true }).click();
+      await dlg4.waitFor({ state: "hidden" });
+      // Empty custom duration switched to an exact cutoff must also submit cleanly.
+      await button("签发邀请码").click();
+      const dlg5 = p.locator("dialog[open]");
+      await dlg5.getByRole("heading", { name: "签发邀请码" }).waitFor();
+      const d5Duration = dlg5.locator('[aria-label="自定义时长"]');
+      const d5Cutoff = dlg5.locator('[aria-label="截止日期时间"]');
+      await dlg5.getByRole("button", { name: "自定义", exact: true }).click();
+      await d5Duration.fill("");
+      await dlg5
+        .getByRole("button", { name: "指定截止时间", exact: true })
+        .click();
+      assert.equal(await d5Duration.isDisabled(), true);
+      assert.equal(await d5Cutoff.isDisabled(), false);
+      assert.ok(await d5Cutoff.inputValue(), "default cutoff");
+      await dlg5.locator(".drawer-foot .btn-primary").click();
+      await dlg5.getByRole("heading", { name: "邀请码已签发" }).waitFor();
+      assert.equal(await dlg5.locator(".secret-code").innerText(), "AGT-0005");
+      assert.deepEqual(Object.keys(invitePosts[4]).sort(), [
+        "expires_at",
+        "max_uses",
+        "note",
+        "rotate",
+      ]);
+      assert.equal(invitePosts[4].max_uses, 1);
+      await dlg5.getByRole("button", { name: "关闭", exact: true }).click();
+      await dlg5.waitFor({ state: "hidden" });
+      // Publisher tokens still use the generic one-time secret dialog, never the invite message.
+      await nav(4).click();
+      await button("签发令牌").click();
+      const tokDlg = p.locator("dialog[open]");
+      await tokDlg.getByRole("heading", { name: "签发发布令牌" }).waitFor();
+      await tokDlg.locator('input[type="text"]').fill("CI 发布");
+      await tokDlg.locator(".drawer-foot .btn-primary").click();
+      await tokDlg.getByRole("heading", { name: "仅显示一次" }).waitFor();
+      assert.equal(
+        await tokDlg.locator(".secret-code").innerText(),
+        "pub_secret_token_123",
+      );
+      assert.equal(await tokDlg.locator(".invite-message").count(), 0);
+      assert.equal(await tokDlg.getByText("邀请码已签发").count(), 0);
+      assert.equal(await tokDlg.getByText("邀请消息（可直接转发）").count(), 0);
+      assert.equal(
+        await tokDlg.getByRole("button", { name: "复制邀请消息" }).count(),
+        0,
+      );
+      await tokDlg.getByRole("button", { name: "复制", exact: true }).click();
+      await p.waitForFunction(
+        () =>
+          document.querySelector("dialog[open] output")?.textContent === "已复制",
+      );
+      assert.equal(
+        await p.evaluate(() => window.__copied),
+        "pub_secret_token_123",
+      );
+      await tokDlg.getByRole("button", { name: "关闭", exact: true }).click();
+      await tokDlg.waitFor({ state: "hidden" });
+      await nav(0).click();
+      await p.click(".org-link");
+      await p.locator(".subtab-btn").first().waitFor();
       const toggle = p.locator(".theme-toggle");
       if (await toggle.count()) {
         await toggle.click();

@@ -457,7 +457,10 @@ function drawer(title, body, save, label = "保存", afterSave = render) {
       const result = await save();
       if (result === false) return;
       dialog.close();
-      if (result?.secret) reveal(result.secret, result.invite);
+      if (result?.secret) {
+        if (result.invite) revealInvite(result.secret, result.invite);
+        else reveal(result.secret);
+      }
       await afterSave();
     } finally {
       submit.disabled = close.disabled = false;
@@ -492,7 +495,25 @@ function inviteText(code, info = {}) {
     "3. 在客户端输入邀请码，加入组织",
   ].join("\n");
 }
-function reveal(code, info = {}) {
+function reveal(s) {
+  drawer(
+    "仅显示一次",
+    box(
+      "secret-reveal stack",
+      box("secret-code", s),
+      btn(
+        "复制",
+        async () => {
+          await navigator.clipboard.writeText(s);
+          message("已复制");
+        },
+        "btn",
+        "Copy",
+      ),
+    ),
+  );
+}
+function revealInvite(code, info) {
   const text = n("textarea", "input invite-message");
   text.rows = 10;
   text.value = inviteText(code, info);
@@ -1690,6 +1711,7 @@ function members() {
     let preset = "7d",
       customMode = "duration";
     const uses = num(1);
+    uses.min = 1;
     uses.setAttribute("aria-label", "使用上限");
     const unlimited = check("不限次数");
     unlimited.firstChild.addEventListener("change", () => {
@@ -1793,9 +1815,13 @@ function members() {
         b.classList.toggle("active", on);
         b.setAttribute("aria-pressed", String(on));
       }
+      const customDuration = preset === "custom" && customMode === "duration";
+      const customDatetime = preset === "custom" && customMode === "datetime";
       customBox.hidden = preset !== "custom";
-      durationRow.hidden = customMode !== "duration";
-      datetimeRow.hidden = customMode !== "datetime";
+      durationRow.hidden = !customDuration;
+      datetimeRow.hidden = !customDatetime;
+      duration.disabled = units.disabled = !customDuration;
+      dt.disabled = !customDatetime;
       updatePreview();
     }
     duration.addEventListener("input", updatePreview);
